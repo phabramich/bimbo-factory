@@ -89,7 +89,10 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
             "/factory/api/v1/repos/{slug}/branches/intent",
             post(routes::apply_intent_to_branch),
         )
-        .route("/factory/api/v1/repos/{slug}/design", post(routes::design))
+        .route(
+            "/factory/api/v1/repos/{slug}/design",
+            get(routes::design_refs).post(routes::design),
+        )
         .route(
             "/factory/api/v1/repos/{slug}/branches/instantiate-family",
             post(routes::instantiate_family_on_branch),

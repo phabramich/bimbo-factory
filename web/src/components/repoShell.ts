@@ -162,12 +162,11 @@ export function renderRepoShell(root: HTMLElement, opts: RepoShellOptions): Repo
     try {
       const [{openDesign}, histories] = await Promise.all([
         import('../../../vendor/bimbo-core/clients/viewer/src/design'),
-        Promise.all(detail.branches.map(b=>api.listCommits(slug,b.headCommit,60)))
+        api.designRefs(slug)
       ]);
       if(!root.querySelector('#analyze-project'))return;
       const refs:[string,string][]=detail.branches.map(b=>[b.headCommit,b.name+' · '+b.headCommit.slice(0,8)]);
-      const unique=new Map(histories.flat().map(c=>[c.hash,c.message]));
-      for(const [hash,message] of unique)refs.push([hash,hash.slice(0,8)+' · '+message.slice(0,75)]);
+      for(const [hash,message] of histories)refs.push([hash,hash.slice(0,8)+' · '+message.slice(0,75)]);
       openDesign({title:detail.repo.name+' · зафиксированные версии',refs,
         fromRef:mainBranch.headCommit, toRef:mainBranch.headCommit,
         request:(query,base,head)=>api.design(slug,query,{base,head})});

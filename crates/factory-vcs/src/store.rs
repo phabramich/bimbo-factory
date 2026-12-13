@@ -750,6 +750,14 @@ impl VcsStore {
         rec.ok_or_else(|| VcsError::NotFound(format!("commit '{hash}' not found")))
     }
 
+    /// Picker data only. Reading tree_json for every candidate multiplies
+    /// model size by history length before a user even selects a snapshot.
+    pub fn design_refs(&self, repo_id: &str) -> Result<Vec<(String, String)>, VcsError> {
+        let mut stmt=self.conn.prepare("SELECT hash, substr(message,1,100) FROM commit_obj WHERE repo_id=?1 ORDER BY created_at_ms DESC, hash")?;
+        let rows = stmt.query_map([repo_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn list_commits(
         &self,
         repo_id: &str,

@@ -622,6 +622,7 @@ export const api = {
     }
   },
 
+  designRefs: (slug:string)=>fetchJson<[string,string][]>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/design`),
   design: (slug: string, query: Record<string,unknown>, source: Record<string,unknown>) =>
     fetchJson<unknown>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/design`, {
       method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({query,...source})

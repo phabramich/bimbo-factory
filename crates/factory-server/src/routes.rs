@@ -1305,12 +1305,27 @@ pub struct DesignRequest {
     expected_mode: Option<String>,
 }
 
+pub async fn design_refs(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+) -> Result<Json<Vec<(String, String)>>, FactoryApiError> {
+    let vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    Ok(Json(vcs.design_refs(&repo.id)?))
+}
+
 pub async fn design(
     State(state): State<FactoryState>,
     Path(slug): Path<String>,
     Json(req): Json<DesignRequest>,
 ) -> Result<Json<Value>, FactoryApiError> {
     let repo_id = state.lock_vcs()?.get_repo_by_slug(&slug)?.id;
+    if req.query.revision.is_some() || req.query.base_revision.is_some() {
+        return Err(VcsError::InvalidArgument(
+            "Укажите версии через base и head либо номер MR.".into(),
+        )
+        .into());
+    }
     let (base, head) = if let Some(number) = req.mr {
         let ctx = state.resolve_mr_models(&repo_id, number, false)?;
         if req.expected_base_commit.as_deref() != Some(&ctx.mr.base_commit)
