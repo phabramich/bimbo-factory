@@ -1,0 +1,1672 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use bimbo_schema::{
+    Aabb3, BimboModel, ComponentCategory, ConnectorSpecs, Curve2, Curve3, Entity, EntityId,
+    FootingGeometry, HostPlacement, MepDomain, MepNodeEntity, MepNodeKind, MepSegmentEntity,
+    MepSegmentKind, MepSystemEntity, MepSystemSpecs, ModelIndex, OpeningPlacement, Placement2,
+    Placement3, Point2, Point3, Polygon2, PortRef, Profile2, SectionJustify, WallEntity,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::EngineError;
+
+const EPS: f64 = 1e-6;
+const BVH_LEAF_SIZE: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClashKind {
+    MepStructural,
+    MepArchitectural,
+    MepMep,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClashReport {
+    pub kind: ClashKind,
+    pub entity_a: EntityId,
+    pub entity_b: EntityId,
+    pub penetration_m: f64,
+    pub point: Point3,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MepSystemTrace {
+    pub system_id: EntityId,
+    pub node_count: usize,
+    pub segment_count: usize,
+    pub component_count: usize,
+    pub is_connected: bool,
+    pub connected_components: Vec<Vec<EntityId>>,
+    pub terminal_node_ids: Vec<EntityId>,
+    pub total_length_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrical_load_va: Option<f64>,
+}
+
+pub fn trace_mep_system(
+    model: &BimboModel,
+    system_id: &str,
+) -> Result<MepSystemTrace, EngineError> {
+    let index = ModelIndex::build(model);
+    let Some(Entity::MepSystem(sys)) = index.get(system_id) else {
+        return Err(EngineError::InvalidArgument(format!(
+            "MepSystem '{system_id}' not found"
+        )));
+    };
+
+    Ok(SystemGraph::build(&index, sys, |_| true).trace)
+}
+
+/// Index only this system's live subgraph. The stand-alone trace and the
+/// coordination schedule share the same lengths, connectivity and load.
+pub(crate) struct SystemGraph<'a> {
+    pub trace: MepSystemTrace,
+    pub nodes: Vec<&'a MepNodeEntity>,
+    pub segments: Vec<(&'a MepSegmentEntity, f64)>,
+    pub open_end_ids: Vec<EntityId>,
+}
+
+impl<'a> SystemGraph<'a> {
+    pub fn build(
+        index: &ModelIndex<'a>,
+        system: &MepSystemEntity,
+        visible: impl Fn(&Entity) -> bool,
+    ) -> Self {
+        let nodes: Vec<_> = index
+            .children_of(&system.id)
+            .iter()
+            .filter_map(|entity| match entity {
+                Entity::MepNode(node) if visible(entity) => Some(node),
+                _ => None,
+            })
+            .collect();
+        let mut adj: BTreeMap<&str, Vec<&str>> = nodes
+            .iter()
+            .map(|node| (node.id.as_str(), Vec::new()))
+            .collect();
+        let mut segments = Vec::new();
+        let mut total_length_m = 0.0;
+        for entity in index.children_of(&system.id) {
+            let Entity::MepSegment(seg) = entity else {
+                continue;
+            };
+            let (start, end) = (seg.start_node_id.as_str(), seg.end_node_id.as_str());
+            // A visible edge cannot connect through a phase-hidden endpoint.
+            if !visible(entity) || !adj.contains_key(start) || !adj.contains_key(end) {
+                continue;
+            }
+            let Some(curve) = index.mep_segment_curve3(&seg.id) else {
+                continue;
+            };
+            let length = curve.length();
+            segments.push((seg, length));
+            total_length_m += length;
+            adj.entry(start).or_default().push(end);
+            adj.entry(end).or_default().push(start);
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut connected_components = Vec::new();
+        for &id in adj.keys() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let mut comp = Vec::new();
+            let mut queue = VecDeque::from([id]);
+            while let Some(cur) = queue.pop_front() {
+                comp.push(cur.to_owned());
+                if let Some(neighbors) = adj.get(cur) {
+                    for &next in neighbors {
+                        if visited.insert(next) {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+            comp.sort();
+            connected_components.push(comp);
+        }
+
+        let mut terminal_node_ids = Vec::new();
+        let mut open_end_ids = Vec::new();
+        let is_electrical = matches!(
+            system.domain,
+            MepDomain::Power | MepDomain::Lighting | MepDomain::FireAlarm | MepDomain::Earthing
+        ) || matches!(system.specs, Some(MepSystemSpecs::Electrical { .. }));
+        let mut electrical_load_va = is_electrical.then_some(0.0);
+        let mut rated_ports = BTreeSet::new();
+        for node in &nodes {
+            let degree = adj.get(node.id.as_str()).map_or(0, Vec::len);
+            let port = node
+                .port_ref
+                .as_ref()
+                .filter(|port| index.get(&port.instance_id).is_some_and(&visible));
+            if degree <= 1 && node.kind != MepNodeKind::Cap && port.is_none() {
+                open_end_ids.push(node.id.clone());
+            }
+            if degree <= 1
+                || port.is_some()
+                || matches!(
+                    node.kind,
+                    MepNodeKind::Port | MepNodeKind::Cap | MepNodeKind::FreeEnd
+                )
+            {
+                terminal_node_ids.push(node.id.clone());
+            }
+            if let (Some(load), Some(port)) = (&mut electrical_load_va, port) {
+                // Legacy graphs may bind multiple nodes to one physical connector.
+                // Preserve connectivity and node identities while counting its load once.
+                if rated_ports.insert((&port.instance_id, &port.connector_id)) {
+                    *load += electrical_port_load(index, port).unwrap_or_default();
+                }
+            }
+        }
+
+        let trace = MepSystemTrace {
+            system_id: system.id.clone(),
+            node_count: nodes.len(),
+            segment_count: segments.len(),
+            component_count: connected_components.len(),
+            is_connected: connected_components.len() <= 1,
+            connected_components,
+            terminal_node_ids,
+            total_length_m,
+            electrical_load_va,
+        };
+        Self {
+            trace,
+            nodes,
+            segments,
+            open_end_ids,
+        }
+    }
+}
+
+fn electrical_port_load(index: &ModelIndex<'_>, port: &PortRef) -> Option<f64> {
+    let Entity::FamilyInstance(instance) = index.get(&port.instance_id)? else {
+        return None;
+    };
+    let Entity::FamilyType(family) = index.get(&instance.type_id)? else {
+        return None;
+    };
+    let connector = family
+        .connectors
+        .iter()
+        .find(|c| c.id == port.connector_id)?;
+    match connector.rated_specs {
+        Some(ConnectorSpecs::Electrical { load_va, .. }) => Some(load_va),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ElementRole {
+    MepSegment {
+        start_node_id: EntityId,
+        end_node_id: EntityId,
+        carrier_id: Option<EntityId>,
+        connected_instances: Vec<EntityId>,
+    },
+    MepInstance {
+        hosted_seg_id: Option<EntityId>,
+    },
+    Structural,
+    Architectural,
+}
+
+impl ElementRole {
+    fn is_mep(&self) -> bool {
+        matches!(self, Self::MepSegment { .. } | Self::MepInstance { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Obb3 {
+    center: Point3,
+    axes: [Point3; 3],
+    half: Point3,
+}
+
+#[derive(Clone, Debug)]
+struct WallSegGeom {
+    obb: Obb3,
+    origin: Point2,
+    u: Point2,
+    n: Point2,
+    s_start: f64,
+    y_min: f64,
+    y_max: f64,
+    z_min: f64,
+    z_max: f64,
+}
+
+#[derive(Clone, Debug)]
+struct WallOpeningRect {
+    s0: f64,
+    s1: f64,
+    z0: f64,
+    z1: f64,
+}
+
+#[derive(Clone, Debug)]
+struct SlabShape {
+    outer: Vec<Point2>,
+    holes: Vec<Vec<Point2>>,
+    shafts: Vec<Polygon2>,
+    z0: f64,
+    z1: f64,
+}
+
+#[derive(Clone, Debug)]
+enum PhysicalShape {
+    CapsuleChain {
+        points: Vec<Point3>,
+        radius: f64,
+    },
+    Obbs(Vec<Obb3>),
+    Wall {
+        segments: Vec<WallSegGeom>,
+        openings: Vec<WallOpeningRect>,
+    },
+    Slab(SlabShape),
+    Aabb(Aabb3),
+}
+
+#[derive(Clone, Debug)]
+struct ClashItem {
+    id: EntityId,
+    role: ElementRole,
+    aabb: Aabb3,
+    shape: PhysicalShape,
+}
+
+enum BvhNode {
+    Leaf {
+        aabb: Aabb3,
+        items: Vec<usize>,
+    },
+    Internal {
+        aabb: Aabb3,
+        left: Box<BvhNode>,
+        right: Box<BvhNode>,
+    },
+}
+
+impl BvhNode {
+    fn build(all: &[ClashItem], indices: &mut [usize]) -> Option<Self> {
+        if indices.is_empty() {
+            return None;
+        }
+        let mut acc = all[indices[0]].aabb;
+        for &idx in indices.iter().skip(1) {
+            acc = union_aabb(&acc, &all[idx].aabb);
+        }
+        if indices.len() <= BVH_LEAF_SIZE {
+            return Some(Self::Leaf {
+                aabb: acc,
+                items: indices.to_vec(),
+            });
+        }
+
+        let ext = [
+            acc.max[0] - acc.min[0],
+            acc.max[1] - acc.min[1],
+            acc.max[2] - acc.min[2],
+        ];
+        let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+            0
+        } else if ext[1] >= ext[2] {
+            1
+        } else {
+            2
+        };
+
+        let mid = indices.len() / 2;
+        indices.select_nth_unstable_by(mid, |&a, &b| {
+            let ca = 0.5 * (all[a].aabb.min[axis] + all[a].aabb.max[axis]);
+            let cb = 0.5 * (all[b].aabb.min[axis] + all[b].aabb.max[axis]);
+            ca.total_cmp(&cb)
+        });
+
+        let (left_slice, right_slice) = indices.split_at_mut(mid);
+        let left = Self::build(all, left_slice)?;
+        let right = Self::build(all, right_slice)?;
+        Some(Self::Internal {
+            aabb: acc,
+            left: Box::new(left),
+            right: Box::new(right),
+        })
+    }
+
+    fn query(&self, box_q: &Aabb3, out: &mut Vec<usize>) {
+        match self {
+            Self::Leaf { aabb, items } => {
+                if aabb.intersects(box_q) {
+                    out.extend(items.iter().copied());
+                }
+            }
+            Self::Internal { aabb, left, right } => {
+                if !aabb.intersects(box_q) {
+                    return;
+                }
+                left.query(box_q, out);
+                right.query(box_q, out);
+            }
+        }
+    }
+}
+
+pub fn detect_clashes(model: &BimboModel, clearance_m: f64) -> Vec<ClashReport> {
+    let clearance = if clearance_m.is_finite() && clearance_m > 0.0 {
+        clearance_m
+    } else {
+        0.0
+    };
+    let index = ModelIndex::build(model);
+    let mut items = build_clash_items(&index, model);
+    items.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut all_indices: Vec<usize> = (0..items.len()).collect();
+    let Some(bvh) = BvhNode::build(&items, &mut all_indices) else {
+        return Vec::new();
+    };
+
+    let mut reports = Vec::new();
+    let mut candidates = Vec::new();
+
+    for (i, item_a) in items.iter().enumerate() {
+        if !item_a.role.is_mep() {
+            continue;
+        }
+        let query_box = expand_aabb(&item_a.aabb, clearance + EPS);
+        candidates.clear();
+        bvh.query(&query_box, &mut candidates);
+
+        for &j in &candidates {
+            let item_b = &items[j];
+            if item_b.role.is_mep() && j <= i {
+                continue;
+            }
+            if is_intentional_connection(&item_a.role, &item_a.id, &item_b.role, &item_b.id) {
+                continue;
+            }
+            let Some((penetration_m, point)) =
+                narrow_phase(&item_a.shape, &item_b.shape, clearance)
+            else {
+                continue;
+            };
+            if penetration_m <= 1e-5 {
+                continue;
+            }
+            let kind = match (&item_a.role, &item_b.role) {
+                (_, ElementRole::Structural) => ClashKind::MepStructural,
+                (_, ElementRole::Architectural) => ClashKind::MepArchitectural,
+                _ => ClashKind::MepMep,
+            };
+            let (entity_a, entity_b) = if item_b.role.is_mep() && item_b.id < item_a.id {
+                (item_b.id.clone(), item_a.id.clone())
+            } else {
+                (item_a.id.clone(), item_b.id.clone())
+            };
+            reports.push(ClashReport {
+                kind,
+                entity_a,
+                entity_b,
+                penetration_m,
+                point,
+            });
+        }
+    }
+
+    reports.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.entity_a.cmp(&b.entity_a))
+            .then_with(|| a.entity_b.cmp(&b.entity_b))
+    });
+    reports
+}
+
+fn is_intentional_connection(
+    a_role: &ElementRole,
+    a_id: &str,
+    b_role: &ElementRole,
+    b_id: &str,
+) -> bool {
+    match (a_role, b_role) {
+        (
+            ElementRole::MepSegment {
+                start_node_id: s1,
+                end_node_id: e1,
+                carrier_id: c1,
+                ..
+            },
+            ElementRole::MepSegment {
+                start_node_id: s2,
+                end_node_id: e2,
+                carrier_id: c2,
+                ..
+            },
+        ) => {
+            if s1 == s2 || s1 == e2 || e1 == s2 || e1 == e2 {
+                return true;
+            }
+            if c1.as_deref() == Some(b_id) || c2.as_deref() == Some(a_id) {
+                return true;
+            }
+            if c1.is_some() && c1 == c2 {
+                return true;
+            }
+            false
+        }
+        (
+            ElementRole::MepSegment {
+                connected_instances,
+                ..
+            },
+            ElementRole::MepInstance { hosted_seg_id },
+        ) => {
+            hosted_seg_id.as_deref() == Some(a_id)
+                || connected_instances.iter().any(|id| id == b_id)
+        }
+        (
+            ElementRole::MepInstance { hosted_seg_id },
+            ElementRole::MepSegment {
+                connected_instances,
+                ..
+            },
+        ) => {
+            hosted_seg_id.as_deref() == Some(b_id)
+                || connected_instances.iter().any(|id| id == a_id)
+        }
+        _ => false,
+    }
+}
+
+fn build_clash_items(index: &ModelIndex<'_>, model: &BimboModel) -> Vec<ClashItem> {
+    let mut items = Vec::new();
+    for entity_arc in model.entities.values() {
+        let entity = entity_arc.as_ref();
+        match entity {
+            Entity::MepSegment(seg) => {
+                let Some(sys_id) = seg.parent.as_deref() else {
+                    continue;
+                };
+                let frame = index.mep_system_frame(sys_id);
+                let Some(curve) = index.mep_segment_curve3(seg.id.as_str()) else {
+                    continue;
+                };
+                let pts: Vec<Point3> = curve
+                    .sample_polyline(0.1)
+                    .into_iter()
+                    .map(|p| transform_point3(p, &frame))
+                    .collect();
+                if pts.len() < 2 {
+                    continue;
+                }
+                let radius = profile_bounding_radius(index, &seg.type_id)
+                    + seg.insulation_thickness.unwrap_or(0.0);
+                let Some(mut aabb) = Aabb3::from_points(pts.iter().copied()) else {
+                    continue;
+                };
+                aabb = expand_aabb(&aabb, radius);
+
+                let mut connected_instances = Vec::new();
+                for nid in [&seg.start_node_id, &seg.end_node_id] {
+                    if let Some(Entity::MepNode(node)) = index.get(nid) {
+                        if let Some(port) = &node.port_ref {
+                            connected_instances.push(port.instance_id.clone());
+                        }
+                        if let Some(fit) = &node.fitting_instance_id {
+                            connected_instances.push(fit.clone());
+                        }
+                    }
+                }
+
+                // Round conduits need the contact point on their axis, not the
+                // midpoint between the segment box and the entire wall box.
+                let round_conduit = seg.kind == MepSegmentKind::Conduit
+                    && matches!(index.get(&seg.type_id), Some(Entity::ProfileType(p)) if matches!(p.profile, Profile2::Circle { .. }));
+                let boxed_carrier = seg.kind == MepSegmentKind::CableTray
+                    || (seg.kind == MepSegmentKind::Conduit && !round_conduit);
+                let shape = if boxed_carrier || is_rect_profile(index, &seg.type_id) {
+                    if let Some(obbs) = segment_obbs_for_mep(&pts, index, &seg.type_id, seg) {
+                        PhysicalShape::Obbs(obbs)
+                    } else {
+                        PhysicalShape::CapsuleChain {
+                            points: pts,
+                            radius,
+                        }
+                    }
+                } else {
+                    PhysicalShape::CapsuleChain {
+                        points: pts,
+                        radius,
+                    }
+                };
+
+                items.push(ClashItem {
+                    id: seg.id.clone(),
+                    role: ElementRole::MepSegment {
+                        start_node_id: seg.start_node_id.clone(),
+                        end_node_id: seg.end_node_id.clone(),
+                        carrier_id: seg.hosted_in_carrier_id.clone(),
+                        connected_instances,
+                    },
+                    aabb,
+                    shape,
+                });
+            }
+            Entity::FamilyInstance(fi) => {
+                let Some(Entity::FamilyType(ft)) = index.get(&fi.type_id) else {
+                    continue;
+                };
+                let Some(local_box) = ft.shape.local_aabb() else {
+                    continue;
+                };
+                let Some(world_p) = index.world_placement_of_family_instance(fi.id.as_str()) else {
+                    continue;
+                };
+                let Some(aabb) = index.world_aabb(fi.id.as_str()) else {
+                    continue;
+                };
+                let obb = local_box_to_obb(&local_box, &world_p, fi.scale, fi.mirrored);
+                let hosted_seg_id = match &fi.placement {
+                    HostPlacement::Inline { segment_id, .. } => Some(segment_id.clone()),
+                    _ => None,
+                };
+                let is_mep = hosted_seg_id.is_some()
+                    || !ft.connectors.is_empty()
+                    || matches!(
+                        ft.category,
+                        ComponentCategory::Sanitary
+                            | ComponentCategory::Drain
+                            | ComponentCategory::HvacTerminal
+                            | ComponentCategory::HvacEquipment
+                            | ComponentCategory::PlumbingEquipment
+                            | ComponentCategory::PipeFitting
+                            | ComponentCategory::DuctFitting
+                            | ComponentCategory::Valve
+                            | ComponentCategory::Damper
+                            | ComponentCategory::Meter
+                            | ComponentCategory::ElectricalPanel
+                            | ComponentCategory::Outlet
+                            | ComponentCategory::Switch
+                            | ComponentCategory::Lighting
+                            | ComponentCategory::Sensor
+                            | ComponentCategory::Actuator
+                            | ComponentCategory::Sprinkler
+                            | ComponentCategory::TelecomRack
+                    );
+                let role = if is_mep {
+                    ElementRole::MepInstance { hosted_seg_id }
+                } else {
+                    ElementRole::Architectural
+                };
+                items.push(ClashItem {
+                    id: fi.id.clone(),
+                    role,
+                    aabb,
+                    shape: PhysicalShape::Obbs(vec![obb]),
+                });
+            }
+            Entity::Wall(wall) => {
+                let Some(aabb) = index.world_aabb(wall.id.as_str()) else {
+                    continue;
+                };
+                let wall_shape = build_wall_shape(index, entity, wall);
+                let role = if wall.structural {
+                    ElementRole::Structural
+                } else {
+                    ElementRole::Architectural
+                };
+                items.push(ClashItem {
+                    id: wall.id.clone(),
+                    role,
+                    aabb,
+                    shape: wall_shape,
+                });
+            }
+            Entity::Slab(slab) => {
+                let Some(aabb) = index.world_aabb(slab.id.as_str()) else {
+                    continue;
+                };
+                let slab_shape = build_slab_shape(index, slab);
+                let role = if slab.structural {
+                    ElementRole::Structural
+                } else {
+                    ElementRole::Architectural
+                };
+                items.push(ClashItem {
+                    id: slab.id.clone(),
+                    role,
+                    aabb,
+                    shape: slab_shape,
+                });
+            }
+            Entity::Column(col) => {
+                let Some(aabb) = index.world_aabb(col.id.as_str()) else {
+                    continue;
+                };
+                let obb = build_column_obb(index, entity, col);
+                let role = if col.structural {
+                    ElementRole::Structural
+                } else {
+                    ElementRole::Architectural
+                };
+                items.push(ClashItem {
+                    id: col.id.clone(),
+                    role,
+                    aabb,
+                    shape: PhysicalShape::Obbs(vec![obb]),
+                });
+            }
+            Entity::Member(mem) => {
+                let Some(aabb) = index.world_aabb(mem.id.as_str()) else {
+                    continue;
+                };
+                let obbs = build_member_obbs(index, mem);
+                items.push(ClashItem {
+                    id: mem.id.clone(),
+                    role: ElementRole::Structural,
+                    aabb,
+                    shape: if obbs.is_empty() {
+                        PhysicalShape::Aabb(aabb)
+                    } else {
+                        PhysicalShape::Obbs(obbs)
+                    },
+                });
+            }
+            Entity::Footing(foot) => {
+                let Some(aabb) = index.world_aabb(foot.id.as_str()) else {
+                    continue;
+                };
+                let shape = match &foot.geometry {
+                    FootingGeometry::Point { .. } | FootingGeometry::Polygon { .. } => {
+                        PhysicalShape::Aabb(aabb)
+                    }
+                    FootingGeometry::Strip { .. } => PhysicalShape::Aabb(aabb),
+                };
+                items.push(ClashItem {
+                    id: foot.id.clone(),
+                    role: ElementRole::Structural,
+                    aabb,
+                    shape,
+                });
+            }
+            Entity::Roof(_)
+            | Entity::CurtainWall(_)
+            | Entity::Stair(_)
+            | Entity::Ramp(_)
+            | Entity::Railing(_) => {
+                let Some(aabb) = index.world_aabb(entity.id()) else {
+                    continue;
+                };
+                items.push(ClashItem {
+                    id: entity.id().to_owned(),
+                    role: ElementRole::Architectural,
+                    aabb,
+                    shape: PhysicalShape::Aabb(aabb),
+                });
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+fn is_rect_profile(index: &ModelIndex<'_>, type_id: &str) -> bool {
+    matches!(
+        index.get(type_id),
+        Some(Entity::ProfileType(pt)) if matches!(pt.profile, Profile2::Rect { .. })
+    )
+}
+
+fn profile_bounding_radius(index: &ModelIndex<'_>, type_id: &str) -> f64 {
+    match index.get(type_id) {
+        Some(Entity::ProfileType(pt)) => match &pt.profile {
+            Profile2::Circle { radius } => *radius,
+            Profile2::Rect { width, height } => 0.5 * width.min(*height),
+            other => other
+                .aabb2()
+                .map(|b| 0.5 * (b.max[0] - b.min[0]).hypot(b.max[1] - b.min[1]))
+                .unwrap_or(0.05),
+        },
+        _ => 0.05,
+    }
+}
+
+fn profile_half_extents(index: &ModelIndex<'_>, type_id: &str) -> (f64, f64) {
+    match index.get(type_id) {
+        Some(Entity::ProfileType(pt)) => pt
+            .profile
+            .aabb2()
+            .map(|b| (0.5 * (b.max[0] - b.min[0]), 0.5 * (b.max[1] - b.min[1])))
+            .unwrap_or((0.05, 0.05)),
+        _ => (0.05, 0.05),
+    }
+}
+
+fn segment_obbs_for_mep(
+    pts: &[Point3],
+    index: &ModelIndex<'_>,
+    type_id: &str,
+    seg: &bimbo_schema::MepSegmentEntity,
+) -> Option<Vec<Obb3>> {
+    let (mut hx, mut hy) = profile_half_extents(index, type_id);
+    let ins = seg.insulation_thickness.unwrap_or(0.0);
+    hx += ins;
+    hy += ins;
+    let mut obbs = Vec::new();
+    for pair in pts.windows(2) {
+        if let Some(obb) = beam_segment_obb(pair[0], pair[1], hx, hy, seg.roll_rad, 0.0) {
+            obbs.push(obb);
+        }
+    }
+    if obbs.is_empty() {
+        None
+    } else {
+        Some(obbs)
+    }
+}
+
+fn build_wall_shape(index: &ModelIndex<'_>, wall_ent: &Entity, wall: &WallEntity) -> PhysicalShape {
+    let placement = storey_placement_for(index, wall.id.as_str());
+    let thickness = assembly_thickness(index, &wall.type_id);
+    let (y_min, y_max) = wall.cross_axis_span(thickness);
+    let h = index.resolve_entity_height(wall_ent).unwrap_or(3.0);
+    let z_min = placement.position[2] + wall.base_offset;
+    let z_max = z_min + h;
+
+    let poly_pts = match &wall.curve {
+        Curve2::Line { start, end } => vec![*start, *end],
+        other => other.sample_polyline(0.1),
+    };
+    let mut segments = Vec::new();
+    let mut s_acc = 0.0;
+    for win in poly_pts.windows(2) {
+        let a = transform_point2(win[0], &placement);
+        let b = transform_point2(win[1], &placement);
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if len <= EPS {
+            continue;
+        }
+        let u = [dx / len, dy / len];
+        let n = [-u[1], u[0]];
+        let y_mid = 0.5 * (y_min + y_max);
+        let half_y = 0.5 * (y_max - y_min);
+        let center = [
+            0.5 * (a[0] + b[0]) + n[0] * y_mid,
+            0.5 * (a[1] + b[1]) + n[1] * y_mid,
+            0.5 * (z_min + z_max),
+        ];
+        let obb = Obb3 {
+            center,
+            axes: [[u[0], u[1], 0.0], [n[0], n[1], 0.0], [0.0, 0.0, 1.0]],
+            half: [0.5 * len, half_y, 0.5 * (z_max - z_min)],
+        };
+        segments.push(WallSegGeom {
+            obb,
+            origin: a,
+            u,
+            n,
+            s_start: s_acc,
+            y_min,
+            y_max,
+            z_min,
+            z_max,
+        });
+        s_acc += len;
+    }
+
+    let mut openings = Vec::new();
+    for op_ent in index.openings_of(wall.id.as_str()) {
+        if let Entity::Opening(op) = op_ent {
+            if let OpeningPlacement::Wall {
+                offset_along_axis,
+                sill_height,
+                width,
+                height,
+            } = op.placement
+            {
+                let op_z0 = z_min + sill_height;
+                openings.push(WallOpeningRect {
+                    s0: offset_along_axis,
+                    s1: offset_along_axis + width,
+                    z0: op_z0,
+                    z1: op_z0 + height,
+                });
+            }
+        }
+    }
+
+    PhysicalShape::Wall { segments, openings }
+}
+
+fn build_slab_shape(index: &ModelIndex<'_>, slab: &bimbo_schema::SlabEntity) -> PhysicalShape {
+    let placement = storey_placement_for(index, slab.id.as_str());
+    let t = assembly_thickness(index, &slab.type_id);
+    let z1 = placement.position[2] + slab.elevation_offset;
+    let z0 = z1 - t;
+
+    let poly = slab.geometry.to_polygon(0.05);
+    let outer = poly
+        .outer
+        .iter()
+        .map(|p| transform_point2(*p, &placement))
+        .collect();
+    let holes = poly
+        .holes
+        .iter()
+        .map(|h| h.iter().map(|p| transform_point2(*p, &placement)).collect())
+        .collect();
+
+    let mut shafts = Vec::new();
+    if let Some(storey_id) = index.storey_of(slab.id.as_str()) {
+        for sh_ent in index.shafts_intersecting_storey(storey_id) {
+            if let Entity::Shaft(sh) = sh_ent {
+                let sh_frame = index.storey_placement_for_compat(sh.id.as_str());
+                let sh_poly = sh.geometry.to_polygon(0.05);
+                shafts.push(Polygon2 {
+                    outer: sh_poly
+                        .outer
+                        .iter()
+                        .map(|p| transform_point2(*p, &sh_frame))
+                        .collect(),
+                    holes: Vec::new(),
+                });
+            }
+        }
+    }
+
+    PhysicalShape::Slab(SlabShape {
+        outer,
+        holes,
+        shafts,
+        z0,
+        z1,
+    })
+}
+
+trait ModelIndexCompat {
+    fn storey_placement_for_compat(&self, entity_id: &str) -> Placement2;
+}
+
+impl ModelIndexCompat for ModelIndex<'_> {
+    fn storey_placement_for_compat(&self, entity_id: &str) -> Placement2 {
+        storey_placement_for(self, entity_id)
+    }
+}
+
+fn build_column_obb(
+    index: &ModelIndex<'_>,
+    col_ent: &Entity,
+    col: &bimbo_schema::ColumnEntity,
+) -> Obb3 {
+    let placement = storey_placement_for(index, col.id.as_str());
+    let (hx, hy) = profile_half_extents(index, &col.type_id);
+    let h = index.resolve_entity_height(col_ent).unwrap_or(3.0);
+    let z0 = placement.position[2] + col.base_offset;
+    let z1 = z0 + h;
+    let p_world = transform_point2(col.base, &placement);
+    let yaw = placement.rotation_z + col.rotation_z;
+    let (sy, cy) = yaw.sin_cos();
+    Obb3 {
+        center: [p_world[0], p_world[1], 0.5 * (z0 + z1)],
+        axes: [[cy, sy, 0.0], [-sy, cy, 0.0], [0.0, 0.0, 1.0]],
+        half: [hx, hy, 0.5 * h],
+    }
+}
+
+fn build_member_obbs(index: &ModelIndex<'_>, mem: &bimbo_schema::MemberEntity) -> Vec<Obb3> {
+    let placement = storey_placement_for(index, mem.id.as_str());
+    let (hx, hy) = profile_half_extents(index, &mem.type_id);
+    let pts: Vec<Point3> = match &mem.curve {
+        Curve3::Line { start, end } => vec![*start, *end],
+        other => other.sample_polyline(0.2),
+    }
+    .into_iter()
+    .map(|p| transform_point3(p, &placement))
+    .collect();
+
+    let justify_z = match mem.justify {
+        SectionJustify::Top => -hy,
+        SectionJustify::Bottom => hy,
+        SectionJustify::Center => 0.0,
+    };
+
+    let mut obbs = Vec::new();
+    for pair in pts.windows(2) {
+        if let Some(obb) = beam_segment_obb(pair[0], pair[1], hx, hy, mem.roll_rad, justify_z) {
+            obbs.push(obb);
+        }
+    }
+    obbs
+}
+
+fn beam_segment_obb(
+    a: Point3,
+    b: Point3,
+    hx: f64,
+    hy: f64,
+    roll_rad: f64,
+    justify_v_offset: f64,
+) -> Option<Obb3> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dz = b[2] - a[2];
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if len <= EPS {
+        return None;
+    }
+    let t = [dx / len, dy / len, dz / len];
+    let up_ref = if t[2].abs() < 0.99 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let u0 = normalize3(cross3(t, up_ref));
+    let v0 = normalize3(cross3(u0, t));
+    let (sr, cr) = roll_rad.sin_cos();
+    let u = [
+        u0[0] * cr + v0[0] * sr,
+        u0[1] * cr + v0[1] * sr,
+        u0[2] * cr + v0[2] * sr,
+    ];
+    let v = [
+        v0[0] * cr - u0[0] * sr,
+        v0[1] * cr - u0[1] * sr,
+        v0[2] * cr - u0[2] * sr,
+    ];
+    let center = [
+        0.5 * (a[0] + b[0]) + v[0] * justify_v_offset,
+        0.5 * (a[1] + b[1]) + v[1] * justify_v_offset,
+        0.5 * (a[2] + b[2]) + v[2] * justify_v_offset,
+    ];
+    Some(Obb3 {
+        center,
+        axes: [t, u, v],
+        half: [0.5 * len, hx, hy],
+    })
+}
+
+fn local_box_to_obb(
+    local_box: &Aabb3,
+    world_p: &Placement3,
+    scale: Option<[f64; 3]>,
+    mirrored: bool,
+) -> Obb3 {
+    let [sx0, sy, sz] = scale.unwrap_or([1.0, 1.0, 1.0]);
+    let sx = if mirrored { -sx0 } else { sx0 };
+    let local_center = [
+        0.5 * (local_box.min[0] + local_box.max[0]) * sx,
+        0.5 * (local_box.min[1] + local_box.max[1]) * sy,
+        0.5 * (local_box.min[2] + local_box.max[2]) * sz,
+    ];
+    let rot_center = quat_rotate(world_p.rotation, local_center);
+    let center = [
+        world_p.position[0] + rot_center[0],
+        world_p.position[1] + rot_center[1],
+        world_p.position[2] + rot_center[2],
+    ];
+    let ax_x = normalize3(quat_rotate(world_p.rotation, [1.0, 0.0, 0.0]));
+    let ax_y = normalize3(quat_rotate(world_p.rotation, [0.0, 1.0, 0.0]));
+    let ax_z = normalize3(quat_rotate(world_p.rotation, [0.0, 0.0, 1.0]));
+    let half = [
+        0.5 * (local_box.max[0] - local_box.min[0]).abs() * sx0.abs(),
+        0.5 * (local_box.max[1] - local_box.min[1]).abs() * sy.abs(),
+        0.5 * (local_box.max[2] - local_box.min[2]).abs() * sz.abs(),
+    ];
+    Obb3 {
+        center,
+        axes: [ax_x, ax_y, ax_z],
+        half,
+    }
+}
+
+fn narrow_phase(a: &PhysicalShape, b: &PhysicalShape, clearance: f64) -> Option<(f64, Point3)> {
+    match (a, b) {
+        (
+            PhysicalShape::CapsuleChain {
+                points: pts_a,
+                radius: ra,
+            },
+            PhysicalShape::CapsuleChain {
+                points: pts_b,
+                radius: rb,
+            },
+        ) => {
+            let mut best: Option<(f64, Point3)> = None;
+            let thresh = ra + rb + clearance;
+            for seg_a in pts_a.windows(2) {
+                for seg_b in pts_b.windows(2) {
+                    let (dist, c1, c2) =
+                        closest_pt_segment_segment(seg_a[0], seg_a[1], seg_b[0], seg_b[1]);
+                    let pen = thresh - dist;
+                    if pen > 0.0 && best.is_none_or(|(bp, _)| pen > bp) {
+                        best = Some((pen, midpoint3(c1, c2)));
+                    }
+                }
+            }
+            best
+        }
+        (
+            PhysicalShape::CapsuleChain { points, radius },
+            PhysicalShape::Wall { segments, openings },
+        ) => capsule_vs_wall(points, *radius, segments, openings, clearance),
+        (PhysicalShape::CapsuleChain { points, radius }, PhysicalShape::Slab(slab)) => {
+            capsule_vs_slab(points, *radius, slab, clearance)
+        }
+        (PhysicalShape::CapsuleChain { points, radius }, PhysicalShape::Obbs(obbs)) => {
+            let mut best: Option<(f64, Point3)> = None;
+            for seg in points.windows(2) {
+                for obb in obbs {
+                    if let Some((pen, pt)) = segment_vs_obb(seg[0], seg[1], *radius, obb, clearance)
+                    {
+                        if best.is_none_or(|(bp, _)| pen > bp) {
+                            best = Some((pen, pt));
+                        }
+                    }
+                }
+            }
+            best
+        }
+        (PhysicalShape::CapsuleChain { points, radius }, PhysicalShape::Aabb(aabb)) => {
+            let obb = aabb_to_obb(aabb);
+            let mut best: Option<(f64, Point3)> = None;
+            for seg in points.windows(2) {
+                if let Some((pen, pt)) = segment_vs_obb(seg[0], seg[1], *radius, &obb, clearance) {
+                    if best.is_none_or(|(bp, _)| pen > bp) {
+                        best = Some((pen, pt));
+                    }
+                }
+            }
+            best
+        }
+        (PhysicalShape::Obbs(obbs_a), PhysicalShape::Obbs(obbs_b)) => {
+            let mut best: Option<(f64, Point3)> = None;
+            for oa in obbs_a {
+                for ob in obbs_b {
+                    if let Some((pen, pt)) = obb_vs_obb(oa, ob, clearance) {
+                        if best.is_none_or(|(bp, _)| pen > bp) {
+                            best = Some((pen, pt));
+                        }
+                    }
+                }
+            }
+            best
+        }
+        (PhysicalShape::Obbs(obbs), PhysicalShape::Aabb(aabb)) => {
+            let ob = aabb_to_obb(aabb);
+            let mut best: Option<(f64, Point3)> = None;
+            for oa in obbs {
+                if let Some((pen, pt)) = obb_vs_obb(oa, &ob, clearance) {
+                    if best.is_none_or(|(bp, _)| pen > bp) {
+                        best = Some((pen, pt));
+                    }
+                }
+            }
+            best
+        }
+        (PhysicalShape::Obbs(obbs), PhysicalShape::Wall { segments, openings }) => {
+            obbs_vs_wall(obbs, segments, openings, clearance)
+        }
+        (PhysicalShape::Obbs(obbs), PhysicalShape::Slab(slab)) => {
+            obbs_vs_slab(obbs, slab, clearance)
+        }
+        (PhysicalShape::Obbs(obbs), PhysicalShape::CapsuleChain { points, radius }) => {
+            narrow_phase(
+                &PhysicalShape::CapsuleChain {
+                    points: points.clone(),
+                    radius: *radius,
+                },
+                &PhysicalShape::Obbs(obbs.clone()),
+                clearance,
+            )
+        }
+        _ => None,
+    }
+}
+
+fn capsule_vs_wall(
+    points: &[Point3],
+    radius: f64,
+    segments: &[WallSegGeom],
+    openings: &[WallOpeningRect],
+    clearance: f64,
+) -> Option<(f64, Point3)> {
+    let mut best: Option<(f64, Point3)> = None;
+    for seg in points.windows(2) {
+        for ws in segments {
+            let Some((pen, pt)) = segment_vs_obb(seg[0], seg[1], radius, &ws.obb, clearance) else {
+                continue;
+            };
+            if point_in_wall_opening(pt, radius, ws, openings) {
+                continue;
+            }
+            if best.is_none_or(|(bp, _)| pen > bp) {
+                best = Some((pen, pt));
+            }
+        }
+    }
+    best
+}
+
+fn obbs_vs_wall(
+    obbs: &[Obb3],
+    segments: &[WallSegGeom],
+    openings: &[WallOpeningRect],
+    clearance: f64,
+) -> Option<(f64, Point3)> {
+    let mut best: Option<(f64, Point3)> = None;
+    for oa in obbs {
+        let approx_r = oa.half[1].max(oa.half[2]);
+        for ws in segments {
+            let Some((pen, pt)) = obb_vs_obb(oa, &ws.obb, clearance) else {
+                continue;
+            };
+            if point_in_wall_opening(pt, approx_r, ws, openings) {
+                continue;
+            }
+            if best.is_none_or(|(bp, _)| pen > bp) {
+                best = Some((pen, pt));
+            }
+        }
+    }
+    best
+}
+
+fn point_in_wall_opening(
+    pt: Point3,
+    radius: f64,
+    ws: &WallSegGeom,
+    openings: &[WallOpeningRect],
+) -> bool {
+    let dx = pt[0] - ws.origin[0];
+    let dy = pt[1] - ws.origin[1];
+    let s = ws.s_start + dx * ws.u[0] + dy * ws.u[1];
+    let y = dx * ws.n[0] + dy * ws.n[1];
+    if y < ws.y_min - radius - 0.1 || y > ws.y_max + radius + 0.1 {
+        return false;
+    }
+    if pt[2] < ws.z_min - radius || pt[2] > ws.z_max + radius {
+        return false;
+    }
+    for op in openings {
+        let w = op.s1 - op.s0;
+        let h = op.z1 - op.z0;
+        if 2.0 * radius <= w + 1e-4
+            && 2.0 * radius <= h + 1e-4
+            && s >= op.s0 - 1e-4
+            && s <= op.s1 + 1e-4
+            && pt[2] >= op.z0 - 1e-4
+            && pt[2] <= op.z1 + 1e-4
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn capsule_vs_slab(
+    points: &[Point3],
+    radius: f64,
+    slab: &SlabShape,
+    clearance: f64,
+) -> Option<(f64, Point3)> {
+    let margin = radius + clearance;
+    let mut best: Option<(f64, Point3)> = None;
+    for seg in points.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let z_lo = a[2].min(b[2]) - margin;
+        let z_hi = a[2].max(b[2]) + margin;
+        if z_hi < slab.z0 || z_lo > slab.z1 {
+            continue;
+        }
+        // Clip segment in Z to [slab.z0 - margin, slab.z1 + margin]
+        let Some((t0, t1)) = clip_z_range(a[2], b[2], slab.z0 - margin, slab.z1 + margin) else {
+            continue;
+        };
+        let mut best_local: Option<(f64, Point3)> = None;
+        for step in 0..=8 {
+            let t = t0 + (t1 - t0) * (step as f64) / 8.0;
+            let p = [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ];
+            let p2 = [p[0], p[1]];
+            if point_in_slab_solid(p2, slab) {
+                let dz_dist = if p[2] < slab.z0 {
+                    slab.z0 - p[2]
+                } else if p[2] > slab.z1 {
+                    p[2] - slab.z1
+                } else {
+                    0.0
+                };
+                let pen = margin - dz_dist;
+                if pen > 0.0 && best_local.is_none_or(|(bp, _)| pen > bp) {
+                    best_local = Some((pen, p));
+                }
+            }
+        }
+        if let Some((pen, pt)) = best_local {
+            if best.is_none_or(|(bp, _)| pen > bp) {
+                best = Some((pen, pt));
+            }
+        }
+    }
+    best
+}
+
+fn obbs_vs_slab(obbs: &[Obb3], slab: &SlabShape, clearance: f64) -> Option<(f64, Point3)> {
+    let slab_aabb = slab_aabb(slab)?;
+    let slab_obb = aabb_to_obb(&slab_aabb);
+    let mut best: Option<(f64, Point3)> = None;
+    for oa in obbs {
+        let Some((pen, pt)) = obb_vs_obb(oa, &slab_obb, clearance) else {
+            continue;
+        };
+        if !point_in_slab_solid([pt[0], pt[1]], slab) {
+            continue;
+        }
+        if best.is_none_or(|(bp, _)| pen > bp) {
+            best = Some((pen, pt));
+        }
+    }
+    best
+}
+
+fn slab_aabb(slab: &SlabShape) -> Option<Aabb3> {
+    let mut pts = slab.outer.iter();
+    let first = pts.next()?;
+    let mut min_x = first[0];
+    let mut max_x = first[0];
+    let mut min_y = first[1];
+    let mut max_y = first[1];
+    for p in pts {
+        min_x = min_x.min(p[0]);
+        max_x = max_x.max(p[0]);
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    Some(Aabb3 {
+        min: [min_x, min_y, slab.z0],
+        max: [max_x, max_y, slab.z1],
+    })
+}
+
+fn point_in_slab_solid(p: Point2, slab: &SlabShape) -> bool {
+    if !point_in_ring(p, &slab.outer) {
+        return false;
+    }
+    for hole in &slab.holes {
+        if point_in_ring(p, hole) {
+            return false;
+        }
+    }
+    for sh in &slab.shafts {
+        if point_in_ring(p, &sh.outer) {
+            return false;
+        }
+    }
+    true
+}
+
+fn point_in_ring(p: Point2, ring: &[Point2]) -> bool {
+    if ring.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let n = ring.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let pi = ring[i];
+        let pj = ring[j];
+        let intersects = ((pi[1] > p[1]) != (pj[1] > p[1]))
+            && (p[0] < (pj[0] - pi[0]) * (p[1] - pi[1]) / (pj[1] - pi[1] + 1e-30) + pi[0]);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn clip_z_range(z_a: f64, z_b: f64, z_min: f64, z_max: f64) -> Option<(f64, f64)> {
+    let dz = z_b - z_a;
+    if dz.abs() <= 1e-12 {
+        if z_a >= z_min && z_a <= z_max {
+            return Some((0.0, 1.0));
+        }
+        return None;
+    }
+    let t1 = (z_min - z_a) / dz;
+    let t2 = (z_max - z_a) / dz;
+    let lo = t1.min(t2).max(0.0);
+    let hi = t1.max(t2).min(1.0);
+    if lo <= hi {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}
+
+fn aabb_to_obb(aabb: &Aabb3) -> Obb3 {
+    Obb3 {
+        center: [
+            0.5 * (aabb.min[0] + aabb.max[0]),
+            0.5 * (aabb.min[1] + aabb.max[1]),
+            0.5 * (aabb.min[2] + aabb.max[2]),
+        ],
+        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        half: [
+            0.5 * (aabb.max[0] - aabb.min[0]),
+            0.5 * (aabb.max[1] - aabb.min[1]),
+            0.5 * (aabb.max[2] - aabb.min[2]),
+        ],
+    }
+}
+
+fn segment_vs_obb(
+    a_world: Point3,
+    b_world: Point3,
+    radius: f64,
+    obb: &Obb3,
+    clearance: f64,
+) -> Option<(f64, Point3)> {
+    let a = world_to_obb_local(a_world, obb);
+    let b = world_to_obb_local(b_world, obb);
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..24 {
+        let m1 = lo + (hi - lo) / 3.0;
+        let m2 = hi - (hi - lo) / 3.0;
+        if seg_aabb_dist_sq(a, b, m1, obb.half) <= seg_aabb_dist_sq(a, b, m2, obb.half) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let t = 0.5 * (lo + hi);
+    let p_loc = [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ];
+    let q_loc = [
+        p_loc[0].clamp(-obb.half[0], obb.half[0]),
+        p_loc[1].clamp(-obb.half[1], obb.half[1]),
+        p_loc[2].clamp(-obb.half[2], obb.half[2]),
+    ];
+    let dx = p_loc[0] - q_loc[0];
+    let dy = p_loc[1] - q_loc[1];
+    let dz = p_loc[2] - q_loc[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    let pen = radius + clearance - dist;
+    if pen <= 0.0 {
+        return None;
+    }
+    let contact_loc = midpoint3(p_loc, q_loc);
+    Some((pen, obb_local_to_world(contact_loc, obb)))
+}
+
+fn seg_aabb_dist_sq(a: Point3, b: Point3, t: f64, half: Point3) -> f64 {
+    let px = a[0] + (b[0] - a[0]) * t;
+    let py = a[1] + (b[1] - a[1]) * t;
+    let pz = a[2] + (b[2] - a[2]) * t;
+    let dx = px - px.clamp(-half[0], half[0]);
+    let dy = py - py.clamp(-half[1], half[1]);
+    let dz = pz - pz.clamp(-half[2], half[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+fn obb_vs_obb(a: &Obb3, b: &Obb3, clearance: f64) -> Option<(f64, Point3)> {
+    let mut r = [[0.0_f64; 3]; 3];
+    let mut abs_r = [[0.0_f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let dot = dot3(a.axes[i], b.axes[j]);
+            r[i][j] = dot;
+            abs_r[i][j] = dot.abs() + 1e-9;
+        }
+    }
+    let d_world = [
+        b.center[0] - a.center[0],
+        b.center[1] - a.center[1],
+        b.center[2] - a.center[2],
+    ];
+    let t = [
+        dot3(d_world, a.axes[0]),
+        dot3(d_world, a.axes[1]),
+        dot3(d_world, a.axes[2]),
+    ];
+
+    let mut min_pen = f64::INFINITY;
+
+    // 3 axes of A
+    for i in 0..3 {
+        let ra = a.half[i] + clearance;
+        let rb = b.half[0] * abs_r[i][0] + b.half[1] * abs_r[i][1] + b.half[2] * abs_r[i][2];
+        let dist = t[i].abs();
+        let pen = ra + rb - dist;
+        if pen <= 0.0 {
+            return None;
+        }
+        min_pen = min_pen.min(pen);
+    }
+
+    // 3 axes of B
+    for j in 0..3 {
+        let ra = a.half[0] * abs_r[0][j] + a.half[1] * abs_r[1][j] + a.half[2] * abs_r[2][j];
+        let rb = b.half[j] + clearance;
+        let dist = (t[0] * r[0][j] + t[1] * r[1][j] + t[2] * r[2][j]).abs();
+        let pen = ra + rb - dist;
+        if pen <= 0.0 {
+            return None;
+        }
+        min_pen = min_pen.min(pen);
+    }
+
+    // 9 cross-product axes
+    for i in 0..3 {
+        let i1 = (i + 1) % 3;
+        let i2 = (i + 2) % 3;
+        for j in 0..3 {
+            let j1 = (j + 1) % 3;
+            let j2 = (j + 2) % 3;
+            let axis_len_sq = abs_r[i1][j] * abs_r[i1][j] + abs_r[i2][j] * abs_r[i2][j];
+            if axis_len_sq < 1e-8 {
+                continue;
+            }
+            let axis_len = axis_len_sq.sqrt();
+            let ra = a.half[i1] * abs_r[i2][j] + a.half[i2] * abs_r[i1][j];
+            let rb = b.half[j1] * abs_r[i][j2] + b.half[j2] * abs_r[i][j1];
+            let dist = (t[i2] * r[i1][j] - t[i1] * r[i2][j]).abs();
+            let pen = (ra + rb - dist) / axis_len + clearance;
+            if pen <= 0.0 {
+                return None;
+            }
+            min_pen = min_pen.min(pen);
+        }
+    }
+
+    Some((min_pen, midpoint3(a.center, b.center)))
+}
+
+fn closest_pt_segment_segment(
+    p1: Point3,
+    q1: Point3,
+    p2: Point3,
+    q2: Point3,
+) -> (f64, Point3, Point3) {
+    let d1 = sub3(q1, p1);
+    let d2 = sub3(q2, p2);
+    let r = sub3(p1, p2);
+    let a = dot3(d1, d1);
+    let e = dot3(d2, d2);
+    let f = dot3(d2, r);
+
+    let (s, t) = if a <= 1e-12 && e <= 1e-12 {
+        (0.0, 0.0)
+    } else if a <= 1e-12 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot3(d1, r);
+        if e <= 1e-12 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot3(d1, d2);
+            let denom = a * e - b * b;
+            let mut s = if denom.abs() > 1e-12 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+
+    let c1 = [p1[0] + d1[0] * s, p1[1] + d1[1] * s, p1[2] + d1[2] * s];
+    let c2 = [p2[0] + d2[0] * t, p2[1] + d2[1] * t, p2[2] + d2[2] * t];
+    let d = sub3(c1, c2);
+    let dist = dot3(d, d).sqrt();
+    (dist, c1, c2)
+}
+
+fn storey_placement_for(index: &ModelIndex<'_>, entity_id: &str) -> Placement2 {
+    if let Some(storey_id) = index.storey_of(entity_id) {
+        return index
+            .world_placement_of_storey(storey_id)
+            .unwrap_or_default();
+    }
+    if let Some(section_id) = index.section_of(entity_id) {
+        return index.world_placement_of_frame(section_id);
+    }
+    if let Some(bldg_id) = index.building_of(entity_id) {
+        return index.world_placement_of_frame(bldg_id);
+    }
+    Placement2::default()
+}
+
+fn assembly_thickness(index: &ModelIndex<'_>, type_id: &str) -> f64 {
+    match index.get(type_id) {
+        Some(Entity::AssemblyType(asm)) => asm.total_thickness(),
+        _ => 0.2,
+    }
+}
+
+fn world_to_obb_local(p: Point3, obb: &Obb3) -> Point3 {
+    let d = sub3(p, obb.center);
+    [
+        dot3(d, obb.axes[0]),
+        dot3(d, obb.axes[1]),
+        dot3(d, obb.axes[2]),
+    ]
+}
+
+fn obb_local_to_world(p: Point3, obb: &Obb3) -> Point3 {
+    [
+        obb.center[0] + obb.axes[0][0] * p[0] + obb.axes[1][0] * p[1] + obb.axes[2][0] * p[2],
+        obb.center[1] + obb.axes[0][1] * p[0] + obb.axes[1][1] * p[1] + obb.axes[2][1] * p[2],
+        obb.center[2] + obb.axes[0][2] * p[0] + obb.axes[1][2] * p[1] + obb.axes[2][2] * p[2],
+    ]
+}
+
+fn union_aabb(a: &Aabb3, b: &Aabb3) -> Aabb3 {
+    Aabb3 {
+        min: [
+            a.min[0].min(b.min[0]),
+            a.min[1].min(b.min[1]),
+            a.min[2].min(b.min[2]),
+        ],
+        max: [
+            a.max[0].max(b.max[0]),
+            a.max[1].max(b.max[1]),
+            a.max[2].max(b.max[2]),
+        ],
+    }
+}
+
+fn expand_aabb(a: &Aabb3, pad: f64) -> Aabb3 {
+    Aabb3 {
+        min: [a.min[0] - pad, a.min[1] - pad, a.min[2] - pad],
+        max: [a.max[0] + pad, a.max[1] + pad, a.max[2] + pad],
+    }
+}
+
+fn transform_point2(p: Point2, pl: &Placement2) -> Point2 {
+    let (s, c) = pl.rotation_z.sin_cos();
+    [
+        pl.position[0] + p[0] * c - p[1] * s,
+        pl.position[1] + p[0] * s + p[1] * c,
+    ]
+}
+
+fn transform_point3(p: Point3, pl: &Placement2) -> Point3 {
+    let (s, c) = pl.rotation_z.sin_cos();
+    [
+        pl.position[0] + p[0] * c - p[1] * s,
+        pl.position[1] + p[0] * s + p[1] * c,
+        pl.position[2] + p[2],
+    ]
+}
+
+fn quat_rotate(q: [f64; 4], v: Point3) -> Point3 {
+    let [qx, qy, qz, qw] = q;
+    let tx = 2.0 * (qy * v[2] - qz * v[1]);
+    let ty = 2.0 * (qz * v[0] - qx * v[2]);
+    let tz = 2.0 * (qx * v[1] - qy * v[0]);
+    [
+        v[0] + qw * tx + (qy * tz - qz * ty),
+        v[1] + qw * ty + (qz * tx - qx * tz),
+        v[2] + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+fn sub3(a: Point3, b: Point3) -> Point3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: Point3, b: Point3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: Point3, b: Point3) -> Point3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize3(v: Point3) -> Point3 {
+    let len = dot3(v, v).sqrt();
+    if len > 1e-12 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn midpoint3(a: Point3, b: Point3) -> Point3 {
+    [
+        0.5 * (a[0] + b[0]),
+        0.5 * (a[1] + b[1]),
+        0.5 * (a[2] + b[2]),
+    ]
+}

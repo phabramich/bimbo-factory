@@ -1,0 +1,324 @@
+.presentation-render,
+.presentation-render canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.presentation-header,
+.presentation-options,
+.presentation-title,
+.presentation-toggle,
+.presentation-slider,
+.presentation-credit {
+  display: flex;
+  align-items: center;
+}
+.presentation-header,
+.presentation-camera,
+.presentation-panel,
+.presentation-credit,
+.presentation-status {
+  position: absolute;
+  box-shadow:
+    0 6px 26px #14243421,
+    0 1px 3px #14243420;
+  color: #192637;
+  background: rgb(255 255 255 / 94%);
+  backdrop-filter: blur(15px);
+  border: 1px solid #fff9;
+  border-radius: 14px;
+}
+.presentation-header {
+  top: 18px;
+  left: 20px;
+  right: 20px;
+  gap: 14px;
+  padding: 8px 10px;
+}
+.presentation-project {
+  min-width: 0;
+  max-width: calc(50vw - 315px);
+  background: url('../brand.svg') left center / 68px 17px no-repeat;
+  padding-left: 82px;
+  display: grid;
+  line-height: 1.35;
+}
+.presentation-project strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.presentation-project small,
+.presentation-note {
+  color: #5d6876;
+  font-size: 12px;
+}
+.presentation-header > .btn:last-child {
+  margin-left: auto;
+}
+.presentation-light,
+.presentation-camera {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+}
+.presentation-options {
+  gap: 3px;
+}
+.presentation-options .btn {
+  padding: 6px 13px;
+  border: 0;
+  background: transparent;
+  color: #435164;
+}
+.presentation-options .btn[aria-pressed='true'] {
+  background: var(--active);
+  color: var(--ink);
+}
+.presentation-light .btn::before {
+  content: '';
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: linear-gradient(150deg, #55a3db, #fff4c0);
+  box-shadow: inset 0 0 0 1px #0001;
+}
+.presentation-light .btn:nth-child(2)::before {
+  background: linear-gradient(150deg, #b06665, #ffca6c);
+}
+.presentation-light .btn:nth-child(3)::before {
+  background: linear-gradient(155deg, #263384, #9f9ee0);
+}
+.presentation-camera {
+  bottom: 24px;
+  padding: 6px;
+  max-width: calc(100% - 18px);
+  overflow: auto;
+}
+.presentation-camera .btn {
+  min-height: 37px;
+}
+.presentation-camera .btn:last-child {
+  border-left: 1px solid #c8d0d5;
+}
+.presentation-panel {
+  top: 84px;
+  right: 20px;
+  z-index: 2;
+  width: min(342px, 100% - 26px);
+  max-height: calc(100% - 106px);
+  overflow: auto;
+  padding: 12px 16px 18px;
+}
+.presentation-title {
+  justify-content: space-between;
+}
+.presentation-panel h3 {
+  font-size: 13px;
+  margin: 17px 0 8px;
+  padding-top: 12px;
+  border-top: 1px solid #dfe4ea;
+}
+.presentation-panel .presentation-options {
+  border-radius: 8px;
+  background: #d8e1eb6b;
+  flex-wrap: wrap;
+}
+.presentation-panel .presentation-options .btn {
+  font-size: 12px;
+  flex: 1;
+  padding: 4px 5px;
+}
+.presentation-slider,
+.presentation-toggle {
+  gap: 8px;
+  font-size: 13px;
+  min-height: 32px;
+}
+.presentation-slider {
+  justify-content: space-between;
+}
+.presentation-slider input {
+  width: 52%;
+  accent-color: var(--accent);
+}
+.presentation-toggle {
+  margin: 6px 0;
+}
+.presentation-position {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+  margin: 10px 0;
+  font-size: 12px;
+}
+.presentation-position input,
+.presentation-panel select {
+  width: 100%;
+  min-width: 0;
+  margin-top: 3px;
+  font-size: 13px;
+  padding-left: 6px;
+}
+.presentation-position input {
+  padding-right: 3px;
+}
+.presentation-actions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+.presentation-actions .btn {
+  font-size: 12px;
+  flex: auto;
+  padding-inline: 5px;
+}
+.presentation-actions .btn:first-child {
+  background: var(--strong);
+  color: white;
+}
+.presentation-note {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+.presentation-map-info {
+  font-size: 13px;
+  color: var(--accent);
+}
+.presentation-credit {
+  bottom: 18px;
+  left: 19px;
+  border-radius: 7px;
+  padding: 5px 9px;
+  font-size: 11px;
+  gap: 8px;
+}
+.presentation-credit a {
+  color: inherit;
+  text-underline-offset: 2px;
+}
+.presentation-status {
+  bottom: 92px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 8px 12px;
+}
+.presentation-status:empty {
+  display: none;
+}
+@media (max-width: 1100px) {
+  .presentation-credit {
+    bottom: 7px;
+    left: 50%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+  }
+  .presentation-camera {
+    bottom: 43px;
+  }
+  .presentation-status {
+    bottom: 110px;
+  }
+}
+@media (max-width: 815px) {
+  .presentation-header {
+    left: 10px;
+    right: 10px;
+    top: 10px;
+    padding: 6px;
+    gap: 9px;
+  }
+  .presentation-project {
+    max-width: none;
+    flex: 1;
+  }
+  .presentation-light {
+    top: calc(100% + 9px);
+    padding: 4px;
+    background: white;
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+  .presentation-panel {
+    right: 12px;
+    top: 69px;
+    max-height: calc(100% - 84px);
+  }
+  .presentation-camera .btn {
+    font-size: 12px;
+    padding: 5px 7px;
+    min-width: auto;
+  }
+  .presentation-camera {
+    gap: 1px;
+    flex-wrap: wrap;
+    justify-content: center;
+    width: max-content;
+  }
+  .presentation-camera .glyph {
+    display: none;
+  }
+}
+@media (max-width: 560px), (min-width: 816px) and (max-width: 1020px) {
+  .presentation-project {
+    background-position: left top;
+    background-size: 56px 14px;
+    padding: 16px 0 0;
+  }
+  .presentation-project small { display: none; }
+}
+@media (max-width: 420px) {
+  .presentation-camera .btn {
+    font-size: 11px;
+    padding-inline: 5px;
+  }
+  .presentation-credit {
+    font-size: 10px;
+    padding: 5px 6px;
+  }
+}
+.presentation-render::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 50% 48%, transparent 42%, #1d202935 100%);
+}
+.presentation-clean {
+  position: absolute;
+  bottom: 25px;
+  right: 20px;
+  box-shadow: var(--shadow);
+  border: 0;
+  width: 38px;
+  height: 38px;
+}
+.presentation-view.clean :is(.presentation-header, .presentation-camera, .presentation-status) {
+  display: none;
+}
+.presentation-view.clean .presentation-clean {
+  opacity: 0.25;
+  background: white;
+  color: #1b334d;
+}
+.presentation-view.clean .presentation-clean:is(:hover, :focus-visible) {
+  opacity: 1;
+}
+@media (max-width: 820px) {
+  .presentation-clean {
+    bottom: auto;
+    top: 78px;
+    right: 12px;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+  }
+}
+@media (max-width: 420px) {
+  .presentation-clean {
+    top: 120px;
+  }
+}

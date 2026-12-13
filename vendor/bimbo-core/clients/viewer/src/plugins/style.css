@@ -1,0 +1,342 @@
+.library-tabs,
+.plugin-tabs {
+  flex: none;
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  background: var(--wash);
+  border-radius: 9px;
+}
+.library-tabs {
+  margin: 0;
+  flex: 1;
+  background: transparent;
+  padding: 0;
+  min-width: 0;
+}
+.library-tabs .btn {
+  padding: 4px 6px;
+  min-width: 0;
+}
+.library-tabs .btn,
+.plugin-tabs .btn {
+  border: 0;
+  background: transparent;
+  min-height: 29px;
+  font-size: 12px;
+  padding: 4px 8px;
+  flex: auto;
+}
+.library-tabs [aria-selected='true'] {
+  background: var(--wash);
+  color: var(--ink);
+  font-weight: 600;
+}
+.plugin-tabs [aria-pressed='true'] {
+  background: white;
+  color: var(--accent);
+  box-shadow: 0 1px 3px #162b481c;
+  font-weight: 600;
+}
+.library-panel {
+  overflow: auto;
+  min-height: 0;
+  padding: 0 16px 14px;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.library-panel h3 {
+  font-size: 17px;
+  font-weight: 630;
+  line-height: 1.28;
+  margin: 10px 0 6px;
+  letter-spacing: -0.3px;
+}
+.library-panel :is(p, small, .plugin-note) {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  margin: 4px 0 8px;
+}
+.library-panel .plugin-hint {
+  border-top: 1px solid var(--line);
+  margin: 8px 0 0;
+  padding-top: 12px;
+}
+.plugin-heading {
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 12px;
+  margin: 18px 0 3px;
+}
+.plugin-toolbar,
+.plugin-controls,
+.pick-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.plugin-toolbar .btn:first-child {
+  flex: 1;
+}
+.plugin-controls .btn {
+  color: var(--muted);
+  border: 0;
+  font-size: 12px;
+  padding: 5px;
+  min-height: 28px;
+  min-width: 28px;
+}
+.plugin-controls .btn:first-child {
+  margin-right: auto;
+}
+.plugin-controls .btn:nth-child(2) {
+  color: var(--accent);
+}
+.plugin-row {
+  display: flex;
+  text-align: left;
+  gap: 10px;
+  padding: 11px 6px;
+  margin-inline: -6px;
+  width: calc(100% + 12px);
+  border-radius: 6px;
+  line-height: 1.4;
+}
+.plugin-row + .plugin-row {
+  border-top: 1px solid var(--line);
+}
+.plugin-row .glyph:first-child {
+  color: var(--text);
+  margin-top: 1px;
+}
+.plugin-row .glyph:last-child {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+  margin: 2px 0 0 auto;
+  transform: rotate(-90deg);
+}
+.plugin-row strong {
+  font-weight: 600;
+  font-size: 13px;
+}
+.library-panel .plugin-row small {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-weight: 400;
+  margin: 4px 0 0;
+}
+.plugin-tabs {
+  flex-wrap: wrap;
+}
+.plugin-form,
+.plugin-group[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.plugin-form {
+  margin-top: 17px;
+}
+.plugin-form[inert] {
+  opacity: 0.6;
+}
+.plugin-group {
+  margin: 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.plugin-group summary {
+  padding-top: 10px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.plugin-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.plugin-field label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text);
+}
+.plugin-field input:not([type='checkbox']),
+.plugin-field select {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 13px;
+}
+.plugin-field.boolean {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.plugin-field.boolean input {
+  order: -1;
+}
+.plugin-field output {
+  float: right;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.pick-field .btn:first-child {
+  min-width: 0;
+  flex: 1;
+  display: block;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  color: var(--accent);
+}
+.plugin-command {
+  white-space: normal;
+  text-align: center;
+}
+:nth-child(1 of .plugin-command:not([hidden])) {
+  border: 0;
+  background: var(--strong);
+  color: white;
+}
+:nth-child(1 of .plugin-command:not([hidden])):hover {
+  background: #42454e;
+}
+.plugin-results:not(:empty) {
+  border-top: 1px solid var(--line);
+  margin-top: 16px;
+  padding-top: 10px;
+}
+.plugin-results .plugin-note {
+  white-space: pre-line;
+}
+.plugin-metric,
+.plugin-output {
+  display: flex;
+  width: 100%;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  line-height: 1.5;
+}
+.plugin-metric {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 3px 0 8px;
+}
+.plugin-metric strong {
+  font-size: 17px;
+  color: var(--ink);
+  letter-spacing: -0.4px;
+}
+.plugin-output {
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  text-align: left;
+  border-radius: 2px;
+  padding: 7px 0;
+}
+.plugin-output strong,
+.plugin-metric strong {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  font-weight: 600;
+}
+button.plugin-output span {
+  color: var(--accent);
+}
+.plugin-proposal {
+  margin: 14px 0;
+  font-size: 13px;
+}
+.plugin-proposal summary {
+  font-size: 12px;
+  color: var(--muted);
+}
+.plugin-proposal pre {
+  white-space: pre-wrap;
+  max-height: 200px;
+  overflow: auto;
+  background: var(--wash);
+  padding: 8px;
+  font-size: 11px;
+}
+.plugin-apply {
+  width: 100%;
+  margin-top: 12px;
+}
+.agent-panel hr {
+  margin: 20px 0;
+  border: none;
+  border-top: 1px solid var(--line);
+}
+.agent-panel button[aria-pressed='true'] {
+  color: #116449;
+  background: #e4f6ed;
+}
+.edit-dialog.plugin-editor {
+  width: min(580px, 100vw - 2 * var(--gap));
+  max-width: 100%;
+  height: calc(100dvh - 2 * var(--gap));
+  max-height: none;
+  margin: 0;
+  inset: var(--gap) var(--gap) auto auto;
+  border-radius: 12px;
+}
+.plugin-editor form {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.plugin-editor fieldset {
+  flex: 1;
+  min-height: 200px;
+  grid-template-rows: auto auto 1fr;
+}
+.plugin-editor textarea {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  resize: none;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  padding: 12px;
+  background: var(--paper);
+  font:
+    12px/1.6 ui-monospace,
+    monospace;
+  border-radius: 8px;
+  tab-size: 2;
+}
+.plugin-editor select {
+  width: 100%;
+  min-width: 0;
+}
+@media (max-width: 760px) {
+  .panel:has(.library-panel.plugin-picking) {
+    height: auto;
+    top: auto;
+    width: 100%;
+  }
+  .panel:has(.plugin-picking) :is(.section-header, .library-tabs),
+  .plugin-picking > :not(.plugin-results) {
+    display: none;
+  }
+  .library-panel.plugin-picking {
+    padding: 8px 14px;
+  }
+  .plugin-picking .plugin-results {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0;
+    border: 0;
+    margin: 0;
+  }
+  .plugin-picking .plugin-note {
+    flex: auto;
+    margin: 0;
+  }
+}

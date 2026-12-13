@@ -1,0 +1,193 @@
+{
+  "format": "bimbo",
+  "version": "0.1.0",
+  "revision": 1,
+  "roots": ["site:main"],
+  "entities": {
+    "site:main": {
+      "type": "Site",
+      "id": "site:main",
+      "name": "Legacy v0.1 Cottage Plot",
+      "parent": null,
+      "world": {
+        "latitude": 55.7558,
+        "longitude": 37.6173,
+        "elevation": 140.0,
+        "trueNorthRad": 0.0
+      },
+      "boundary": {
+        "outer": [
+          [-2.0, -2.0],
+          [10.0, -2.0],
+          [10.0, 8.0],
+          [-2.0, 8.0]
+        ]
+      }
+    },
+    "mat:brick": {
+      "type": "Material",
+      "id": "mat:brick",
+      "name": "Clay Brick",
+      "parent": "site:main",
+      "category": "brick",
+      "color": "#B55239",
+      "opacity": 1.0,
+      "densityKgM3": 1800.0
+    },
+    "mat:concrete": {
+      "type": "Material",
+      "id": "mat:concrete",
+      "name": "Monolithic Concrete",
+      "parent": "site:main",
+      "category": "concrete",
+      "color": "#B8BDC2",
+      "opacity": 1.0,
+      "densityKgM3": 2400.0
+    },
+    "wt:ext": {
+      "type": "WallType",
+      "id": "wt:ext",
+      "name": "Brick Wall 250mm",
+      "parent": "site:main",
+      "layers": [
+        { "materialId": "mat:brick", "thickness": 0.25, "role": "structure" }
+      ]
+    },
+    "st:floor": {
+      "type": "SlabType",
+      "id": "st:floor",
+      "name": "Concrete Floor 200mm",
+      "parent": "site:main",
+      "layers": [
+        { "materialId": "mat:concrete", "thickness": 0.2, "role": "structure" }
+      ]
+    },
+    "bldg:1": {
+      "type": "Building",
+      "id": "bldg:1",
+      "name": "Legacy Cottage",
+      "parent": "site:main",
+      "placement": {
+        "position": [0.0, 0.0, 0.0],
+        "rotationZ": 0.0
+      }
+    },
+    "grid:a": {
+      "type": "GridAxis",
+      "id": "grid:a",
+      "name": "A",
+      "parent": "bldg:1",
+      "start": [0.0, -1.0],
+      "end": [0.0, 7.0]
+    },
+    "grid:1": {
+      "type": "GridAxis",
+      "id": "grid:1",
+      "name": "1",
+      "parent": "bldg:1",
+      "start": [-1.0, 0.0],
+      "end": [9.0, 0.0]
+    },
+    "storey:1": {
+      "type": "Storey",
+      "id": "storey:1",
+      "name": "Ground Floor",
+      "parent": "bldg:1",
+      "elevation": 0.0,
+      "height": 3.0
+    },
+    "wall:s": {
+      "type": "Wall",
+      "id": "wall:s",
+      "name": "South Wall",
+      "parent": "storey:1",
+      "typeId": "wt:ext",
+      "start": [0.0, 0.0],
+      "end": [8.0, 0.0],
+      "baseOffset": 0.0,
+      "height": 3.0,
+      "alignment": "center"
+    },
+    "wall:e": {
+      "type": "Wall",
+      "id": "wall:e",
+      "name": "East Wall",
+      "parent": "storey:1",
+      "typeId": "wt:ext",
+      "start": [8.0, 0.0],
+      "end": [8.0, 6.0],
+      "baseOffset": 0.0,
+      "height": 3.0,
+      "alignment": "center"
+    },
+    "wall:n": {
+      "type": "Wall",
+      "id": "wall:n",
+      "name": "North Wall",
+      "parent": "storey:1",
+      "typeId": "wt:ext",
+      "start": [8.0, 6.0],
+      "end": [0.0, 6.0],
+      "baseOffset": 0.0,
+      "height": 3.0,
+      "alignment": "center"
+    },
+    "wall:w": {
+      "type": "Wall",
+      "id": "wall:w",
+      "name": "West Wall",
+      "parent": "storey:1",
+      "typeId": "wt:ext",
+      "start": [0.0, 6.0],
+      "end": [0.0, 0.0],
+      "baseOffset": 0.0,
+      "height": 3.0,
+      "alignment": "center"
+    },
+    "open:door": {
+      "type": "Opening",
+      "id": "open:door",
+      "name": "Entry Door",
+      "parent": "wall:s",
+      "kind": "door",
+      "offsetAlongAxis": 2.0,
+      "sillHeight": 0.0,
+      "width": 1.0,
+      "height": 2.1
+    },
+    "slab:gf": {
+      "type": "Slab",
+      "id": "slab:gf",
+      "name": "Ground Slab",
+      "parent": "storey:1",
+      "typeId": "st:floor",
+      "kind": "floor",
+      "elevationOffset": 0.0,
+      "geometry": {
+        "outer": [
+          [0.0, 0.0],
+          [8.0, 0.0],
+          [8.0, 6.0],
+          [0.0, 6.0]
+        ]
+      }
+    },
+    "space:main": {
+      "type": "Space",
+      "id": "space:main",
+      "name": "Main Room",
+      "parent": "storey:1",
+      "function": "living",
+      "baseOffset": 0.0,
+      "height": 3.0,
+      "geometry": {
+        "outer": [
+          [0.2, 0.2],
+          [7.8, 0.2],
+          [7.8, 5.8],
+          [0.2, 5.8]
+        ]
+      }
+    }
+  }
+}

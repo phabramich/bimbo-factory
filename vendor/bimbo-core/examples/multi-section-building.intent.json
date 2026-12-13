@@ -1,0 +1,720 @@
+{
+  "type": "batch",
+  "items": [
+    {
+      "intent": {
+        "type": "updateSite",
+        "name": "Riverside Multi-Section Complex",
+        "world": {
+          "latitude": 59.9343,
+          "longitude": 30.3351,
+          "elevation": 12.0,
+          "trueNorthRad": 0.0
+        },
+        "boundary": {
+          "kind": "polygon",
+          "outer": [
+            [-5.0, -5.0],
+            [35.0, -5.0],
+            [35.0, 22.0],
+            [-5.0, 22.0]
+          ]
+        }
+      }
+    },
+    {
+      "as": "$mat_concrete",
+      "intent": {
+        "type": "createMaterial",
+        "name": "Reinforced Concrete B25",
+        "category": "concrete",
+        "color": "#B8BDC2",
+        "opacity": 1.0,
+        "densityKgM3": 2400.0,
+        "strengthGrade": "B25"
+      }
+    },
+    {
+      "as": "$mat_steel",
+      "intent": {
+        "type": "createMaterial",
+        "name": "Structural Steel S255",
+        "category": "steel",
+        "color": "#607080",
+        "opacity": 1.0,
+        "densityKgM3": 7850.0,
+        "strengthGrade": "S255"
+      }
+    },
+    {
+      "as": "$mat_glass",
+      "intent": {
+        "type": "createMaterial",
+        "name": "Double Low-E Glazing",
+        "category": "glass",
+        "color": "#88C8E8",
+        "opacity": 0.35
+      }
+    },
+    {
+      "as": "$mat_wood",
+      "intent": {
+        "type": "createMaterial",
+        "name": "Laminated Oak",
+        "category": "timber",
+        "color": "#9E6B43",
+        "opacity": 1.0,
+        "densityKgM3": 700.0
+      }
+    },
+    {
+      "as": "$mat_metal",
+      "intent": {
+        "type": "createMaterial",
+        "name": "Standing Seam Aluminum",
+        "category": "aluminum",
+        "color": "#5A636A",
+        "opacity": 1.0,
+        "densityKgM3": 2700.0
+      }
+    },
+    {
+      "as": "$asm_wall_ext",
+      "intent": {
+        "type": "createAssemblyType",
+        "name": "Concrete Wall 250mm",
+        "usage": "wall",
+        "layers": [
+          { "materialId": "$mat_concrete", "thickness": 0.25, "role": "structure" }
+        ],
+        "fireRating": "REI120"
+      }
+    },
+    {
+      "as": "$asm_slab",
+      "intent": {
+        "type": "createAssemblyType",
+        "name": "RC Floor Slab 220mm",
+        "usage": "slab",
+        "layers": [
+          { "materialId": "$mat_concrete", "thickness": 0.22, "role": "structure" }
+        ]
+      }
+    },
+    {
+      "as": "$asm_roof",
+      "intent": {
+        "type": "createAssemblyType",
+        "name": "Timber & Zinc Roof 240mm",
+        "usage": "roof",
+        "layers": [
+          { "materialId": "$mat_wood", "thickness": 0.20, "role": "structure" },
+          { "materialId": "$mat_metal", "thickness": 0.04, "role": "finish" }
+        ]
+      }
+    },
+    {
+      "as": "$asm_glazing",
+      "intent": {
+        "type": "createAssemblyType",
+        "name": "Curtain Glazing Unit 40mm",
+        "usage": "covering",
+        "layers": [
+          { "materialId": "$mat_glass", "thickness": 0.04, "role": "cladding" }
+        ]
+      }
+    },
+    {
+      "as": "$prof_col",
+      "intent": {
+        "type": "createProfileType",
+        "name": "RC Column 400x400",
+        "usage": "structural",
+        "profile": { "kind": "rect", "width": 0.4, "height": 0.4 },
+        "materialId": "$mat_concrete"
+      }
+    },
+    {
+      "as": "$prof_ibeam",
+      "intent": {
+        "type": "createProfileType",
+        "name": "Steel IPE300",
+        "usage": "structural",
+        "profile": {
+          "kind": "iShape",
+          "width": 0.15,
+          "height": 0.30,
+          "webThickness": 0.008,
+          "flangeThickness": 0.012
+        },
+        "materialId": "$mat_steel"
+      }
+    },
+    {
+      "as": "$prof_mullion",
+      "intent": {
+        "type": "createProfileType",
+        "name": "Curtain Mullion 60x140",
+        "usage": "mullion",
+        "profile": { "kind": "rect", "width": 0.06, "height": 0.14 },
+        "materialId": "$mat_steel"
+      }
+    },
+    {
+      "as": "$prof_transom",
+      "intent": {
+        "type": "createProfileType",
+        "name": "Curtain Transom 60x100",
+        "usage": "mullion",
+        "profile": { "kind": "rect", "width": 0.06, "height": 0.10 },
+        "materialId": "$mat_steel"
+      }
+    },
+    {
+      "as": "$prof_railing",
+      "intent": {
+        "type": "createProfileType",
+        "name": "Steel Handrail Pipe 50mm",
+        "usage": "railing",
+        "profile": { "kind": "pipe", "outerDiameter": 0.05, "wallThickness": 0.004 },
+        "materialId": "$mat_steel"
+      }
+    },
+    {
+      "as": "$prof_footing",
+      "intent": {
+        "type": "createProfileType",
+        "name": "Pad Footing 1200x1200",
+        "usage": "structural",
+        "profile": { "kind": "rect", "width": 1.2, "height": 1.2 },
+        "materialId": "$mat_concrete"
+      }
+    },
+    {
+      "as": "$open_door_type",
+      "intent": {
+        "type": "createOpeningType",
+        "name": "D-900 Fire Door",
+        "kind": "door",
+        "defaultWidth": 1.0,
+        "defaultHeight": 2.1,
+        "defaultSill": 0.0,
+        "operation": "singleSwing",
+        "frameMaterialId": "$mat_steel",
+        "panelMaterialId": "$mat_wood",
+        "fireRating": "EI60"
+      }
+    },
+    {
+      "as": "$cw_type",
+      "intent": {
+        "type": "createCurtainWallType",
+        "name": "Facade Glazing 1.5x1.5m",
+        "uGrid": { "mode": "fixedDistance", "spacing": 1.5 },
+        "vGrid": { "mode": "fixedDistance", "spacing": 1.5 },
+        "mullionProfileId": "$prof_mullion",
+        "transomProfileId": "$prof_transom",
+        "panelAssemblyId": "$asm_glazing"
+      }
+    },
+    {
+      "as": "$stair_type",
+      "intent": {
+        "type": "createStairType",
+        "name": "Monolithic RC Stair",
+        "construction": "monolithic",
+        "minTread": 0.25,
+        "maxRiser": 0.18,
+        "waistThickness": 0.16,
+        "materialId": "$mat_concrete",
+        "defaultRailingProfileId": "$prof_railing"
+      }
+    },
+    {
+      "as": "$bldg",
+      "intent": {
+        "type": "createBuilding",
+        "name": "Multi-Section Residential Block",
+        "kind": "residential",
+        "placement": { "position": [0.0, 0.0, 0.0], "rotationZ": 0.0 }
+      }
+    },
+    {
+      "as": "$sec_1",
+      "intent": {
+        "type": "createSection",
+        "buildingId": "$bldg",
+        "name": "Section 1 (West)",
+        "sectionCode": "S1",
+        "placement": { "position": [0.0, 0.0, 0.0], "rotationZ": 0.0 }
+      }
+    },
+    {
+      "as": "$sec_2",
+      "intent": {
+        "type": "createSection",
+        "buildingId": "$bldg",
+        "name": "Section 2 (East Wing Rotated 30deg)",
+        "sectionCode": "S2",
+        "placement": { "position": [18.0, 0.0, 0.0], "rotationZ": 0.5235987755982988 }
+      }
+    },
+    {
+      "as": "$grid_a",
+      "intent": {
+        "type": "createGridAxis",
+        "sectionId": "$sec_1",
+        "name": "A",
+        "start": [0.0, -1.5],
+        "end": [0.0, 11.5]
+      }
+    },
+    {
+      "as": "$grid_b",
+      "intent": {
+        "type": "createGridAxis",
+        "sectionId": "$sec_1",
+        "name": "B",
+        "start": [6.0, -1.5],
+        "end": [6.0, 11.5]
+      }
+    },
+    {
+      "as": "$grid_1",
+      "intent": {
+        "type": "createGridAxis",
+        "sectionId": "$sec_1",
+        "name": "1",
+        "start": [-1.5, 0.0],
+        "end": [13.5, 0.0]
+      }
+    },
+    {
+      "as": "$grid_2",
+      "intent": {
+        "type": "createGridAxis",
+        "sectionId": "$sec_1",
+        "name": "2",
+        "start": [-1.5, 5.0],
+        "end": [13.5, 5.0]
+      }
+    },
+    {
+      "as": "$s1_l1",
+      "intent": {
+        "type": "createStorey",
+        "sectionId": "$sec_1",
+        "name": "S1 Level 1",
+        "elevation": 0.0,
+        "height": 3.0,
+        "kind": "ground"
+      }
+    },
+    {
+      "as": "$s1_l2",
+      "intent": {
+        "type": "createStorey",
+        "sectionId": "$sec_1",
+        "name": "S1 Level 2",
+        "elevation": 3.0,
+        "height": 3.0,
+        "kind": "typical"
+      }
+    },
+    {
+      "as": "$s1_roof_lvl",
+      "intent": {
+        "type": "createStorey",
+        "sectionId": "$sec_1",
+        "name": "S1 Attic",
+        "elevation": 6.0,
+        "height": 2.4,
+        "kind": "attic"
+      }
+    },
+    {
+      "as": "$s2_l1",
+      "intent": {
+        "type": "createStorey",
+        "sectionId": "$sec_2",
+        "name": "S2 Level 1",
+        "elevation": 0.0,
+        "height": 3.0,
+        "kind": "ground"
+      }
+    },
+    {
+      "as": "$s1_slab_l1",
+      "intent": {
+        "type": "createSlab",
+        "storeyId": "$s1_l1",
+        "typeId": "$asm_slab",
+        "name": "S1 L1 Floor Slab",
+        "kind": "floor",
+        "structural": true,
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [0.0, 0.0],
+            [12.0, 0.0],
+            [12.0, 10.0],
+            [0.0, 10.0]
+          ]
+        }
+      }
+    },
+    {
+      "as": "$s1_slab_l2",
+      "intent": {
+        "type": "createSlab",
+        "storeyId": "$s1_l2",
+        "typeId": "$asm_slab",
+        "name": "S1 L2 Floor Slab",
+        "kind": "floor",
+        "structural": true,
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [0.0, 0.0],
+            [12.0, 0.0],
+            [12.0, 10.0],
+            [0.0, 10.0]
+          ]
+        }
+      }
+    },
+    {
+      "as": "$s1_wall_south",
+      "intent": {
+        "type": "createWall",
+        "storeyId": "$s1_l1",
+        "typeId": "$asm_wall_ext",
+        "name": "S1 South Curtain/Entry Wall",
+        "start": [0.0, 0.0],
+        "end": [8.0, 0.0],
+        "span": { "mode": "toStorey", "topStoreyId": "$s1_l2", "topOffset": 0.0 },
+        "structural": true,
+        "meta": { "mark": "W-S1" }
+      }
+    },
+    {
+      "as": "$s1_wall_curved",
+      "intent": {
+        "type": "createWall",
+        "storeyId": "$s1_l1",
+        "typeId": "$asm_wall_ext",
+        "name": "S1 Curved Corner Wall",
+        "curve": {
+          "kind": "arc",
+          "start": [8.0, 0.0],
+          "end": [12.0, 4.0],
+          "bulge": -0.41421356237309503
+        },
+        "span": { "mode": "toStorey", "topStoreyId": "$s1_l2", "topOffset": 0.0 },
+        "structural": true,
+        "meta": { "mark": "W-ARC" }
+      }
+    },
+    {
+      "as": "$s1_wall_west",
+      "intent": {
+        "type": "createWall",
+        "storeyId": "$s1_l1",
+        "typeId": "$asm_wall_ext",
+        "name": "S1 West Wall",
+        "start": [0.0, 10.0],
+        "end": [0.0, 0.0],
+        "span": { "mode": "toStorey", "topStoreyId": "$s1_l2", "topOffset": 0.0 },
+        "structural": true
+      }
+    },
+    {
+      "as": "$s1_wall_north",
+      "intent": {
+        "type": "createWall",
+        "storeyId": "$s1_l1",
+        "typeId": "$asm_wall_ext",
+        "name": "S1 North Wall",
+        "start": [12.0, 10.0],
+        "end": [0.0, 10.0],
+        "span": { "mode": "toStorey", "topStoreyId": "$s1_l2", "topOffset": 0.0 },
+        "structural": true
+      }
+    },
+    {
+      "as": "$s1_entry_door",
+      "intent": {
+        "type": "createOpening",
+        "hostId": "$s1_wall_south",
+        "name": "Main Entrance Door",
+        "kind": "door",
+        "typeId": "$open_door_type",
+        "offsetAlongAxis": 2.0,
+        "sillHeight": 0.0,
+        "width": 1.0,
+        "height": 2.1,
+        "meta": { "mark": "D-01" }
+      }
+    },
+    {
+      "as": "$s1_curtain_east",
+      "intent": {
+        "type": "createCurtainWall",
+        "storeyId": "$s1_l1",
+        "typeId": "$cw_type",
+        "name": "S1 East Facade Glazing",
+        "curve": { "kind": "line", "start": [12.0, 4.0], "end": [12.0, 10.0] },
+        "span": { "mode": "toStorey", "topStoreyId": "$s1_l2", "topOffset": 0.0 },
+        "meta": { "mark": "CW-E1" }
+      }
+    },
+    {
+      "as": "$col_b2",
+      "intent": {
+        "type": "createColumnAtGrid",
+        "storeyId": "$s1_l1",
+        "gridAId": "$grid_b",
+        "gridBId": "$grid_2",
+        "typeId": "$prof_col",
+        "name": "Column B-2",
+        "span": { "mode": "toStorey", "topStoreyId": "$s1_l2", "topOffset": 0.0 },
+        "structural": true,
+        "meta": { "mark": "K-B2" }
+      }
+    },
+    {
+      "as": "$footing_b2",
+      "intent": {
+        "type": "createFooting",
+        "storeyId": "$s1_l1",
+        "typeId": "$prof_footing",
+        "name": "Footing B-2",
+        "kind": "pad",
+        "elevationOffset": -0.22,
+        "geometry": {
+          "shape": "point",
+          "at": [6.0, 5.0],
+          "rotationZ": 0.0,
+          "depth": 0.6
+        },
+        "meta": { "mark": "F-B2" }
+      }
+    },
+    {
+      "as": "$beam_b1_b2",
+      "intent": {
+        "type": "createMember",
+        "storeyId": "$s1_l1",
+        "typeId": "$prof_ibeam",
+        "name": "Primary Beam B-2..B-3",
+        "role": "beam",
+        "curve": {
+          "kind": "line",
+          "start": [6.0, 5.0, 2.75],
+          "end": [6.0, 9.8, 2.75]
+        },
+        "meta": { "mark": "BM-01" }
+      }
+    },
+    {
+      "as": "$shaft_core",
+      "intent": {
+        "type": "createShaft",
+        "sectionId": "$sec_1",
+        "name": "Elevator & MEP Shaft",
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [8.0, 6.0],
+            [10.0, 6.0],
+            [10.0, 8.0],
+            [8.0, 8.0]
+          ]
+        },
+        "baseStoreyId": "$s1_l1",
+        "baseOffset": -0.3,
+        "topStoreyId": "$s1_l2",
+        "topOffset": 0.5,
+        "meta": { "mark": "SH-01" }
+      }
+    },
+    {
+      "as": "$stair_main",
+      "intent": {
+        "type": "createStair",
+        "storeyId": "$s1_l1",
+        "typeId": "$stair_type",
+        "name": "Main Staircase",
+        "span": { "mode": "toStorey", "topStoreyId": "$s1_l2", "topOffset": 0.0 },
+        "parts": [
+          {
+            "kind": "flight",
+            "path": { "kind": "line", "start": [2.0, 7.0], "end": [7.0, 7.0] },
+            "width": 1.2,
+            "riserCount": 18,
+            "startZ": 0.0,
+            "endZ": 3.0
+          }
+        ],
+        "meta": { "mark": "ST-01" }
+      }
+    },
+    {
+      "as": "$railing_stair",
+      "intent": {
+        "type": "createRailing",
+        "storeyId": "$s1_l1",
+        "typeId": "$prof_railing",
+        "name": "Main Stair Handrail",
+        "height": 0.95,
+        "source": {
+          "mode": "hosted",
+          "hostId": "$stair_main",
+          "side": "left",
+          "offset": 0.05
+        }
+      }
+    },
+    {
+      "as": "$s1_roof",
+      "intent": {
+        "type": "createRoof",
+        "storeyId": "$s1_roof_lvl",
+        "typeId": "$asm_roof",
+        "name": "Section 1 Pitched Roof",
+        "elevationOffset": 0.0,
+        "form": {
+          "mode": "footprint",
+          "geometry": {
+            "kind": "polygon",
+            "outer": [
+              [0.0, 0.0],
+              [12.0, 0.0],
+              [12.0, 10.0],
+              [0.0, 10.0]
+            ]
+          },
+          "defaultSlopeRad": 0.45,
+          "defaultOverhang": 0.4,
+          "edgeOverrides": [
+            { "edgeIndex": 1, "isGable": true },
+            { "edgeIndex": 3, "isGable": true }
+          ]
+        }
+      }
+    },
+    {
+      "as": "$s1_space_living",
+      "intent": {
+        "type": "createSpace",
+        "storeyId": "$s1_l1",
+        "name": "Living Area",
+        "function": "living",
+        "number": "101",
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [0.3, 0.3],
+            [5.8, 0.3],
+            [5.8, 4.8],
+            [0.3, 4.8]
+          ]
+        }
+      }
+    },
+    {
+      "as": "$s1_space_kitchen",
+      "intent": {
+        "type": "createSpace",
+        "storeyId": "$s1_l1",
+        "name": "Kitchen",
+        "function": "kitchen",
+        "number": "102",
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [6.2, 0.3],
+            [11.5, 0.3],
+            [11.5, 4.8],
+            [6.2, 4.8]
+          ]
+        }
+      }
+    },
+    {
+      "as": "$zone_apt_1",
+      "intent": {
+        "type": "createZone",
+        "sectionId": "$sec_1",
+        "name": "Apartment 101",
+        "kind": "apartment",
+        "unitCode": "APT-101",
+        "color": "#DCEEF8",
+        "spaceIds": ["$s1_space_living", "$s1_space_kitchen"]
+      }
+    },
+    {
+      "as": "$s2_slab_l1",
+      "intent": {
+        "type": "createSlab",
+        "storeyId": "$s2_l1",
+        "typeId": "$asm_slab",
+        "name": "S2 L1 Slab",
+        "kind": "floor",
+        "structural": true,
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [0.0, 0.0],
+            [8.0, 0.0],
+            [8.0, 8.0],
+            [0.0, 8.0]
+          ]
+        }
+      }
+    },
+    {
+      "as": "$s2_wall_south",
+      "intent": {
+        "type": "createWall",
+        "storeyId": "$s2_l1",
+        "typeId": "$asm_wall_ext",
+        "name": "S2 South Wall",
+        "start": [0.0, 0.0],
+        "end": [8.0, 0.0],
+        "structural": true
+      }
+    },
+    {
+      "as": "$s2_wall_east",
+      "intent": {
+        "type": "createWall",
+        "storeyId": "$s2_l1",
+        "typeId": "$asm_wall_ext",
+        "name": "S2 East Wall",
+        "start": [8.0, 0.0],
+        "end": [8.0, 8.0],
+        "structural": true
+      }
+    },
+    {
+      "as": "$s2_space",
+      "intent": {
+        "type": "createSpace",
+        "storeyId": "$s2_l1",
+        "name": "East Studio",
+        "function": "office",
+        "number": "201",
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [0.2, 0.2],
+            [7.8, 0.2],
+            [7.8, 7.8],
+            [0.2, 7.8]
+          ]
+        }
+      }
+    }
+  ]
+}
