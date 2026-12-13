@@ -1012,6 +1012,7 @@ export async function renderMrPage(
         <div class="viewport-stage" id="vp-stage">
           <div class="pin-layer" id="vp-pins"></div>
           <div class="viewport-legend">
+            <span data-assets role="status" style="max-width:230px;color:#92400e"></span>
             <span><i class="legend-dot" style="background:#16a34a;"></i>Добавлено (${detail.diff.summary.added})</span>
             <span><i class="legend-dot" style="background:#f59e0b;"></i>Изменено (${detail.diff.summary.modified})</span>
             <span><i class="legend-dot" style="background:#6366f1;"></i>Было (призрак)</span>

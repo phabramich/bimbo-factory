@@ -1679,6 +1679,18 @@ impl VcsStore {
     // ---------- Family Library ----------
 
     pub fn upsert_family(&mut self, record: &FamilyRecord) -> Result<FamilyRecord, VcsError> {
+        self.write_family(record, true)
+    }
+
+    pub fn create_family(&mut self, record: &FamilyRecord) -> Result<FamilyRecord, VcsError> {
+        self.write_family(record, false)
+    }
+
+    fn write_family(
+        &mut self,
+        record: &FamilyRecord,
+        allow_update: bool,
+    ) -> Result<FamilyRecord, VcsError> {
         let clean_slug = validate_slug(&record.slug)?;
         let clean_name = record.name.trim();
         if clean_name.is_empty() || clean_name.chars().count() > 256 {
@@ -1698,13 +1710,13 @@ impl VcsStore {
         let schema_json = serde_json::to_string(&record.params_schema)?;
         let def_json = serde_json::to_string(&record.definition)?;
 
-        self.conn.execute(
+        let changed = self.conn.execute(
             "INSERT INTO family_library (
                id, slug, name, description, category_json, hosting_json, kind, version,
                ifc_class_hint, tags_json, asset_sha256, params_schema_json, definition_json,
                created_by, created_at_ms, updated_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-             ON CONFLICT(id) DO UPDATE SET
+             ON CONFLICT DO UPDATE SET
                name = excluded.name,
                description = excluded.description,
                category_json = excluded.category_json,
@@ -1716,7 +1728,8 @@ impl VcsStore {
                asset_sha256 = COALESCE(excluded.asset_sha256, family_library.asset_sha256),
                params_schema_json = excluded.params_schema_json,
                definition_json = excluded.definition_json,
-               updated_at_ms = excluded.updated_at_ms",
+               updated_at_ms = excluded.updated_at_ms
+             WHERE ?17 AND family_library.id = excluded.id AND family_library.slug = excluded.slug",
             params![
                 record.id,
                 clean_slug,
@@ -1734,8 +1747,14 @@ impl VcsStore {
                 record.created_by.trim(),
                 created_at,
                 ts,
+                allow_update,
             ],
         )?;
+        if changed == 0 {
+            return Err(VcsError::AlreadyExists(format!(
+                "Семейство «{clean_slug}» уже существует. Выберите другой slug."
+            )));
+        }
         self.get_family(&record.id)
     }
 

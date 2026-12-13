@@ -595,6 +595,16 @@ impl FactoryState {
             schema.details["standards"] = serde_json::json!(standards);
             schema.details["treeHash"] = serde_json::json!(tree_hash);
             schema.details["conflictResolutions"] = serde_json::json!(resolutions);
+            let missing = self.engine.find_missing_assets(model)?;
+            schema.details["missingAssets"] = serde_json::json!(missing);
+            if !missing.is_empty() && schema.status == GateStatus::Pass {
+                schema.status = GateStatus::Warn;
+                schema.summary =
+                    format!("В хранилище не хватает ресурсов модели ({})", missing.len());
+                if out.overall_status == GateStatus::Pass {
+                    out.overall_status = GateStatus::Warn;
+                }
+            }
             if ctx.evaluation_mode == "conflictFallback" {
                 schema.status = GateStatus::Fail;
                 schema.summary = "Нет объединённой модели. Проверен только исходный снимок".into();

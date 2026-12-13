@@ -1,6 +1,7 @@
 import * as THREE from 'three';
+import { loadTemplate, placeInstance, releaseObjects } from './reviewAssets';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import type { Aabb3, Point3, RenderMesh, RenderPlan, ReviewSeverity, SemanticDiff, ThreadStatus } from '../api';
+import type { Aabb3, InstanceMeshRef, Point3, RenderMesh, RenderPlan, ReviewSeverity, SemanticDiff, ThreadStatus } from '../api';
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
@@ -22,6 +23,12 @@ interface FlyAnim {
   endTarget: THREE.Vector3;
   startMs: number;
   durationMs: number;
+}
+
+function extendBounds(bounds: Map<string, THREE.Box3>, id: string, aabb: Aabb3) {
+  const box = bounds.get(id) ?? new THREE.Box3();
+  box.expandByPoint(new THREE.Vector3(...aabb.min)).expandByPoint(new THREE.Vector3(...aabb.max));
+  bounds.set(id, box);
 }
 
 export class DiffViewport {
@@ -58,8 +65,10 @@ export class DiffViewport {
   private onPlacePin: ((point: Point3, entityId: string | null) => void) | null = null;
   private pointerDownPos = { x: 0, y: 0 };
 
-  private headMeshesById = new Map<string, RenderMesh>();
-  private baseMeshesById = new Map<string, RenderMesh>();
+  private highlighted: string[] = [];
+  private readonly headBounds = new Map<string, THREE.Box3>();
+  private readonly baseBounds = new Map<string, THREE.Box3>();
+  private assetRequest?: AbortController;
   private worldBox: THREE.Box3 | null = null;
   private flyAnim: FlyAnim | null = null;
   private animId = 0;
@@ -154,6 +163,7 @@ export class DiffViewport {
     for (const grp of [
       this.addedGroup,
       this.modifiedGroup,
+      this.deletedGroup,
       this.contextGroup,
       this.headOnlyGroup,
       this.baseOnlyGroup,
@@ -163,8 +173,10 @@ export class DiffViewport {
       }
     }
     const hits = raycaster.intersectObjects(targets, true);
-    if (hits.length > 0) {
-      const hit = hits[0];
+    // Edges and geometry hidden by the current cut cannot receive pins.
+    const hit = hits.find(h => h.object instanceof THREE.Mesh &&
+      (!this.clipEnabled || this.clipPlane.distanceToPoint(h.point) >= 0));
+    if (hit) {
       const entityId = (hit.object.userData?.entityId as string | undefined) ?? null;
       const pt: Point3 = [
         Math.round(hit.point.x * 100) / 100,
@@ -199,15 +211,33 @@ export class DiffViewport {
     this.clearGroup(this.baseOnlyGroup);
     this.clearGroup(this.linesGroup);
     this.clearGroup(this.highlightGroup);
-    this.headMeshesById.clear();
-    this.baseMeshesById.clear();
+    this.assetRequest?.abort();
+    this.highlighted = [];
+    this.headBounds.clear();
+    this.baseBounds.clear();
 
     const addedIds = new Set(diff.added.map((a) => a.id));
     const modifiedIds = new Set(diff.modified.map((m) => m.id));
     const deletedIds = new Set(diff.deleted.map((d) => d.id));
 
+    const oldRefs = new Map((basePlan.instances ?? []).map(ref => [ref.entityId, ref]));
+    for (const ref of headPlan.instances ?? []) {
+      const old = oldRefs.get(ref.entityId);
+      // The family type or host may change without a change to the instance JSON.
+      if (old && (old.sha256 !== ref.sha256 || old.materialOverrideColor !== ref.materialOverrideColor ||
+          old.transform.some((n, i) => n !== ref.transform[i]))) modifiedIds.add(ref.entityId);
+      extendBounds(this.headBounds, ref.entityId, ref.bbox);
+    }
+    for (const ref of basePlan.instances ?? []) extendBounds(this.baseBounds, ref.entityId, ref.bbox);
+    if (basePlan.instances?.length || headPlan.instances?.length) {
+      this.assetRequest = new AbortController();
+      const { signal } = this.assetRequest;
+      void this.loadAssets(basePlan.instances ?? [], headPlan.instances ?? [], addedIds, modifiedIds, deletedIds, signal)
+        .catch(() => { if (!signal.aborted) this.assetStatus('Ошибка загрузки внешней геометрии'); });
+    }
+
     for (const m of headPlan.meshes) {
-      this.headMeshesById.set(m.entityId, m);
+      extendBounds(this.headBounds, m.entityId, m.aabb);
       this.headOnlyGroup.add(this.buildMeshObject(m, m.color, Math.min(m.opacity, 0.95), false));
       if (addedIds.has(m.entityId)) {
         this.addedGroup.add(this.buildMeshObject(m, '#16a34a', 0.94, false));
@@ -219,7 +249,7 @@ export class DiffViewport {
     }
 
     for (const m of basePlan.meshes) {
-      this.baseMeshesById.set(m.entityId, m);
+      extendBounds(this.baseBounds, m.entityId, m.aabb);
       if (deletedIds.has(m.entityId)) {
         this.deletedGroup.add(this.buildMeshObject(m, '#ef4444', 0.48, false));
       } else if (modifiedIds.has(m.entityId)) {
@@ -238,17 +268,78 @@ export class DiffViewport {
     }
 
     const box = new THREE.Box3();
-    const aabb = headPlan.worldAabb ?? basePlan.worldAabb;
-    if (aabb) {
-      box.set(new THREE.Vector3(...aabb.min), new THREE.Vector3(...aabb.max));
-    } else {
-      box.set(new THREE.Vector3(0, 0, 0), new THREE.Vector3(16, 12, 6));
+    for (const aabb of [basePlan.worldAabb, headPlan.worldAabb]) {
+      if (aabb) box.expandByPoint(new THREE.Vector3(...aabb.min)).expandByPoint(new THREE.Vector3(...aabb.max));
     }
+    for (const ref of [...(headPlan.instances ?? []), ...(basePlan.instances ?? [])]) {
+      box.expandByPoint(new THREE.Vector3(...ref.bbox.min)).expandByPoint(new THREE.Vector3(...ref.bbox.max));
+    }
+    if (box.isEmpty()) box.set(new THREE.Vector3(0, 0, 0), new THREE.Vector3(16, 12, 6));
     this.worldBox = box;
     this.applyVisibility();
     if (!preserveCamera) {
       this.fitAll();
     }
+  }
+
+  private assetStatus(text: string) {
+    const status = this.container.querySelector<HTMLElement>('[data-assets]');
+    if (status) status.textContent = text;
+  }
+
+  private async loadAssets(base: InstanceMeshRef[], head: InstanceMeshRef[], added: Set<string>,
+    modified: Set<string>, deleted: Set<string>, signal: AbortSignal) {
+    this.assetStatus('Загрузка внешних ресурсов…');
+    const templates = new Map<string, THREE.Group | null>();
+    const missing = new Set<string>();
+    const outside = new Set<string>();
+    for (const isBase of [false, true]) {
+      for (const ref of isBase ? base : head) {
+        if (signal.aborted) return;
+        let template = templates.get(ref.sha256);
+        if (template === undefined) {
+          template = await loadTemplate(ref, signal).catch(() => null);
+          if (signal.aborted) {
+            if (template) releaseObjects(template);
+            return;
+          }
+          templates.set(ref.sha256, template);
+        }
+        const original = placeInstance(ref, template);
+        if (original.userData.fallback) {
+          missing.add(ref.entityId);
+        } else {
+          const declared = new THREE.Box3(new THREE.Vector3(...ref.bbox.min), new THREE.Vector3(...ref.bbox.max));
+          const measured = new THREE.Box3().setFromObject(original);
+          if (!declared.expandByScalar(0.001).containsBox(measured)) {
+            measured.setFromObject(original, true);
+            if (!declared.containsBox(measured)) outside.add(ref.entityId);
+          }
+          if (!measured.isEmpty()) {
+            (isBase ? this.baseBounds : this.headBounds).set(ref.entityId, measured);
+            this.worldBox?.union(measured);
+          }
+        }
+        (isBase ? this.baseOnlyGroup : this.headOnlyGroup).add(original);
+        if (isBase) {
+          if (deleted.has(ref.entityId)) this.deletedGroup.add(placeInstance(ref, template, '#ef4444', 0.48));
+          else if (modified.has(ref.entityId)) this.ghostGroup.add(placeInstance(ref, template, '#6366f1', 0.24));
+        } else if (added.has(ref.entityId)) {
+          this.addedGroup.add(placeInstance(ref, template, '#16a34a'));
+        } else if (modified.has(ref.entityId)) {
+          this.modifiedGroup.add(placeInstance(ref, template, '#f59e0b'));
+        } else {
+          this.contextGroup.add(placeInstance(ref, template, '#94a3b8', 0.3));
+        }
+      }
+    }
+    if (this.clipEnabled) this.setClipZ(this.clipPlane.constant);
+    this.highlightEntities(this.highlighted);
+    const warnings = [
+      missing.size && `Показаны только габариты у ${missing.size} объектов. Проверьте формат и наличие файлов.`,
+      outside.size && `За габарит семейства выходит геометрия ${outside.size} объектов. Проверьте размеры и точку вставки.`,
+    ].filter(Boolean);
+    this.assetStatus(warnings.join(' ') || `Внешние ресурсы · ${templates.size}`);
   }
 
   private buildMeshObject(
@@ -271,12 +362,12 @@ export class DiffViewport {
       normArr[i * 3 + 2] = mesh.normals[i][2];
     }
     geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+    geom.setIndex(mesh.indices);
     if (mesh.normals.length === mesh.positions.length) {
       geom.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
     } else {
       geom.computeVertexNormals();
     }
-    geom.setIndex(mesh.indices);
 
     const mat = new THREE.MeshStandardMaterial({
       color: new THREE.Color(hexColor),
@@ -308,24 +399,17 @@ export class DiffViewport {
   }
 
   private clearGroup(grp: THREE.Group): void {
-    while (grp.children.length > 0) {
-      const child = grp.children[0];
-      grp.remove(child);
-      child.traverse((obj) => {
-        if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.LineSegments) {
-          obj.geometry.dispose();
-          if (Array.isArray(obj.material)) {
-            obj.material.forEach((m) => m.dispose());
-          } else {
-            obj.material.dispose();
-          }
-        }
-      });
-    }
+    releaseObjects(grp);
+  }
+
+  private entityBounds(id: string) {
+    return this.viewMode === 'base' ? this.baseBounds.get(id)
+      : this.headBounds.get(id) ?? this.baseBounds.get(id);
   }
 
   setViewMode(mode: DiffViewMode): void {
     this.viewMode = mode;
+    this.highlightEntities(this.highlighted);
     this.applyVisibility();
   }
 
@@ -433,16 +517,13 @@ export class DiffViewport {
   }
 
   highlightEntities(entityIds: string[]): void {
+    this.highlighted = entityIds;
     this.clearGroup(this.highlightGroup);
     if (entityIds.length === 0) return;
 
     for (const id of entityIds) {
-      const mesh = this.headMeshesById.get(id) ?? this.baseMeshesById.get(id);
-      if (!mesh) continue;
-      const box = new THREE.Box3(
-        new THREE.Vector3(mesh.aabb.min[0] - 0.08, mesh.aabb.min[1] - 0.08, mesh.aabb.min[2] - 0.08),
-        new THREE.Vector3(mesh.aabb.max[0] + 0.08, mesh.aabb.max[1] + 0.08, mesh.aabb.max[2] + 0.08),
-      );
+      const box = this.entityBounds(id)?.clone().expandByScalar(0.08);
+      if (!box) continue;
       const helper = new THREE.Box3Helper(box, 0x2563eb);
       this.highlightGroup.add(helper);
     }
@@ -488,19 +569,10 @@ export class DiffViewport {
       dist = Math.max(diag * 1.4, 6.5);
     } else if (entityIds.length > 0) {
       for (const id of entityIds) {
-        const m = this.headMeshesById.get(id) ?? this.baseMeshesById.get(id);
-        if (m) {
-          target = new THREE.Vector3(
-            0.5 * (m.aabb.min[0] + m.aabb.max[0]),
-            0.5 * (m.aabb.min[1] + m.aabb.max[1]),
-            0.5 * (m.aabb.min[2] + m.aabb.max[2]),
-          );
-          const diag = Math.hypot(
-            m.aabb.max[0] - m.aabb.min[0],
-            m.aabb.max[1] - m.aabb.min[1],
-            m.aabb.max[2] - m.aabb.min[2],
-          );
-          dist = Math.max(diag * 1.4, 6.5);
+        const box = this.entityBounds(id);
+        if (box) {
+          target = box.getCenter(new THREE.Vector3());
+          dist = Math.max(box.getSize(new THREE.Vector3()).length() * 1.4, 6.5);
           break;
         }
       }
@@ -566,6 +638,9 @@ export class DiffViewport {
     this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp);
     this.controls.dispose();
+    this.assetRequest?.abort();
+    releaseObjects(this.scene);
     this.renderer.dispose();
+    this.renderer.domElement.remove();
   }
 }

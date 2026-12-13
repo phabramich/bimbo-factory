@@ -86,7 +86,13 @@ function renderGateJobDetails(
 
   if (gate.id === 'schema') {
     const errors = (Array.isArray(details['errors']) ? details['errors'] : []) as SchemaErrorItem[];
+    const missing = Array.isArray(details.missingAssets) ? details.missingAssets : [];
+    const resources = missing.length ? `<div class="card" style="background:var(--amber-bg);overflow-wrap:anywhere">
+      Не найдены файлы по SHA-256. Загрузите их в библиотеку и повторите проверку.
+      ${missing.map(hash => `<div class="mono">${esc(String(hash))}</div>`).join('')}
+    </div>` : '';
     if (errors.length === 0) {
+      if (gate.status !== 'pass') return `<p>${esc(gate.summary)}</p>${resources}`;
       return `
         <div class="job-ok-banner">
           ✅ Все инварианты схемы BIMbo пройдены (${esc(gate.summary)}).
@@ -94,6 +100,7 @@ function renderGateJobDetails(
       `;
     }
     return `
+      ${resources}
       <table class="table">
         <thead>
           <tr>

@@ -1343,6 +1343,19 @@ mod tests {
         assert!(asset_arr.len() >= 2);
         let glb_sha = asset_arr[0]["sha256"].as_str().unwrap().to_owned();
 
+        let (st, err) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/library/families",
+            Some(json!({
+                "slug":"param-kitchen-module", "name":"Duplicate", "category":"casework",
+                "assetSha256":glb_sha, "bboxMin":[0,0,0], "bboxMax":[1,1,1]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["code"], "ALREADY_EXISTS");
+
         let (st, asset_dl) =
             send_raw(&app, &format!("/factory/api/v1/assets/{glb_sha}/download")).await;
         assert_eq!(st, StatusCode::OK);

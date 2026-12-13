@@ -504,9 +504,19 @@ export interface RenderLine {
   color: string;
 }
 
+export interface InstanceMeshRef {
+  entityId: string;
+  sha256: string;
+  format: string;
+  transform: number[];
+  bbox: Aabb3;
+  materialOverrideColor?: string;
+}
+
 export interface RenderPlan {
   revision: number;
   meshes: RenderMesh[];
+  instances?: InstanceMeshRef[];
   lines: RenderLine[];
   worldAabb: Aabb3 | null;
 }

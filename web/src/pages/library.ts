@@ -224,11 +224,14 @@ export async function renderLibraryPage(
   };
 
   const openCreateFamilyModal = (asset: AssetRecord) => {
-    const baseSlug = asset.name
+    const stem = asset.name
       .toLowerCase()
       .replace(/\.[^.]+$/, '')
       .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'custom-asset';
+      .replace(/^-+|-+$/g, '').slice(0, 56) || 'custom-asset';
+    const taken = new Set(families.map(f => f.slug));
+    let baseSlug = stem;
+    for (let n = 2; taken.has(baseSlug); n++) baseSlug = `${stem}-${n}`;
     modalEl.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal">
@@ -261,20 +264,14 @@ export async function renderLibraryPage(
                 <input class="input mono" id="cf-ifc" value="IFCBUILDINGELEMENTPROXY" />
               </label>
             </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
-              <label>
-                <div style="font-size:12px;color:var(--text-muted);">Ширина X (м)</div>
-                <input class="input" type="number" step="0.1" id="cf-w" value="1.0" />
-              </label>
-              <label>
-                <div style="font-size:12px;color:var(--text-muted);">Глубина Y (м)</div>
-                <input class="input" type="number" step="0.1" id="cf-d" value="1.0" />
-              </label>
-              <label>
-                <div style="font-size:12px;color:var(--text-muted);">Высота Z (м)</div>
-                <input class="input" type="number" step="0.1" id="cf-h" value="1.0" />
-              </label>
+            <div id="cf-measure" role="status" style="font-size:13px">Измеряем геометрию GLB…</div>
+            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">
+              ${['Ширина X', 'Глубина Y', 'Высота Z', 'Мин. X', 'Мин. Y', 'Мин. Z'].map((label, i) => `
+                <label style="min-width:0;font-size:12px;color:var(--text-muted)">${label} (м)
+                  <input class="input" type="number" step="any" style="width:100%" data-dimension="${i}" disabled />
+                </label>`).join('')}
             </div>
+            <small>Минимальные координаты отсчитываются от точки вставки. Правка габаритов не масштабирует геометрию.</small>
             <label>
               <div style="font-size:12px;color:var(--text-muted);">Описание</div>
               <textarea class="textarea" id="cf-desc">${esc(asset.description || 'Корпоративное 3D-семейство на основе GLB ассета')}</textarea>
@@ -282,20 +279,42 @@ export async function renderLibraryPage(
           </div>
           <div class="actions-row" style="justify-content:flex-end;margin-top:14px;">
             <button class="btn" id="cf-cancel">Отмена</button>
-            <button class="btn btn-primary" id="cf-ok">Сохранить в библиотеку</button>
+            <button class="btn btn-primary" id="cf-ok" disabled>Сохранить в библиотеку</button>
           </div>
         </div>
       </div>
     `;
-    modalEl.querySelector('#cf-cancel')?.addEventListener('click', () => (modalEl.innerHTML = ''));
-    modalEl.querySelector('#cf-ok')?.addEventListener('click', async () => {
+    const controller = new AbortController();
+    const save = modalEl.querySelector<HTMLButtonElement>('#cf-ok')!;
+    const status = modalEl.querySelector<HTMLElement>('#cf-measure')!;
+    const fields = Array.from(modalEl.querySelectorAll<HTMLInputElement>('[data-dimension]'));
+    modalEl.querySelector('#cf-cancel')?.addEventListener('click', () => {
+      controller.abort();
+      modalEl.innerHTML = '';
+    });
+    void import('../viewer/reviewAssets').then(async ({ measureFamily }) => {
+      const { min, max } = await measureFamily(asset.sha256, controller.signal);
+      if (!save.isConnected) return;
+      const dimensions = [...max.map((v, i) => v - min[i]), ...min];
+      fields.forEach((field, i) => field.value = String(Number(dimensions[i].toFixed(6))));
+      status.textContent = 'Габариты измерены по GLB в осях модели. Проверьте точку вставки.';
+    }).catch(() => {
+      status.textContent = 'Не удалось прочитать геометрию. Проверьте GLB или задайте габариты вручную.';
+    }).finally(() => {
+      fields.forEach(field => field.disabled = false);
+      save.disabled = false;
+    });
+    save.addEventListener('click', async () => {
       const slugVal = (modalEl.querySelector<HTMLInputElement>('#cf-slug')?.value ?? '').trim();
       const nameVal = (modalEl.querySelector<HTMLInputElement>('#cf-name')?.value ?? '').trim();
       const category = modalEl.querySelector<HTMLSelectElement>('#cf-cat')?.value ?? 'generic';
       const ifcClassHint = (modalEl.querySelector<HTMLInputElement>('#cf-ifc')?.value ?? '').trim() || undefined;
-      const wVal = Math.max(Number(modalEl.querySelector<HTMLInputElement>('#cf-w')?.value ?? 1), 0.1);
-      const dVal = Math.max(Number(modalEl.querySelector<HTMLInputElement>('#cf-d')?.value ?? 1), 0.1);
-      const hVal = Math.max(Number(modalEl.querySelector<HTMLInputElement>('#cf-h')?.value ?? 1), 0.1);
+      const values = fields.map(field => field.valueAsNumber);
+      if (!values.every(Number.isFinite) || values.slice(0, 3).some(v => v <= 0)) {
+        ctx.toast('Укажите положительные размеры и координаты нижнего угла в метрах.', true);
+        return;
+      }
+      const [width, depth, height, x, y, z] = values;
       const description = (modalEl.querySelector<HTMLTextAreaElement>('#cf-desc')?.value ?? '').trim();
       try {
         await api.createFamily({
@@ -305,8 +324,8 @@ export async function renderLibraryPage(
           category,
           hosting: 'floor',
           assetSha256: asset.sha256,
-          bboxMin: [-0.5 * wVal, -0.5 * dVal, 0.0],
-          bboxMax: [0.5 * wVal, 0.5 * dVal, hVal],
+          bboxMin: [x, y, z],
+          bboxMax: [x + width, y + depth, z + height],
           ifcClassHint,
           tags: asset.tags,
         });
@@ -808,7 +827,7 @@ export async function renderLibraryPage(
                             <div class="actions-row" style="gap:6px;">
                               <a class="btn btn-sm btn-primary" href="${api.assetDownloadUrl(a.sha256)}" download="${esc(a.name)}">⬇ Скачать</a>
                               ${
-                                a.format === 'glb' && linkedFams.length === 0
+                                a.format === 'glb'
                                   ? `<button class="btn btn-sm" data-create-fam="${esc(a.sha256)}">+ Семейство</button>`
                                   : ''
                               }

@@ -2152,7 +2152,7 @@ pub async fn create_family(
         updated_at_ms: 0,
     };
 
-    let saved = state.lock_vcs()?.upsert_family(&record)?;
+    let saved = state.lock_vcs()?.create_family(&record)?;
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
