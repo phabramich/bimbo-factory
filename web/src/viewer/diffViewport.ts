@@ -10,6 +10,7 @@ export type DiffViewMode = 'diff' | 'head' | 'base';
 export interface ViewportPin {
   id: string;
   label: string;
+  title: string;
   severity: ReviewSeverity;
   status: ThreadStatus;
   point: Point3;
@@ -57,8 +58,10 @@ export class DiffViewport {
   private showPins = true;
 
   private pins: ViewportPin[] = [];
-  private pinElements: Array<{ pin: ViewportPin; el: HTMLButtonElement }> = [];
+  private pinElements: Array<{ pin: ViewportPin; el: HTMLButtonElement; line: HTMLElement }> = [];
   private activePinId: string | null = null;
+  private readonly lastPinView = new THREE.Matrix4();
+  private pinsDirty = false;
   private onPinClick: ((pin: ViewportPin) => void) | null = null;
 
   private placePinMode = false;
@@ -74,15 +77,15 @@ export class DiffViewport {
   private animId = 0;
   private resizeObs: ResizeObserver;
 
-  constructor(container: HTMLElement, pinLayer: HTMLElement) {
+  constructor(container: HTMLElement, pinLayer: HTMLElement, private readonly assetLabel: HTMLElement) {
     this.container = container;
     this.pinLayer = pinLayer;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#f1f5f9');
 
-    const w = Math.max(container.clientWidth, 400);
-    const h = Math.max(container.clientHeight, 360);
+    const w = Math.max(container.clientWidth, 100);
+    const h = Math.max(container.clientHeight, 100);
     this.camera = new THREE.PerspectiveCamera(45, w / h, 0.1, 1000);
     this.camera.position.set(22, -18, 16);
     this.camera.up.set(0, 0, 1);
@@ -138,6 +141,7 @@ export class DiffViewport {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.pinsDirty = true;
   }
 
   private handlePointerDown = (e: PointerEvent): void => {
@@ -283,8 +287,7 @@ export class DiffViewport {
   }
 
   private assetStatus(text: string) {
-    const status = this.container.querySelector<HTMLElement>('[data-assets]');
-    if (status) status.textContent = text;
+    this.assetLabel.textContent = text;
   }
 
   private async loadAssets(base: InstanceMeshRef[], head: InstanceMeshRef[], added: Set<string>,
@@ -486,6 +489,7 @@ export class DiffViewport {
   }
 
   setPins(pins: ViewportPin[], onClick: (pin: ViewportPin) => void): void {
+    this.pinsDirty = true;
     this.pins = pins;
     this.onPinClick = onClick;
     this.pinLayer.innerHTML = '';
@@ -499,13 +503,17 @@ export class DiffViewport {
         btn.classList.add('active');
       }
       btn.textContent = pin.label;
+      btn.title = pin.title;
+      btn.setAttribute('aria-label', pin.label + ' · ' + pin.title);
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         this.setActivePin(pin.id);
         this.onPinClick?.(pin);
       });
-      this.pinLayer.appendChild(btn);
-      this.pinElements.push({ pin, el: btn });
+      const line = document.createElement('span');
+      line.className = 'pin-line';
+      this.pinLayer.append(line, btn);
+      this.pinElements.push({ pin, el: btn, line });
     }
   }
 
@@ -535,9 +543,13 @@ export class DiffViewport {
     const size = new THREE.Vector3();
     this.worldBox.getCenter(center);
     this.worldBox.getSize(size);
-    const radius = Math.max(size.length() * 0.65, 8);
+    // Fit the enclosing sphere in the narrower camera angle, including portrait panes.
+    const halfAngle = Math.atan(Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) * Math.min(this.camera.aspect, 1));
+    const distance = Math.max(size.length() * 0.54 / Math.sin(halfAngle), 1);
+    this.camera.far = Math.max(1000, distance * 3);
+    this.camera.updateProjectionMatrix();
     const endTarget = center.clone();
-    const endPos = center.clone().add(new THREE.Vector3(radius * 0.95, -radius * 0.95, radius * 0.68));
+    const endPos = center.clone().add(new THREE.Vector3(0.95, -0.95, 0.68).setLength(distance));
     this.flyAnim = {
       startPos: this.camera.position.clone(),
       endPos,
@@ -592,26 +604,39 @@ export class DiffViewport {
 
   private updatePinOverlay(): void {
     if (!this.showPins || this.pins.length === 0) return;
+    if (!this.pinsDirty && this.lastPinView.equals(this.camera.matrixWorldInverse)) return;
+    this.pinsDirty = false;
+    this.lastPinView.copy(this.camera.matrixWorldInverse);
     const w = this.container.clientWidth;
     const h = this.container.clientHeight;
     const v = new THREE.Vector3();
 
-    for (const { pin, el } of this.pinElements) {
+    // Separate neighbouring labels in screen space only. The line ends at the original 3D anchor.
+    const placed: Array<[number,number]> = [];
+    for (const { pin, el, line } of this.pinElements) {
       v.set(pin.point[0], pin.point[1], pin.point[2]);
       v.project(this.camera);
-      if (v.z > 1 || v.z < -1) {
-        el.style.display = 'none';
-        continue;
-      }
+      el.hidden = line.hidden = Math.abs(v.z) > 1 || Math.abs(v.x) > 1 || Math.abs(v.y) > 1;
+      if (el.hidden) continue;
       const x = (v.x * 0.5 + 0.5) * w;
       const y = (-v.y * 0.5 + 0.5) * h;
-      if (x < -40 || x > w + 40 || y < -40 || y > h + 40) {
-        el.style.display = 'none';
-        continue;
+      const cx = THREE.MathUtils.clamp(x, 23, w - 23);
+      let cy = THREE.MathUtils.clamp(y - 18, 15, h - 15);
+      for (let i = 0; i < 10; i++) {
+        const row = y + (i % 2 ? 1 : -1) * (18 + Math.floor(i / 2) * 30);
+        if (row < 15 || row > h - 15) continue;
+        if (placed.every(([px,py]) => Math.abs(cx-px) >= 46 || Math.abs(row-py) >= 30)) {
+          cy = row;
+          break;
+        }
       }
-      el.style.display = 'inline-flex';
-      el.style.left = `${x.toFixed(1)}px`;
-      el.style.top = `${y.toFixed(1)}px`;
+      placed.push([cx,cy]);
+      el.style.left = cx + 'px';
+      el.style.top = cy + 'px';
+      line.style.left = x + 'px';
+      line.style.top = y + 'px';
+      line.style.width = Math.hypot(cx-x, cy-y) + 'px';
+      line.style.transform = `rotate(${Math.atan2(cy-y, cx-x)}rad)`;
     }
   }
 

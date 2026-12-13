@@ -5,7 +5,7 @@ import {
   type BuildArtifactRecord,
   type RoomRow,
   type ConflictChoice,
-  type GateResult,
+  type MetricDelta,
   type GateRunRecord,
   type MrDetailResponse,
   type Point3,
@@ -22,7 +22,8 @@ import {
   fmtBytes,
   fmtDate,
   fmtDelta,
-  gateIcon,
+  gateStatusBadge,
+  shortGateName,
   severityBadge,
   sourceLabel,
 } from '../components/format';
@@ -86,18 +87,24 @@ function roomCell(room: RoomRow | null) {
 
 function roomReview(changes: MrDetailResponse['roomChanges'], slug: string, mrNumber: number) {
   if (!changes.length) return '';
-  return `<details class="card" style="margin-bottom:14px;overflow:auto" ${changes.length <= 8 ? 'open' : ''}>
-    <summary style="cursor:pointer;font-weight:700">Изменения по помещениям (${changes.length})</summary>
-    <table class="table"><thead><tr><th>Было</th><th>Стало</th><th>Δ площади</th><th>В модели</th></tr></thead>
+  return `<details class="report-details rooms">
+    <summary>Изменения по помещениям (${changes.length})</summary>
+    <div class="table-wrap"><table class="table"><thead><tr><th>Было</th><th>Стало</th><th>Δ площади</th><th>В модели</th></tr></thead>
     <tbody>${changes.map(({ id, before, after, outlineChanged }) => {
       const delta = (after?.areaM2 ?? 0) - (before?.areaM2 ?? 0);
       const note = !before ? 'Добавлено' : !after ? 'Удалено' : outlineChanged ? 'Новый контур' : 'Изменено';
       return `<tr><td>${roomCell(before)}</td><td>${roomCell(after)}</td>
         <td><span class="mono ${deltaClass(delta)}">${fmtDelta(delta, 3)} м²</span><br>${note}</td>
         <td><a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: id })}" title="${esc(id)}">В 3D</a></td></tr>`;
-    }).join('')}</tbody></table>
+    }).join('')}</tbody></table></div>
   </details>`;
 }
+
+const modeNames: Record<string, string> = {
+  mergedResult: 'Результат слияния', resolvedResult: 'Слияние с выбранными решениями',
+  conflictFallback: 'Есть конфликт. Только исходная ветка', historicalMerge: 'Сохранённое слияние',
+  closedSnapshot: 'Снимок закрытого запроса',
+};
 
 const TAB_LABELS: Record<MrTab, string> = {
   overview: 'Обзор',
@@ -105,7 +112,7 @@ const TAB_LABELS: Record<MrTab, string> = {
   diff: 'Изменения',
   conflicts: 'Конфликты',
   artifacts: 'Артефакты',
-  '3d': '3D Ревью',
+  '3d': '3D-ревью',
 };
 
 export async function renderMrPage(
@@ -115,6 +122,7 @@ export async function renderMrPage(
   ctx: PageContext,
   initialTab: MrTab = 'overview',
   initialFocusTarget?: MrFocusTarget,
+  query?: URLSearchParams,
 ): Promise<() => void> {
   let disposed = false;
   let viewport: DiffViewport | null = null;
@@ -153,7 +161,7 @@ export async function renderMrPage(
 
   // Persistent 3D state while staying inside 3D tab
   let sidebar3dTab: 'threads' | 'diff' | 'conflicts' =
-    detail.mergeCheck.conflicts.length > 0 ? 'conflicts' : 'threads';
+    detail.mergeCheck.conflicts.length > 0 && !target?.threadId ? 'conflicts' : 'threads';
   let viewMode: DiffViewMode = 'diff';
   let showGhost = true;
   let showContext = true;
@@ -165,7 +173,7 @@ export async function renderMrPage(
   ctx.setBreadcrumbs([
     { label: 'Объекты', href: '#/' },
     { label: repoDetail.repo.name, href: `#/repos/${encSlug}` },
-    { label: 'Merge Requests', href: `#/repos/${encSlug}/mrs` },
+    { label: 'Запросы на слияние', href: `#/repos/${encSlug}/mrs` },
     { label: `!${mrNumber} (${TAB_LABELS[currentTab]})` },
   ]);
 
@@ -199,48 +207,30 @@ export async function renderMrPage(
   };
 
   mainEl.innerHTML = `
-    <div style="margin-bottom:8px;">
-      <a href="#/repos/${encSlug}/mrs" style="font-size:12.5px;color:var(--text-muted);">← Ко всем Merge Requests</a>
-    </div>
-
-    <div class="page-header" style="margin-bottom:12px;">
-      <div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="mono badge badge-muted">!${detail.mr.number}</span>
-          <h1 class="page-title" style="font-size:20px;">${esc(detail.mr.title)}</h1>
-          <span class="badge ${isMerged ? 'badge-info' : isClosed ? 'badge-muted' : detail.mergeCheck.canMerge ? 'badge-pass' : 'badge-warn'}">
-            ${isMerged ? 'Merged' : isClosed ? 'Closed' : detail.mergeCheck.canMerge ? 'Ready to Merge' : 'Review / Blocked'}
-          </span>
-          <span class="badge badge-muted mono">${esc(detail.evaluationMode)}</span>
-        </div>
-        <p class="page-subtitle">
-          <span class="mono">${esc(detail.mr.sourceBranch)}</span> (${esc(detail.mr.headCommit.slice(0, 8))})
-          → <span class="mono">${esc(detail.mr.targetBranch)}</span> (${esc(detail.mr.baseCommit.slice(0, 8))})
-          · Автор: <b>${esc(detail.mr.author)}</b>
-        </p>
-      </div>
+    <div class="mr-head">
       <div class="actions-row">
-        <button class="btn" id="btn-recheck">↻ Перезапустить CI + AI</button>
-        ${
-          detail.mr.status === 'open' && openFixesCount > 0
-            ? `<button class="btn btn-amber" id="btn-apply-all">⚡ Применить все AI-фиксы (${openFixesCount})</button>`
-            : ''
-        }
-        ${detail.sourceWorkspaceDocId ? `<a class="btn" href="${studioUrl(detail.sourceWorkspaceDocId)}" target="_blank" rel="noreferrer">
-          Править в 3D Studio ↗
-        </a>` : ''}
-        ${
-          !isMerged
-            ? `<button class="btn" id="btn-toggle-status">${isClosed ? 'Переоткрыть MR' : 'Закрыть MR'}</button>`
-            : ''
-        }
-        ${
-          detail.mr.status === 'open'
-            ? `<button class="btn btn-emerald" id="btn-merge" ${readyToSubmit() ? '' : 'disabled'} title="${esc(detail.mergeCheck.blockedReasons.join(' | '))}">
-                 ${hasConflicts ? 'Проверить и слить' : 'Merge'} в ${esc(detail.mr.targetBranch)}
-               </button>`
-            : ''
-        }
+        <h1 class="page-title"><span class="mono">!${detail.mr.number}</span> ${esc(detail.mr.title)}</h1>
+        <button id="mr-tools" class="btn btn-sm" aria-controls="mr-actions" aria-expanded="false">Действия</button>
+        <span class="badge ${isMerged || isClosed ? 'badge-muted' : detail.mergeCheck.canMerge ? 'badge-pass' : 'badge-fail'}">
+          ${isMerged ? 'Слит' : isClosed ? 'Закрыт' : detail.mergeCheck.canMerge ? 'Можно слить' : 'Слияние заблокировано'}
+        </span>
+      </div>
+      <div class="meta">${esc(detail.mr.author)} ·
+        <span class="mono">${esc(detail.mr.sourceBranch)} (${esc(detail.mr.headCommit.slice(0,8))})
+          → ${esc(detail.mr.targetBranch)} (${esc(detail.mr.baseCommit.slice(0,8))})</span>
+        · ${esc(modeNames[detail.evaluationMode] ?? detail.evaluationMode)}
+      </div>
+      <div class="actions-row mr-actions" id="mr-actions">
+        <button class="btn" id="compare-plans">Сравнить планы MR</button>
+        ${detail.sourceWorkspaceDocId ? `<a class="btn" href="${studioUrl(detail.sourceWorkspaceDocId)}" target="_blank" rel="noreferrer">Править в Studio ↗</a>` : ''}
+        <button class="btn" id="btn-recheck">Повторить проверку</button>
+        ${detail.mr.status === 'open' && openFixesCount > 0
+            ? `<button class="btn" id="btn-apply-all">Применить исправления (${openFixesCount})</button>` : ''}
+        ${!isMerged ? `<button class="btn quiet" id="btn-toggle-status">${isClosed ? 'Переоткрыть MR' : 'Закрыть MR'}</button>` : ''}
+        ${detail.mr.status === 'open'
+            ? `<button class="btn btn-primary" id="btn-merge" ${readyToSubmit() ? '' : 'disabled'} title="${esc(detail.mergeCheck.blockedReasons.join(' | '))}">
+                 ${hasConflicts ? 'Проверить и слить' : 'Слить'} в ${esc(detail.mr.targetBranch)}
+               </button>` : ''}
       </div>
     </div>
 
@@ -264,46 +254,48 @@ export async function renderMrPage(
     }
     ${
       detail.mr.status === 'open' && detail.mergeCheck.blockedReasons.length > 0
-        ? `<div class="card" style="padding:10px 14px;margin-bottom:12px;background:var(--red-bg);border-color:#fecaca;color:#991b1b;font-size:13px;">
-             <b>Причины блокировки merge:</b> ${detail.mergeCheck.blockedReasons.map(esc).join(' · ')}
-           </div>`
+        ? `<div class="blocked">${detail.mergeCheck.blockedReasons.map(r=>esc(r.replace(/^3D BVH Delta Clashes: /,'').replace(/^Корпоративные стандарты: Блокеров: /,'По стандартам блокеров '))).join(' · ')}</div>`
         : ''
     }
 
-    <div class="tabs mr-tabs">
+    <nav class="tabs mr-tabs" aria-label="Запрос на слияние">
       <a class="tab-btn ${currentTab === 'overview' ? 'active' : ''}" href="${mrHrefBase}">
-        📋 Обзор и обсуждение (${detail.threads.length})
+        Обсуждение (${detail.threads.length})
       </a>
       <a class="tab-btn ${currentTab === 'pipelines' ? 'active' : ''}" href="${mrHrefBase}/pipelines">
-        ⚙️ Пайплайны
+        Пайплайны
       </a>
       <a class="tab-btn ${currentTab === 'diff' ? 'active' : ''}" href="${mrHrefBase}/diff">
-        🧩 Изменения (+${detail.diff.summary.added} ~${detail.diff.summary.modified} -${detail.diff.summary.deleted})
+        Изменения (+${detail.diff.summary.added} ~${detail.diff.summary.modified} -${detail.diff.summary.deleted})
       </a>
       ${
         hasConflicts
           ? `<a class="tab-btn ${currentTab === 'conflicts' ? 'active' : ''}" href="${mrHrefBase}/conflicts" style="color:var(--red);">
-               ⚠️ Конфликты (${detail.mergeCheck.conflicts.length})
+               Конфликты (${detail.mergeCheck.conflicts.length})
              </a>`
           : ''
       }
       <a class="tab-btn ${currentTab === 'artifacts' ? 'active' : ''}" href="${mrHrefBase}/artifacts">
-        📦 Артефакты
+        Артефакты
       </a>
       <a class="tab-btn tab-3d ${currentTab === '3d' ? 'active' : ''}" href="${mrHrefBase}/3d">
-        🧊 3D Ревью
+        3D-ревью
       </a>
-    </div>
+    </nav>
 
     <div id="mr-tab-body"></div>
   `;
+  mainEl.querySelector('.mr-tabs .active')?.setAttribute('aria-current', 'page');
+
+  const tools = mainEl.querySelector<HTMLButtonElement>('#mr-tools')!;
+  tools.onclick = () => tools.setAttribute('aria-expanded', String(tools.getAttribute('aria-expanded') !== 'true'));
 
   // Wire top MR action buttons
   mainEl.querySelector('#btn-recheck')?.addEventListener('click', async () => {
     try {
       invalidatePlanCache(slug, mrNumber);
       await api.checkMr(slug, mrNumber);
-      ctx.toast('Гейты CI + AI перепроверены');
+      ctx.toast('Проверки завершены');
       await renderInner(currentTab);
     } catch (err) {
       ctx.toast(String(err), true);
@@ -326,7 +318,7 @@ export async function renderMrPage(
     try {
       invalidatePlanCache(slug, mrNumber);
       await api.applyAllFixes(slug, mrNumber);
-      ctx.toast('Все AI-фиксы применены в ветку, гейты обновлены');
+      ctx.toast('Исправления применены. Ветка проверена заново.');
       await renderInner(currentTab);
     } catch (err) {
       ctx.toast(String(err), true);
@@ -350,38 +342,39 @@ export async function renderMrPage(
   });
 
   const bodyEl = mainEl.querySelector<HTMLElement>('#mr-tab-body')!;
-  const comparison=document.createElement('button');
-  comparison.className='btn btn-sm';
-  comparison.textContent='Сравнить планы MR';
-  comparison.style.marginBottom='12px';
+  const comparison=mainEl.querySelector<HTMLButtonElement>('#compare-plans')!;
   comparison.onclick=async()=>{
     const {openDesign}=await import('../../../vendor/bimbo-core/clients/viewer/src/design');
+    if(!comparison.isConnected) return;
     openDesign({title:'MR !'+mrNumber+' · '+detail.mr.targetBranch+' → '+(detail.evaluationMode==='mergedResult'?'результат слияния':detail.evaluationMode),
       request:query=>api.design(slug,query,{mr:mrNumber,expectedBaseCommit:detail.mr.baseCommit,
         expectedHeadCommit:detail.mr.headCommit,expectedMode:detail.evaluationMode})});
   };
-  bodyEl.before(comparison);
 
+
+  const anchored = detail.threads.filter(t=>t.anchor.point);
+  const pinNumbers = new Map(anchored.map((thread,index)=>[thread.id,index+1]));
   const renderThreadCardHtml = (t: ReviewThreadRecord, compact3d: boolean): string => {
     const focusLink = buildMr3dLink(slug, mrNumber, { threadId: t.id });
     return `
       <div class="thread-card ${t.status === 'resolved' ? 'resolved' : ''} ${selectedThreadId === t.id ? 'selected' : ''}" data-thread-id="${esc(t.id)}">
         <div class="thread-header">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span class="badge badge-muted">${sourceLabel(t.source)}</span>
+            ${t.anchor.point ? `<span class="mono">№${pinNumbers.get(t.id)}</span>` : ''}
+            <span class="badge badge-muted">${t.ruleCode === 'AI_TEP_SUMMARY' ? 'Расчёт ТЭП' : sourceLabel(t.source)}</span>
             ${severityBadge(t.severity)}
-            ${t.status === 'resolved' ? `<span class="badge badge-pass">Resolved</span>` : ''}
+            ${t.status === 'resolved' ? `<span class="badge badge-pass">Снято</span>` : ''}
           </div>
           <div class="actions-row" style="gap:4px;">
             ${
               t.anchor.point || t.anchor.entityIds.length > 0
                 ? compact3d
-                  ? `<button class="btn btn-sm" data-focus-thread="${esc(t.id)}">🎯 3D</button>`
-                  : `<a class="btn btn-sm" href="${focusLink}">🎯 Показать в 3D</a>`
+                  ? `<button class="btn btn-sm" data-focus-thread="${esc(t.id)}">3D</button>`
+                  : `<a class="btn btn-sm" href="${focusLink}">Показать в 3D</a>`
                 : ''
             }
-            <button class="btn btn-sm" data-resolve-thread="${esc(t.id)}" data-resolved="${t.status === 'resolved' ? '0' : '1'}">
-              ${t.status === 'resolved' ? 'Открыть' : 'Резолв'}
+            <button class="btn btn-sm quiet" data-resolve-thread="${esc(t.id)}" data-resolved="${t.status === 'resolved' ? '0' : '1'}">
+              ${t.status === 'resolved' ? 'Открыть снова' : 'Снять'}
             </button>
           </div>
         </div>
@@ -397,9 +390,7 @@ export async function renderMrPage(
         ${t.comments
           .map(
             (c) => `
-          <div class="comment-item">
-            <span style="font-weight:600;">${esc(c.author)}:</span> ${esc(c.body)}
-          </div>
+          <div class="comment-item"><strong>${esc(c.author)}</strong> · ${esc(c.body)}</div>
         `,
           )
           .join('')}
@@ -407,15 +398,18 @@ export async function renderMrPage(
           t.status === 'open' && t.suggestedIntent && detail.mr.status === 'open'
             ? `<div style="margin-top:8px;">
                  <button class="btn btn-sm btn-amber" data-fix-thread="${esc(t.id)}">
-                   ⚡ ${esc(t.suggestedFixLabel || 'Применить авто-фикс')}
+                   ${esc(t.suggestedFixLabel || 'Применить исправление')}
                  </button>
                </div>`
             : ''
         }
-        <div style="display:flex;gap:6px;margin-top:8px;">
-          <input class="input" data-reply-input="${esc(t.id)}" placeholder="Ответить в тред…" style="padding:4px 8px;font-size:12px;" />
-          <button class="btn btn-sm" data-reply-btn="${esc(t.id)}">Отправить</button>
-        </div>
+        <details class="reply">
+          <summary>Ответить</summary>
+          <div class="actions-row">
+            <input class="input" data-reply-input="${esc(t.id)}" aria-label="Ответ" placeholder="Написать ответ" />
+            <button class="btn btn-sm" data-reply-btn="${esc(t.id)}">Отправить</button>
+          </div>
+        </details>
       </div>
     `;
   };
@@ -440,7 +434,7 @@ export async function renderMrPage(
         try {
           invalidatePlanCache(slug, mrNumber);
           await api.applyThreadFix(slug, mrNumber, tid);
-          ctx.toast('Авто-фикс применён и проверен гейтами');
+          ctx.toast('Исправление применено. Проверки завершены.');
           await renderInner(currentTab);
         } catch (err) {
           ctx.toast(String(err), true);
@@ -470,142 +464,102 @@ export async function renderMrPage(
   if (currentTab === 'overview') {
     let threadFilter: 'all' | 'open' | 'blocker' | 'bots' | 'human' = 'all';
     const funcRows = Object.entries(tep.areaByFunction ?? {});
+    const indicators: [string, MetricDelta, string, number][] = [
+      ['Поэтажная (GFA)', tep.grossFloorAreaM2, 'м²', 1],
+      ['Жилое использование', tep.residentialAreaM2, 'м²', 1],
+      ['Общие помещения', tep.commonAreaM2, 'м²', 1],
+      ['Коэффициент K1', tep.efficiencyK1, '', 3],
+      ['Помещения', tep.roomCount, '', 0],
+      ['Инженерные сети', tep.mepTotalLengthM, 'м', 1],
+    ];
+    const coverage = tep.areaCoverage;
+    const run = detail.latestGateRun;
+    const description = detail.mr.description.trim();
+    const counts = (accept: (t: ReviewThreadRecord) => boolean) => detail.threads.filter(accept).length;
+    const blocker = (t: ReviewThreadRecord) => t.status === 'open' && t.severity === 'blocker';
 
     bodyEl.innerHTML = `
-      ${
-        detail.mr.description
-          ? `<div class="card" style="margin-bottom:12px;font-size:13.5px;white-space:pre-line;">
-               ${esc(detail.mr.description)}
-             </div>`
-          : ''
-      }
-
-      <div class="gates-strip">
-        ${gates
-          .map(
-            (g: GateResult) => `
-          <a href="${mrHrefBase}/pipelines" class="gate-card ${g.status}" style="color:inherit;text-decoration:none;">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span style="font-weight:700;font-size:13px;">${gateIcon(g.status)} ${esc(g.name)}</span>
-              <span class="badge ${g.status === 'pass' ? 'badge-pass' : g.status === 'warn' ? 'badge-warn' : 'badge-fail'}">
-                ${g.status.toUpperCase()}
-              </span>
-            </div>
-            <div style="font-size:12px;color:var(--text-muted);">${esc(g.summary)}</div>
-          </a>
-        `,
-          )
-          .join('')}
-      </div>
-
-      <div class="tep-strip">
-        <div class="tep-kpi">
-          <div class="label">Поэтажная (GFA)</div>
-          <div class="val">${tep.grossFloorAreaM2.head.toFixed(1)} м²</div>
-          <div class="delta ${deltaClass(tep.grossFloorAreaM2.delta)}">${fmtDelta(tep.grossFloorAreaM2.delta)} м²</div>
-        </div>
-        <div class="tep-kpi">
-          <div class="label">Жилое использование</div>
-          <div class="val">${tep.residentialAreaM2.head.toFixed(1)} м²</div>
-          <div class="delta ${deltaClass(tep.residentialAreaM2.delta)}">${fmtDelta(tep.residentialAreaM2.delta)} м²</div>
-        </div>
-        <div class="tep-kpi">
-          <div class="label">Общее пользование</div>
-          <div class="val">${tep.commonAreaM2.head.toFixed(1)} м²</div>
-          <div class="delta ${deltaClass(tep.commonAreaM2.delta)}">${fmtDelta(tep.commonAreaM2.delta)} м²</div>
-        </div>
-        <div class="tep-kpi">
-          <div class="label">Коэф. выхода K1</div>
-          <div class="val">${tep.efficiencyK1.head.toFixed(3)}</div>
-          <div class="delta ${deltaClass(tep.efficiencyK1.delta)}">${fmtDelta(tep.efficiencyK1.delta, 3)}</div>
-        </div>
-        <div class="tep-kpi">
-          <div class="label">Помещения / Сети ОВ</div>
-          <div class="val">${tep.roomCount.head} комн · ${tep.mepTotalLengthM.head.toFixed(1)} м</div>
-          <div class="delta">${fmtDelta(tep.roomCount.delta, 0)} комн · ${fmtDelta(tep.mepTotalLengthM.delta)} м</div>
-        </div>
-      </div>
-
-      ${
-        funcRows.length > 0
-          ? `<div class="card" style="margin-bottom:14px;padding:0;overflow:hidden;">
-               <div style="padding:10px 14px;border-bottom:1px solid var(--border);font-weight:700;font-size:13.5px;">
-                 Баланс площадей по функциональному назначению (ТЭП)
-               </div>
-               <table class="table">
-                 <thead>
-                   <tr>
-                     <th>Тип помещений</th>
-                     <th>Было (м²)</th>
-                     <th>Стало (м²)</th>
-                     <th>Дельта</th>
-                   </tr>
-                 </thead>
-                 <tbody>
-                   ${funcRows
-                     .map(
-                       ([fn, m]) => `
-                     <tr>
-                       <td><b>${esc(FUNCTION_LABELS[fn] ?? fn)}</b> <span class="mono" style="color:var(--text-faint);">(${esc(fn)})</span></td>
-                       <td class="mono">${m.base.toFixed(2)}</td>
-                       <td class="mono">${m.head.toFixed(2)}</td>
-                       <td class="mono ${deltaClass(m.delta)}"><b>${fmtDelta(m.delta, 2)} м²</b></td>
-                     </tr>
-                   `,
-                     )
-                     .join('')}
-                 </tbody>
-               </table>
-             </div>`
-          : ''
-      }
-
-      ${tep.areaCoverage ? `<div class="card">
-        <h3>Как распределена площадь помещений</h3>
-        <p>По явным зонам ${tep.areaCoverage.explicitM2.head.toFixed(1)} м², из них коммерческих ${tep.areaCoverage.commercialM2.head.toFixed(1)} м².
-        Оценка по функции ${tep.areaCoverage.inferredM2.head.toFixed(1)} м².
-        Без классификации ${tep.areaCoverage.unclassifiedM2.head.toFixed(1)} м².
-        Конфликтующие зоны ${tep.areaCoverage.conflictingM2.head.toFixed(1)} м².</p>
-        <small>Зона имеет приоритет над назначением комнаты. K1 здесь отражает долю жилого использования в GFA. Для нормативных и продаваемых площадей нужна методика проекта.</small></div>` : ''}
-      ${roomReview(detail.roomChanges, slug, mrNumber)}
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
-          <h3 style="margin:0;font-size:15.5px;">Замечания и обсуждение (${detail.threads.length})</h3>
-          <div class="actions-row" style="gap:6px;">
-            <button class="filter-chip active" data-tf="all">Все (${detail.threads.length})</button>
-            <button class="filter-chip" data-tf="open">Открытые (${detail.threads.filter((t) => t.status === 'open').length})</button>
-            <button class="filter-chip" data-tf="blocker">Блокеры (${detail.threads.filter((t) => t.severity === 'blocker').length})</button>
-            <button class="filter-chip" data-tf="bots">CI / AI (${detail.threads.filter((t) => t.source !== 'human').length})</button>
-            <button class="filter-chip" data-tf="human">Люди (${detail.threads.filter((t) => t.source === 'human').length})</button>
+      <div class="work-split review">
+        <section>
+          ${description ? `<div class="mr-description">${esc(description)}</div>` : ''}
+          ${roomReview(detail.roomChanges,slug,mrNumber)}
+          <div class="section-title">
+            <h2>Замечания</h2>
+            <button id="new-note" class="btn btn-sm" aria-controls="note-form" aria-expanded="false">Добавить замечание</button>
           </div>
-        </div>
-
-        <div class="card" style="padding:12px;background:var(--surface-muted);margin-bottom:12px;">
-          <div style="font-weight:700;font-size:13px;margin-bottom:8px;">Новое замечание ревьювера</div>
+          <div id="note-form" hidden>
           <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:8px;">
             <input class="input" id="ov-nt-title" placeholder="Тема замечания" />
             <select class="select" id="ov-nt-sev" style="width:140px;">
-              <option value="info">Info</option>
-              <option value="suggestion">Suggestion</option>
-              <option value="warning">Warning</option>
-              <option value="blocker">Blocker</option>
+              <option value="info">К сведению</option>
+              <option value="suggestion">Предложение</option>
+              <option value="warning">Предупреждение</option>
+              <option value="blocker">Блокирует</option>
             </select>
           </div>
-          <textarea class="textarea" id="ov-nt-body" placeholder="Опишите замечание (для привязки пина в 3D откройте вкладку «3D Ревью»)" style="min-height:58px;margin-bottom:8px;"></textarea>
+          <textarea class="textarea" id="ov-nt-body" placeholder="Опишите замечание (для привязки к модели откройте вкладку «3D-ревью»)" style="min-height:58px;margin-bottom:8px;"></textarea>
           <div class="actions-row" style="justify-content:flex-end;">
             <button class="btn btn-sm btn-primary" id="ov-nt-submit">Добавить замечание</button>
           </div>
         </div>
+          <div class="actions-row filters">
+            <button class="filter-chip active" data-tf="all">Все (${detail.threads.length})</button>
+            <button class="filter-chip" data-tf="open">Открытые (${counts(t=>t.status==='open')})</button>
+            <button class="filter-chip" data-tf="blocker">Блокируют (${counts(blocker)})</button>
+            <button class="filter-chip" data-tf="bots">Автопроверки (${counts(t=>t.source!=='human')})</button>
+            <button class="filter-chip" data-tf="human">Рецензенты (${counts(t=>t.source==='human')})</button>
+          </div>
+          <div id="ov-threads-list"></div>
+        </section>
 
-        <div id="ov-threads-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+        <aside class="properties">
+          <div class="section-title"><h2>Проверки</h2><a href="${mrHrefBase}/pipelines">История</a></div>
+          ${run ? gates.map(g=>`<a class="stage-link" title="${esc(g.summary)}"
+            href="${mrHrefBase}/pipelines?run=${encodeURIComponent(run.id)}&amp;stage=${encodeURIComponent(g.id)}">
+            ${esc(shortGateName(g.id,g.name))} ${gateStatusBadge(g.status)}</a>`).join(''):'<p class="meta">Нет запусков</p>'}
+          <h2>Показатели модели</h2>
+          <table class="table balance">
+            <thead><tr><th>Показатель</th><th>Стало</th><th>Изменение</th></tr></thead>
+            <tbody>${indicators.map(([label, m, unit, digits]) => `<tr>
+              <td>${label}</td><td>${m.head.toFixed(digits)} ${unit}</td>
+              <td title="Было ${m.base.toFixed(digits)} ${unit}">${fmtDelta(m.delta,digits)}</td>
+            </tr>`).join('')}</tbody>
+          </table>
+          ${funcRows.length ? `<details class="report-details">
+            <summary>Площади по назначению, м²</summary>
+            <table class="table balance">
+              <thead><tr><th>Помещения</th><th>Было</th><th>Стало</th><th>Δ</th></tr></thead>
+              <tbody>${funcRows.map(([fn,m])=>`<tr>
+                <td title="${esc(fn)}">${esc(FUNCTION_LABELS[fn] ?? fn)}</td>
+                <td>${m.base.toFixed(2)}</td><td>${m.head.toFixed(2)}</td><td>${fmtDelta(m.delta,2)}</td>
+              </tr>`).join('')}</tbody>
+            </table>
+          </details>` : ''}
+          ${coverage ? `<details class="report-details">
+            <summary>Как распределена площадь</summary>
+            <p>По явным зонам ${coverage.explicitM2.head.toFixed(1)} м², из них коммерческих ${coverage.commercialM2.head.toFixed(1)} м².
+              Оценка по функции ${coverage.inferredM2.head.toFixed(1)} м².
+              Без классификации ${coverage.unclassifiedM2.head.toFixed(1)} м².
+              Конфликтующие зоны ${coverage.conflictingM2.head.toFixed(1)} м².</p>
+            <p class="meta">Зона имеет приоритет над назначением комнаты. K1 отражает долю жилого использования в GFA. Для нормативных и продаваемых площадей нужна методика проекта.</p>
+          </details>` : ''}
+        </aside>
       </div>
     `;
+    const addNote = bodyEl.querySelector<HTMLButtonElement>('#new-note')!;
+    const form = bodyEl.querySelector<HTMLElement>('#note-form')!;
+    addNote.onclick = () => {
+      form.hidden = !form.hidden;
+      addNote.setAttribute('aria-expanded', String(!form.hidden));
+      addNote.textContent = form.hidden ? 'Добавить замечание' : 'Свернуть';
+      if (!form.hidden) form.querySelector('input')?.focus();
+    };
 
     const drawOverviewThreads = () => {
       const listEl = bodyEl.querySelector<HTMLElement>('#ov-threads-list')!;
       const filtered = detail.threads.filter((t) => {
         if (threadFilter === 'open') return t.status === 'open';
-        if (threadFilter === 'blocker') return t.severity === 'blocker';
+        if (threadFilter === 'blocker') return blocker(t);
         if (threadFilter === 'bots') return t.source !== 'human';
         if (threadFilter === 'human') return t.source === 'human';
         return true;
@@ -614,6 +568,7 @@ export async function renderMrPage(
         listEl.innerHTML = `<div style="color:var(--text-muted);font-size:13px;">Замечаний по выбранному фильтру нет.</div>`;
         return;
       }
+      filtered.sort((a,b) => Number(blocker(b))-Number(blocker(a)) || Number(a.status==='resolved')-Number(b.status==='resolved'));
       listEl.innerHTML = filtered.map((t) => renderThreadCardHtml(t, false)).join('');
       wireThreadActions(listEl, drawOverviewThreads);
     };
@@ -676,6 +631,10 @@ export async function renderMrPage(
     bodyEl.innerHTML = `<div id="mr-pipelines-wrap" style="display:flex;flex-direction:column;gap:12px;"></div>`;
     const wrap = bodyEl.querySelector<HTMLElement>('#mr-pipelines-wrap')!;
 
+    const selectedRun = query?.get('run');
+    if (selectedRun && !runs.some(r=>r.id===selectedRun)) {
+      wrap.innerHTML = '<p class="meta">Запрошенного запуска нет среди последних проверок MR.</p>';
+    }
     runs.forEach((run, idx) => {
       const card = createPipelineCard({
         slug,
@@ -686,16 +645,19 @@ export async function renderMrPage(
         mrStatus: detail.mr.status,
         sourceBranch: detail.mr.sourceBranch,
         targetBranch: detail.mr.targetBranch,
-        defaultExpanded: idx === 0,
+        defaultExpanded: selectedRun ? selectedRun === run.id : idx === 0,
+        initialGateId: selectedRun === run.id ? query?.get('stage') ?? undefined : undefined,
         canRerun: detail.mr.status === 'open' && idx === 0,
         onRerun: async () => {
           invalidatePlanCache(slug, mrNumber);
           await api.checkMr(slug, mrNumber);
           ctx.toast('Новый прогон пайплайна завершён');
-          await renderInner('pipelines');
+          if (selectedRun) ctx.navigate(mrHrefBase+'/pipelines');
+          else await renderInner('pipelines');
         },
       });
       wrap.appendChild(card);
+      if (selectedRun===run.id) card.scrollIntoView({block: 'nearest'});
     });
 
     return;
@@ -719,7 +681,7 @@ export async function renderMrPage(
         </div>
         <input class="input" id="diff-search" placeholder="Поиск по id, имени или типу…" style="max-width:300px;" />
       </div>
-      <div id="mr-diff-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+      <div id="mr-diff-list"></div>
     `;
 
     const drawDiff = () => {
@@ -736,14 +698,14 @@ export async function renderMrPage(
       if (diffFilter === 'all' || diffFilter === 'added') {
         for (const a of added.filter((x) => matches(x.id, x.name, x.entityType))) {
           parts.push(`
-            <div class="card" style="padding:12px 14px;border-left:4px solid var(--emerald);">
+            <div class="diff-line">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div>
                   <span class="badge badge-pass">+ Добавлено</span>
                   <b style="margin-left:6px;">${esc(a.name)}</b>
                   <span class="mono" style="margin-left:8px;color:var(--text-faint);">${esc(a.id)} (${esc(a.entityType)})</span>
                 </div>
-                <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: a.id })}">🎯 Показать в 3D</a>
+                <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: a.id })}">Показать в 3D</a>
               </div>
             </div>
           `);
@@ -753,14 +715,14 @@ export async function renderMrPage(
       if (diffFilter === 'all' || diffFilter === 'modified') {
         for (const m of modified.filter((x) => matches(x.id, x.name, x.entityType))) {
           parts.push(`
-            <div class="card" style="padding:12px 14px;border-left:4px solid var(--amber);">
+            <div class="diff-line">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div>
                   <span class="badge badge-warn">~ Изменено</span>
                   <b style="margin-left:6px;">${esc(m.name)}</b>
                   <span class="mono" style="margin-left:8px;color:var(--text-faint);">${esc(m.id)} (${esc(m.entityType)})</span>
                 </div>
-                <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: m.id })}">🎯 Показать в 3D</a>
+                <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: m.id })}">Показать в 3D</a>
               </div>
               <div style="display:flex;flex-direction:column;gap:4px;margin-top:8px;">
                 ${m.fields
@@ -781,14 +743,14 @@ export async function renderMrPage(
       if (diffFilter === 'all' || diffFilter === 'deleted') {
         for (const d of deleted.filter((x) => matches(x.id, x.name, x.entityType))) {
           parts.push(`
-            <div class="card" style="padding:12px 14px;border-left:4px solid var(--red);">
+            <div class="diff-line">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div>
                   <span class="badge badge-fail">- Удалено</span>
                   <b style="margin-left:6px;">${esc(d.name)}</b>
                   <span class="mono" style="margin-left:8px;color:var(--text-faint);">${esc(d.id)} (${esc(d.entityType)})</span>
                 </div>
-                <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: d.id })}">🎯 Показать в 3D</a>
+                <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: d.id })}">Показать в 3D</a>
               </div>
             </div>
           `);
@@ -835,7 +797,7 @@ export async function renderMrPage(
                 <span class="badge badge-fail" style="margin-left:6px;">${esc(c.kind)}</span>
                 <span class="mono" style="margin-left:8px;color:var(--text-faint);">${esc(c.entityId)} (${esc(c.entityType)})</span>
               </div>
-              <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: c.entityId })}">🎯 В 3D</a>
+              <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: c.entityId })}">В 3D</a>
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
               <div style="background:var(--surface-muted);padding:8px;border-radius:6px;font-size:11.5px;">
@@ -892,20 +854,15 @@ export async function renderMrPage(
     const manifest = persistedArtifacts.find(a => a.kind === 'manifest');
     const info = run?.gates.find(g => g.id === 'schema')?.details as { treeHash?: string; evaluationMode?: string } | undefined;
     const stale = run && (run.baseCommit !== detail.mr.baseCommit || run.headCommit !== detail.mr.headCommit);
-    const modeNames: Record<string, string> = {
-      mergedResult: 'Результат слияния', resolvedResult: 'Слияние с выбранными решениями',
-      conflictFallback: 'Есть конфликт. Только исходная ветка', historicalMerge: 'Сохранённое слияние',
-      closedSnapshot: 'Снимок закрытого запроса',
-    };
     const mode = modeNames[info?.evaluationMode ?? ''] ?? 'Сохранённая сборка';
 
     bodyEl.innerHTML = `
-      <div class="card" style="margin-bottom:14px;">
+      <div class="table-wrap" style="margin-bottom:14px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
           <div>
             <h3 style="margin:0;font-size:15.5px;">${esc(mode)} · MR !${mrNumber}</h3>
             <p style="margin:3px 0 0;font-size:12.5px;color:var(--text-muted);">
-              ${run ? `${gateIcon(run.overallStatus)} ${esc(run.overallStatus.toUpperCase())} · ${fmtDate(run.createdAtMs)} · ${esc(run.baseCommit.slice(0,8))} ← ${esc(run.headCommit.slice(0,8))}` : 'Проверка ещё не запускалась'}
+              ${run ? `${gateStatusBadge(run.overallStatus)} · ${fmtDate(run.createdAtMs)} · ${esc(run.baseCommit.slice(0,8))} ← ${esc(run.headCommit.slice(0,8))}` : 'Проверка ещё не запускалась'}
               ${info?.treeHash ? ` · Дерево <code title="${esc(info.treeHash)}">${esc(info.treeHash.slice(0,12))}</code>` : ''}
               ${stale ? '<br><strong>Ветки изменились. Обновите проверку перед выдачей.</strong>' : ''}
               ${run?.overallStatus === 'fail' ? '<br><strong>Проверки не пройдены. Комплект предназначен для разбора замечаний.</strong>' : ''}
@@ -945,7 +902,7 @@ export async function renderMrPage(
                        <td class="mono" title="${esc(a.sha256)}">${esc(a.sha256.slice(0, 12))}…</td>
                        <td style="font-size:12px;color:var(--text-muted);">${fmtDate(a.createdAtMs)}</td>
                        <td>
-                         <a class="btn btn-sm btn-primary" href="${api.artifactDownloadUrl(slug, a.id)}" download="${esc(a.filename)}">⬇ Скачать</a>
+                         <a class="btn btn-sm" href="${api.artifactDownloadUrl(slug, a.id)}" download="${esc(a.filename)}">Скачать</a>
                        </td>
                      </tr>
                    `,
@@ -1012,7 +969,7 @@ export async function renderMrPage(
               <input type="checkbox" id="chk-context" ${showContext ? 'checked' : ''} /> Контекст
             </label>
             <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
-              <input type="checkbox" id="chk-pins" ${showPins ? 'checked' : ''} /> Пины
+              <input type="checkbox" id="chk-pins" ${showPins ? 'checked' : ''} /> Метки
             </label>
           </div>
           <div class="actions-row" style="gap:6px;font-size:12px;">
@@ -1023,33 +980,33 @@ export async function renderMrPage(
             <span id="clip-val" class="mono" style="min-width:40px;">выкл</span>
             <button class="btn btn-sm" id="btn-fit">Весь объект</button>
             <button class="btn btn-sm ${placePinActive ? 'btn-primary' : ''}" id="btn-place-pin">
-              📍 ${placePinActive ? 'Кликните на 3D…' : 'Поставить пин в 3D'}
+              ${placePinActive ? 'Укажите точку…' : 'Поставить метку'}
             </button>
           </div>
         </div>
         <div class="viewport-stage" id="vp-stage">
           <div class="pin-layer" id="vp-pins"></div>
-          <div class="viewport-legend">
+        </div>
+        <div class="viewport-legend">
             <span data-assets role="status" style="max-width:230px;color:#92400e"></span>
             <span><i class="legend-dot" style="background:#16a34a;"></i>Добавлено (${detail.diff.summary.added})</span>
             <span><i class="legend-dot" style="background:#f59e0b;"></i>Изменено (${detail.diff.summary.modified})</span>
             <span><i class="legend-dot" style="background:#6366f1;"></i>Было (призрак)</span>
             <span><i class="legend-dot" style="background:#ef4444;"></i>Удалено (${detail.diff.summary.deleted})</span>
-          </div>
         </div>
       </div>
 
       <div class="sidebar-panel">
         <div class="tabs" style="margin:0;padding:0 12px;background:var(--surface-muted);">
-          <button class="tab-btn ${(sidebar3dTab as string) === 'threads' ? 'active' : ''}" data-stab="threads">
+          <button class="tab-btn" data-stab="threads">
             Замечания (${detail.threads.length})
           </button>
-          <button class="tab-btn ${(sidebar3dTab as string) === 'diff' ? 'active' : ''}" data-stab="diff">
+          <button class="tab-btn" data-stab="diff">
             Изменения (+${detail.diff.summary.added} ~${detail.diff.summary.modified} -${detail.diff.summary.deleted})
           </button>
           ${
             hasConflicts
-              ? `<button class="tab-btn ${(sidebar3dTab as string) === 'conflicts' ? 'active' : ''}" data-stab="conflicts" style="color:var(--red);">
+              ? `<button class="tab-btn" data-stab="conflicts" style="color:var(--red);">
                    Конфликты (${detail.mergeCheck.conflicts.length})
                  </button>`
               : ''
@@ -1064,7 +1021,7 @@ export async function renderMrPage(
   const pinLayer = bodyEl.querySelector<HTMLElement>('#vp-pins')!;
   const { DiffViewport } = await import('../viewer/diffViewport');
   if (disposed || !stage.isConnected) return;
-  const vp = new DiffViewport(stage, pinLayer);
+  const vp = new DiffViewport(stage, pinLayer, bodyEl.querySelector<HTMLElement>('[data-assets]')!);
   viewport = vp;
   vp.setSceneData(plans.basePlan, plans.headPlan, detail.diff);
   vp.setViewMode(viewMode);
@@ -1097,85 +1054,78 @@ export async function renderMrPage(
     }
   });
 
-  const pins: ViewportPin[] = detail.threads
-    .filter((t) => Boolean(t.anchor.point))
-    .map((t, idx) => ({
+  const pins: ViewportPin[] = anchored.map((t, idx) => ({
       id: t.id,
-      label:
-        t.source === 'ciClash'
-          ? `💥 #${idx + 1}`
-          : t.source === 'ciStandard'
-            ? `📏 #${idx + 1}`
-            : t.source === 'aiReviewer'
-              ? `🤖 #${idx + 1}`
-              : `💬 #${idx + 1}`,
+      label: `№${idx + 1}`,
+      title: t.title,
       severity: t.severity,
       status: t.status,
       point: t.anchor.point!,
       entityIds: t.anchor.entityIds,
     }));
 
+  // Keep the draft DOM across pin changes, camera jumps and sidebar tabs.
+  const composer = document.createElement('details');
+  composer.className = 'report-details pin-note';
+  composer.innerHTML = `
+    <summary>Добавить замечание</summary>
+    <div class="actions-row" id="nt-anchor" hidden>
+      <span class="mono"></span>
+      <button class="btn btn-sm" id="nt-clear-pin">Убрать метку</button>
+    </div>
+    <input class="input" id="nt-title" aria-label="Тема замечания" placeholder="Тема замечания" />
+    <textarea class="textarea" id="nt-body" aria-label="Описание замечания" placeholder="Опишите замечание"></textarea>
+    <div class="actions-row">
+      <select class="select" aria-label="Важность" id="nt-sev">
+        <option value="info">К сведению</option>
+        <option value="suggestion">Предложение</option>
+        <option value="warning">Предупреждение</option>
+        <option value="blocker">Блокирует</option>
+      </select>
+      <button class="btn btn-sm btn-primary" id="nt-submit">Добавить</button>
+    </div>`;
+
+  const anchorInfo = composer.querySelector<HTMLElement>('#nt-anchor')!;
+  composer.querySelector('#nt-clear-pin')!.addEventListener('click', () => {
+    pendingAnchor = null;
+    anchorInfo.hidden = true;
+  });
+  const submitNote = composer.querySelector<HTMLButtonElement>('#nt-submit')!;
+  submitNote.addEventListener('click', async () => {
+    const title = composer.querySelector<HTMLInputElement>('#nt-title')!.value.trim();
+    const text = composer.querySelector<HTMLTextAreaElement>('#nt-body')!.value.trim();
+    const severity = composer.querySelector<HTMLSelectElement>('#nt-sev')!.value as ReviewSeverity;
+    if (!title || !text) {
+      ctx.toast('Заполните тему и описание замечания', true);
+      return;
+    }
+    submitNote.disabled = true;
+    try {
+      await api.createThread(slug, mrNumber, {
+        title, body: text, author: 'reviewer', severity,
+        anchor: pendingAnchor ?? { entityIds: [] },
+      });
+      ctx.toast('Замечание добавлено');
+      await renderInner('3d');
+    } catch (err) {
+      ctx.toast(String(err), true);
+    } finally {
+      submitNote.disabled = false;
+    }
+  });
+
   const renderSidebar = () => {
+    bodyEl.querySelectorAll<HTMLButtonElement>('[data-stab]').forEach((btn) => {
+      const current = btn.dataset.stab === sidebar3dTab;
+      btn.classList.toggle('active', current);
+      btn.setAttribute('aria-pressed', String(current));
+    });
     const sbody = bodyEl.querySelector<HTMLElement>('#sidebar-body')!;
     if (sidebar3dTab === 'threads') {
-      sbody.innerHTML = `
-        <div class="card" style="padding:10px;background:var(--surface-muted);">
-          <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;">
-            Новый комментарий ревьювера
-            ${
-              pendingAnchor
-                ? `<span class="badge badge-info mono">📍 [${pendingAnchor.point.join(', ')}]</span>`
-                : ''
-            }
-          </div>
-          <input class="input" id="nt-title" placeholder="Тема замечания" style="margin-bottom:6px;" />
-          <textarea class="textarea" id="nt-body" placeholder="Опишите замечание (можно поставить пин в 3D кнопкой выше)" style="min-height:52px;margin-bottom:6px;"></textarea>
-          <div class="actions-row" style="justify-content:space-between;">
-            <select class="select" id="nt-sev" style="width:auto;">
-              <option value="info">Info</option>
-              <option value="suggestion">Suggestion</option>
-              <option value="warning">Warning</option>
-              <option value="blocker">Blocker</option>
-            </select>
-            <div class="actions-row">
-              ${pendingAnchor ? `<button class="btn btn-sm" id="nt-clear-pin">Снять пин</button>` : ''}
-              <button class="btn btn-sm btn-primary" id="nt-submit">Добавить тред</button>
-            </div>
-          </div>
-        </div>
-        <div id="s3d-threads-list" style="display:flex;flex-direction:column;gap:8px;">
-          ${detail.threads.map((t) => renderThreadCardHtml(t, true)).join('')}
-        </div>
-      `;
-
-      sbody.querySelector('#nt-clear-pin')?.addEventListener('click', () => {
-        pendingAnchor = null;
-        renderSidebar();
-      });
-
-      sbody.querySelector('#nt-submit')?.addEventListener('click', async () => {
-        const title = (sbody.querySelector<HTMLInputElement>('#nt-title')?.value ?? '').trim();
-        const text = (sbody.querySelector<HTMLTextAreaElement>('#nt-body')?.value ?? '').trim();
-        const sev = (sbody.querySelector<HTMLSelectElement>('#nt-sev')?.value ?? 'info') as ReviewSeverity;
-        if (!title || !text) {
-          ctx.toast('Заполните тему и текст комментария', true);
-          return;
-        }
-        try {
-          await api.createThread(slug, mrNumber, {
-            title,
-            body: text,
-            author: 'reviewer',
-            severity: sev,
-            anchor: pendingAnchor ?? { entityIds: [] },
-          });
-          pendingAnchor = null;
-          ctx.toast('Замечание добавлено');
-          await renderInner('3d');
-        } catch (err) {
-          ctx.toast(String(err), true);
-        }
-      });
+      sbody.innerHTML = `<div id="s3d-threads-list">
+        ${detail.threads.map((t) => renderThreadCardHtml(t, true)).join('')}
+      </div>`;
+      sbody.prepend(composer);
 
       sbody.querySelectorAll<HTMLButtonElement>('[data-focus-thread]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -1302,9 +1252,6 @@ export async function renderMrPage(
   vp.setPins(pins, (pin) => {
     selectedThreadId = pin.id;
     sidebar3dTab = 'threads';
-    bodyEl.querySelectorAll<HTMLButtonElement>('[data-stab]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.stab === 'threads');
-    });
     vp.flyTo(pin.point, null, pin.entityIds);
     renderSidebar();
     const card = bodyEl.querySelector<HTMLElement>(`[data-thread-id="${CSS.escape(pin.id)}"]`);
@@ -1339,7 +1286,7 @@ export async function renderMrPage(
   placeBtn.addEventListener('click', () => {
     placePinActive = !placePinActive;
     placeBtn.classList.toggle('btn-primary', placePinActive);
-    placeBtn.textContent = placePinActive ? '📍 Кликните на 3D…' : '📍 Поставить пин в 3D';
+    placeBtn.textContent = placePinActive ? 'Укажите точку…' : 'Поставить метку';
     vp.setPlacePinMode(placePinActive, (point, entityId) => {
       pendingAnchor = {
         point,
@@ -1347,20 +1294,21 @@ export async function renderMrPage(
       };
       placePinActive = false;
       placeBtn.classList.remove('btn-primary');
-      placeBtn.textContent = '📍 Поставить пин в 3D';
+      placeBtn.textContent = 'Поставить метку';
       vp.setPlacePinMode(false);
       sidebar3dTab = 'threads';
       renderSidebar();
-      ctx.toast(`Пин привязан к [${point.join(', ')}]`);
+      anchorInfo.querySelector('span')!.textContent = `[${point.join(', ')}] м`;
+      anchorInfo.hidden = false;
+      composer.open = true;
+      composer.scrollIntoView({ block: 'nearest' });
+      composer.querySelector<HTMLInputElement>('#nt-title')!.focus({ preventScroll: true });
     });
   });
 
   bodyEl.querySelectorAll<HTMLButtonElement>('[data-stab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       sidebar3dTab = btn.dataset.stab as typeof sidebar3dTab;
-      bodyEl.querySelectorAll<HTMLButtonElement>('[data-stab]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.stab === sidebar3dTab);
-      });
       renderSidebar();
     });
   });

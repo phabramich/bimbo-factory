@@ -33,7 +33,7 @@ export async function showVersions(
     <p>Публикация меняет каталог. Вставленные экземпляры остаются на выбранном выпуске.</p>
     ${versions
       .map(
-        (v, i) => `<div style="margin:10px 0;padding:12px;background:var(--surface-muted);border-radius:8px">
+        (v, i) => `<div class="version-row">
       <strong>v${esc(v.version)} · ${esc(v.name)}</strong> ${i ? '' : '· текущая'} <small>${fmtDate(v.createdAtMs)}</small>
       <p>${esc(v.description)}</p>
       ${v.assetSha256 ? `<a class="btn btn-sm" href="${api.assetDownloadUrl(v.assetSha256)}">GLB · ${esc(v.assetSha256.slice(0, 10))}</a>` : ''}

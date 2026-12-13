@@ -51,9 +51,67 @@ try {
     return response.json();
   };
 
+  // The register and the project overview work without WebGL, including a committed floor plan.
+  await page.goto(origin);
+  const search = page.getByLabel('Поиск объектов');
+  await search.fill('нет такого объекта');
+  assert.equal(await page.locator('.project-row').count(), 0);
+  await search.fill('Речной');
+  await page.locator('.project-row .item-title').click();
+  const floor = page.getByLabel('Этаж для просмотра');
+  await floor.selectOption('storey:2');
+  await page.waitForFunction(() => {
+    const img = document.querySelector('.floor-preview img');
+    return img?.naturalWidth > 0 && decodeURIComponent(img.src).endsWith('/storeys/storey:2/svg');
+  });
+  const snapshot = (await (await page.request.get(repo)).json()).mainMetrics.headCommit;
+  assert((await page.locator('.floor-preview img').getAttribute('src')).includes(snapshot));
+  await page.locator('#ov-new-mr').click();
+  await page.locator('#mr-src').selectOption('feat/level3-and-mep');
+  assert(await page.locator('#m-ok').isDisabled());
+  assert.match(await page.locator('#pair-status a').getAttribute('href'), /mr\/1$/);
+  await page.locator('#m-cancel').click();
+
+  await page.locator('.forge-nav-item[href$="/branches"]').click();
+  await page.locator('#br-btn-new').waitFor();
+  assert.equal(await page.locator('tbody a[href*="/mr/"]').count(), 2);
+  assert.equal(await page.locator('[data-delete-branch], [data-mr-branch]').count(), 0);
+  await page.locator('.forge-nav-item[href$="/jk-rechnoy"]').click();
+
+  // Open the third check explicitly. The automatic selection for this run would be clashes.
+  await page.locator('.runs a[aria-label^="!1 Стандарты"]').click();
+  await page.locator('[data-select-gate="standards"][aria-expanded="true"]').waitFor();
+  await page.locator('[data-p-status="pass"]').click();
+  assert.equal(await page.locator('.pipeline-card').count(), 1);
+  await page.locator('[data-p-status="fail"]').click();
+  await page.locator('[data-select-gate="ai_review"]').click();
+  await page.getByText('Расчёт по правилам без языковой модели').waitFor();
+  await page.locator('[data-select-gate="clashes"]').click();
+  await page.getByText('120 мм', { exact: true }).waitFor();
+  await page.locator('.pipeline-header .item-title').click();
+  await page.locator('[data-tf=blocker]').click();
+  assert.equal(await page.locator('#ov-threads-list .thread-card').count(), 4);
+  await page.locator('#new-note').click();
+  assert(await page.locator('#ov-nt-title').evaluate(el => el === document.activeElement));
+  await page.locator('.stage-link').filter({ hasText: 'Стандарты' }).click();
+  await page.locator('#mr-pipelines-wrap [data-select-gate="standards"][aria-expanded="true"]').waitFor();
+
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.locator('#nav-toggle').click();
+  await page.locator('.forge-nav-item[href$="/jk-rechnoy"]').click();
+  await page.locator('.runs').waitFor();
+  assert(await page.locator('.runs').evaluate(el => el.scrollWidth <= el.clientWidth));
+  assert.equal(await page.locator('.runs tbody tr:first-child .result').count(), 4);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await page.locator('.request-row a.item-title[href$="/mr/1"]').click();
+  await page.locator('#mr-tools').click();
+  assert(await page.locator('#compare-plans').isVisible());
+  await page.setViewportSize({ width: 1540, height: 1040 });
+
   await page.goto(`${view}/mr/2`);
   const rooms = page.locator('details').filter({ hasText: 'Изменения по помещениям' });
   await rooms.waitFor();
+  if (!(await rooms.evaluate(el => el.open))) await rooms.locator('summary').click();
   assert.equal(await rooms.locator('tbody tr').count(), 6);
   assert(!responses.some(url => /diffViewport|render-plan|GLTFLoader/.test(url)));
   const button = name => page.getByRole('button',{name,exact:true});
@@ -72,6 +130,32 @@ try {
   await rooms.locator('a').first().click();
   await page.locator('#vp-stage canvas').waitFor();
   assert(responses.some(url => url.includes('expectedBaseCommit=')));
+
+  await page.goto(`${view}/mr/1/3d`);
+  await page.waitForFunction(() => {
+    const pins = [...document.querySelectorAll('.pin-badge:not([hidden])')].map(el=>el.getBoundingClientRect());
+    const stage = document.querySelector('#vp-stage')?.getBoundingClientRect();
+    return stage && pins.length === 6 && pins.every((a,i) =>
+      a.left >= stage.left && a.right <= stage.right && a.top >= stage.top && a.bottom <= stage.bottom &&
+      pins.slice(i+1).every(b => a.right <= b.left || a.left >= b.right || a.top >= b.bottom || a.bottom <= b.top));
+  });
+  await page.locator('.pin-note summary').click();
+  await page.locator('#nt-title').fill('Отметка');
+  await page.locator('#nt-body').fill('Проверить привязку');
+  await page.locator('#nt-sev').selectOption('warning');
+  await page.locator('[data-stab="diff"]').click();
+  await page.locator('#chk-pins').uncheck();
+  await page.locator('#btn-place-pin').click();
+  await page.locator('#vp-stage canvas').click();
+  await page.locator('[data-stab="threads"][aria-pressed="true"]').waitFor();
+  await page.locator('#nt-clear-pin').click();
+  assert(await page.locator('#nt-anchor').isHidden());
+  await page.locator('#chk-pins').check();
+  await page.locator('.pin-badge').filter({hasText:'№4'}).click();
+  await page.locator('.thread-card.selected').filter({hasText:'№4'}).waitFor();
+  assert.equal(await page.locator('#nt-title').inputValue(), 'Отметка');
+  assert.equal(await page.locator('#nt-body').inputValue(), 'Проверить привязку');
+  assert.equal(await page.locator('#nt-sev').inputValue(), 'warning');
 
   await page.goto(`${view}/mr/2/artifacts`);
   const download = page.waitForEvent('download');

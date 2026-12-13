@@ -1,11 +1,4 @@
-import type {
-  ClashReport,
-  GateResult,
-  GateRunRecord,
-  Point3,
-  RepoPipelineRun,
-  ReviewSeverity,
-} from '../api';
+import type { ClashReport, GateResult, GateRunRecord, Point3, RepoPipelineRun, ReviewSeverity } from '../api';
 import {
   buildMr3dLink,
   deltaClass,
@@ -76,28 +69,20 @@ function defaultSelectedGateId(gates: GateResult[], preferred?: string): string 
   return gates[0]?.id ?? '';
 }
 
-function renderGateJobDetails(
-  slug: string,
-  mrNumber: number,
-  run: GateRunRecord,
-  gate: GateResult,
-): string {
+function renderGateJobDetails(slug: string, mrNumber: number, run: GateRunRecord, gate: GateResult): string {
   const details = (gate.details ?? {}) as Record<string, unknown>;
 
   if (gate.id === 'schema') {
     const errors = (Array.isArray(details['errors']) ? details['errors'] : []) as SchemaErrorItem[];
     const missing = Array.isArray(details.missingAssets) ? details.missingAssets : [];
-    const resources = missing.length ? `<div class="card" style="background:var(--amber-bg);overflow-wrap:anywhere">
+    const resources = missing.length
+      ? `<div class="card" style="background:var(--amber-bg);overflow-wrap:anywhere">
       Не найдены файлы по SHA-256. Загрузите их в библиотеку и повторите проверку.
-      ${missing.map(hash => `<div class="mono">${esc(String(hash))}</div>`).join('')}
-    </div>` : '';
+      ${missing.map((hash) => `<div class="mono">${esc(String(hash))}</div>`).join('')}
+    </div>`
+      : '';
     if (errors.length === 0) {
-      if (gate.status !== 'pass') return `<p>${esc(gate.summary)}</p>${resources}`;
-      return `
-        <div class="job-ok-banner">
-          ✅ Все инварианты схемы BIMbo пройдены (${esc(gate.summary)}).
-        </div>
-      `;
+      return resources;
     }
     return `
       ${resources}
@@ -121,7 +106,7 @@ function renderGateJobDetails(
               <td>
                 ${
                   err.entityId
-                    ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: err.entityId })}">🎯 В 3D</a>`
+                    ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: err.entityId })}">В 3D</a>`
                     : '—'
                 }
               </td>
@@ -144,11 +129,11 @@ function renderGateJobDetails(
       <div class="actions-row" style="margin-bottom:10px;gap:8px;">
         <span class="badge ${newClashes.length > 0 ? 'badge-fail' : 'badge-pass'}">Новых: ${newClashes.length}</span>
         <span class="badge badge-info">Устранено: ${resolvedCount}</span>
-        <span class="badge badge-muted">Фоновых (target): ${existingCount}</span>
+        <span class="badge badge-muted">Уже были: ${existingCount}</span>
       </div>
       ${
         newClashes.length === 0
-          ? `<div class="job-ok-banner">✅ Новых 3D-коллизий относительно целевой ветки не обнаружено.</div>`
+          ? `<div class="job-ok-banner">Новых 3D-коллизий относительно целевой ветки не обнаружено.</div>`
           : `<table class="table">
                <thead>
                  <tr>
@@ -172,7 +157,7 @@ function renderGateJobDetails(
                        <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
                          point: c.point,
                          entityIds: [c.entityA, c.entityB],
-                       })}">🎯 Показать в 3D</a>
+                       })}">Показать в 3D</a>
                      </td>
                    </tr>
                  `,
@@ -185,13 +170,11 @@ function renderGateJobDetails(
   }
 
   if (gate.id === 'standards') {
-    const findings = (
-      Array.isArray(details['findings']) ? details['findings'] : []
-    ) as StandardFindingItem[];
+    const findings = (Array.isArray(details['findings']) ? details['findings'] : []) as StandardFindingItem[];
     if (findings.length === 0) {
       return `
         <div class="job-ok-banner">
-          ✅ Все корпоративные стандарты и проектные допуски соблюдены.
+          Нарушений по настроенным правилам нет.
         </div>
       `;
     }
@@ -214,7 +197,7 @@ function renderGateJobDetails(
               <td>
                 <div class="actions-row" style="gap:4px;">
                   ${severityBadge(f.severity)}
-                  ${f.blocking ? `<span class="badge badge-fail">Блокер</span>` : ''}
+                  ${f.blocking && f.severity !== 'blocker' ? `<span class="badge badge-fail">Блокирует</span>` : ''}
                 </div>
               </td>
               <td class="mono">${esc(f.ruleCode)}</td>
@@ -229,7 +212,7 @@ function renderGateJobDetails(
                     ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
                         point: f.point,
                         entityIds: f.entityIds,
-                      })}">🎯 В 3D</a>`
+                      })}">В 3D</a>`
                     : '—'
                 }
               </td>
@@ -243,18 +226,18 @@ function renderGateJobDetails(
   }
 
   // gate.id === 'ai_review' (or custom fallback)
-  const mode = typeof details['mode'] === 'string' ? details['mode'] : 'deterministic';
+  const mode = details['mode'];
+  const method =
+    mode === 'deterministic-heuristic' || mode === 'deterministic'
+      ? 'Расчёт по правилам без языковой модели'
+      : mode === 'llm+deterministic'
+        ? 'Расчёт по правилам и комментарии языковой модели'
+        : '';
   const notes = (Array.isArray(details['notes']) ? details['notes'] : []) as AiNoteItem[];
   const tep = run.tepDiff;
 
   return `
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-      <div>
-        <span class="badge badge-info">Режим: ${esc(mode)}</span>
-        <span style="margin-left:8px;font-weight:600;">${esc(gate.summary)}</span>
-      </div>
-    </div>
-
+    ${method ? `<p class="meta">${method}</p>` : ''}
     ${
       tep?.grossFloorAreaM2
         ? `<div class="tep-mini-row">
@@ -270,7 +253,7 @@ function renderGateJobDetails(
 
     ${
       notes.length === 0
-        ? `<div class="job-ok-banner" style="margin-top:8px;">🤖 AI-ревьювер замечаний не выявил.</div>`
+        ? `<div class="job-ok-banner" style="margin-top:8px;">Дополнительных замечаний нет.</div>`
         : `<div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
              ${notes
                .map(
@@ -287,7 +270,7 @@ function renderGateJobDetails(
                        ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
                            point: n.point,
                            entityIds: n.entityIds,
-                         })}">🎯 В 3D</a>`
+                         })}">В 3D</a>`
                        : ''
                    }
                  </div>
@@ -309,91 +292,67 @@ export function createPipelineCard(opts: PipelineCardOptions): HTMLElement {
   const targetBranch = isRepoRun(run) ? run.targetBranch : opts.targetBranch;
 
   const card = document.createElement('div');
-  card.className = `card pipeline-card status-${run.overallStatus}`;
+  card.className = 'pipeline-card';
 
   let expanded = Boolean(opts.defaultExpanded);
   let selectedGateId = defaultSelectedGateId(run.gates, opts.initialGateId);
 
   const render = () => {
     const activeGate = run.gates.find((g) => g.id === selectedGateId) ?? run.gates[0];
-    const clashCount = Array.isArray(run.deltaClashes?.newClashes)
-      ? run.deltaClashes.newClashes.length
-      : 0;
-
+    const path = `#/repos/${encodeURIComponent(slug)}`;
+    const show = expanded && activeGate;
     card.innerHTML = `
       <div class="pipeline-header">
         <div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div class="actions-row">
             ${gateStatusBadge(run.overallStatus)}
-            ${opts.runNumberLabel ? `<span class="mono badge badge-muted">${esc(opts.runNumberLabel)}</span>` : ''}
-            <a href="#/repos/${encodeURIComponent(slug)}/mr/${mrNumber}" style="font-weight:700;font-size:14.5px;">
-              !${mrNumber}${mrTitle ? ` — ${esc(mrTitle)}` : ''}
+            <a class="item-title" href="${path}/mr/${mrNumber}">
+              !${mrNumber} ${esc(opts.runNumberLabel || mrTitle || '')}
             </a>
-            ${mrStatus ? mrStatusBadge(mrStatus) : ''}
+            ${mrStatus && !opts.runNumberLabel ? mrStatusBadge(mrStatus) : ''}
           </div>
-          <div style="margin-top:5px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--text-muted);">
-            ${
-              sourceBranch && targetBranch
-                ? `<span class="mono badge badge-muted">${esc(sourceBranch)} → ${esc(targetBranch)}</span>`
-                : ''
-            }
-            <span class="mono" title="Коммиты (base .. head)">
-              ${esc(run.baseCommit.slice(0, 8))} .. ${esc(run.headCommit.slice(0, 8))}
+          <div class="meta">
+            ${fmtDate(run.createdAtMs)} ·
+            <span class="mono">
+              ${sourceBranch && targetBranch ? `${esc(sourceBranch)} → ${esc(targetBranch)} · ` : ''}
+              ${esc(run.baseCommit.slice(0, 8))} … ${esc(run.headCommit.slice(0, 8))}
             </span>
-            <span>🕒 ${fmtDate(run.createdAtMs)}</span>
-            ${clashCount > 0 ? `<span style="color:var(--red);font-weight:600;">Коллизий: ${clashCount}</span>` : ''}
           </div>
         </div>
-        <div class="actions-row" style="gap:6px;">
+        <div class="actions-row">
           ${
             opts.canRerun && opts.onRerun
-              ? `<button class="btn btn-sm" data-rerun-pipeline>↻ Перезапустить</button>`
+              ? '<button class="btn btn-sm quiet" data-rerun-pipeline>Запустить заново</button>'
               : ''
           }
-          <a class="btn btn-sm" href="#/repos/${encodeURIComponent(slug)}/mr/${mrNumber}">Обзор MR</a>
-          <a class="btn btn-sm" href="#/repos/${encodeURIComponent(slug)}/artifacts?gateRunId=${encodeURIComponent(run.id)}">📦 Артефакты</a>
-          <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber)}">🧊 3D Ревью</a>
-          <button class="btn btn-sm" data-toggle-details>
-            ${expanded ? 'Скрыть отчёт ▲' : 'Отчёт этапов ▼'}
+          <a class="btn btn-sm quiet" href="${path}/artifacts?gateRunId=${encodeURIComponent(run.id)}">Артефакты</a>
+          <a class="btn btn-sm quiet" href="${buildMr3dLink(slug, mrNumber)}">В 3D</a>
+          <button class="btn btn-sm" data-toggle-details aria-expanded="${expanded}">
+            ${expanded ? 'Скрыть отчёт' : 'Отчёт'}
           </button>
         </div>
       </div>
-
       <div class="pipeline-stepper">
         ${run.gates
-          .map((g, idx) => {
-            const isSelected = expanded && activeGate?.id === g.id;
-            return `
-              ${idx > 0 ? `<div class="pipeline-connector">→</div>` : ''}
-              <button
-                type="button"
-                class="pipeline-stage ${g.status} ${isSelected ? 'selected' : ''}"
-                data-select-gate="${esc(g.id)}"
-                title="${esc(g.summary)}"
-              >
-                <div class="stage-top">
-                  <span>${gateIcon(g.status)} ${esc(shortGateName(g.id, g.name))}</span>
-                  <span class="mono" style="font-size:10.5px;text-transform:uppercase;">${g.status}</span>
-                </div>
-                <div class="stage-summary">${esc(g.summary)}</div>
-              </button>
-            `;
-          })
+          .map(
+            (g) => `<button
+            class="pipeline-stage" data-select-gate="${esc(g.id)}"
+            aria-expanded="${expanded && activeGate?.id === g.id}"
+            title="${esc(g.summary)}">
+            ${gateIcon(g.status)} ${esc(shortGateName(g.id, g.name))}
+          </button>`,
+          )
           .join('')}
       </div>
-
       ${
-        expanded && activeGate
+        show
           ? `<div class="pipeline-job-panel">
-               <div class="job-panel-header">
-                 <div style="font-weight:700;">
-                   ${gateIcon(activeGate.status)} Этап: ${esc(activeGate.name)}
-                   ${activeGate.blocking ? `<span class="badge badge-muted" style="margin-left:6px;">Blocking Gate</span>` : `<span class="badge badge-muted" style="margin-left:6px;">Advisory</span>`}
-                 </div>
-                 <span class="mono" style="font-size:11.5px;color:var(--text-faint);">run: ${esc(run.id.slice(0, 14))}</span>
-               </div>
-               ${renderGateJobDetails(slug, mrNumber, run, activeGate)}
-             </div>`
+          <div class="job-panel-header">
+            <strong>${esc(activeGate.summary)}</strong>
+            <span class="meta" title="${esc(run.id)}">${activeGate.blocking ? 'Обязательная проверка' : 'Рекомендации'} · ${esc(run.id.slice(0, 13))}</span>
+          </div>
+          <div class="table-wrap">${renderGateJobDetails(slug, mrNumber, run, activeGate)}</div>
+        </div>`
           : ''
       }
     `;
@@ -401,6 +360,7 @@ export function createPipelineCard(opts: PipelineCardOptions): HTMLElement {
     card.querySelector<HTMLButtonElement>('[data-toggle-details]')?.addEventListener('click', () => {
       expanded = !expanded;
       render();
+      card.querySelector<HTMLButtonElement>('[data-toggle-details]')?.focus({ preventScroll: true });
     });
 
     card.querySelectorAll<HTMLButtonElement>('[data-select-gate]').forEach((btn) => {
@@ -413,6 +373,9 @@ export function createPipelineCard(opts: PipelineCardOptions): HTMLElement {
           expanded = true;
         }
         render();
+        card
+          .querySelector<HTMLButtonElement>(`[data-select-gate="${CSS.escape(gid)}"]`)
+          ?.focus({ preventScroll: true });
       });
     });
 

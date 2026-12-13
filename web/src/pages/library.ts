@@ -180,7 +180,7 @@ export async function renderLibraryPage(
     ctx.setBreadcrumbs([
       { label: 'Объекты', href: '#/' },
       { label: repoDetail.repo.name, href: `#/repos/${encSlug}` },
-      { label: 'Библиотека семейств и ассетов' },
+      { label: 'Библиотека' },
     ]);
     const shell = renderRepoShell(root, {
       detail: repoDetail,
@@ -192,7 +192,7 @@ export async function renderLibraryPage(
   } else {
     ctx.setBreadcrumbs([
       { label: 'Объекты', href: '#/' },
-      { label: 'Библиотека семейств и ассетов' },
+      { label: 'Библиотека' },
     ]);
     root.innerHTML = `<div id="lib-host"></div><div id="lib-modal"></div>`;
     hostEl = root.querySelector<HTMLElement>('#lib-host')!;
@@ -503,7 +503,7 @@ export async function renderLibraryPage(
         const resEl = modalEl.querySelector<HTMLElement>('#ins-result')!;
         resEl.innerHTML = `
           <div class="job-ok-banner" style="margin-top:12px;">
-            <div><b>✅ Экземпляр вставлен в ветку <span class="mono">${esc(branch)}</span>!</b></div>
+            <div><b>Экземпляр вставлен в ветку <span class="mono">${esc(branch)}</span>!</b></div>
             <div class="mono" style="font-size:11.5px;margin-top:4px;">
               Type: ${esc(res.familyTypeId)} · Instance: ${esc(res.instanceId)} · rev ${res.revision}
               ${res.commit ? ` · commit ${esc(res.commit.hash.slice(0, 8))}` : ''}
@@ -535,19 +535,16 @@ export async function renderLibraryPage(
     hostEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Библиотека семейств и хранилище ассетов</h1>
-          <p class="page-subtitle">
-            Корпоративные переиспользуемые BIM-семейства (параметрические и на базе GLB/STEP-ассетов) для вставки в любую ветку объекта.
-          </p>
+          <h1 class="page-title">Библиотека</h1>
         </div>
       </div>
 
       <div class="tabs">
         <button class="tab-btn ${(activeTab as string) === 'families' ? 'active' : ''}" data-lib-tab="families">
-          🧩 Библиотека семейств (${families.length})
+          Семейства (${families.length})
         </button>
         <button class="tab-btn ${(activeTab as string) === 'assets' ? 'active' : ''}" data-lib-tab="assets">
-          🗄 Хранилище ассетов (${assets.length})
+          Файлы (${assets.length})
         </button>
       </div>
 
@@ -556,7 +553,11 @@ export async function renderLibraryPage(
 
     hostEl.querySelectorAll<HTMLButtonElement>('[data-lib-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        activeTab = btn.dataset.libTab as LibraryTab;
+        const tab = btn.dataset.libTab as LibraryTab;
+        if (tab === activeTab) return;
+        activeTab = tab;
+        const path = repoSlug ? '#/repos/' + encodeURIComponent(repoSlug) + '/library' : '#/library';
+        history.replaceState(null, '', path + '/' + activeTab);
         renderPage();
       });
     });
@@ -569,8 +570,8 @@ export async function renderLibraryPage(
         <div class="filter-bar">
           <div class="actions-row" style="gap:6px;">
             <button class="filter-chip ${(kindFilter as string) === 'all' ? 'active' : ''}" data-fk="all">Все (${families.length})</button>
-            <button class="filter-chip ${(kindFilter as string) === 'parametric' ? 'active' : ''}" data-fk="parametric">⚡ Параметрические (${paramCount})</button>
-            <button class="filter-chip ${(kindFilter as string) === 'static' ? 'active' : ''}" data-fk="static">📦 Фиксированные (${staticCount})</button>
+            <button class="filter-chip ${(kindFilter as string) === 'parametric' ? 'active' : ''}" data-fk="parametric">Параметрические (${paramCount})</button>
+            <button class="filter-chip ${(kindFilter as string) === 'static' ? 'active' : ''}" data-fk="static">Фиксированные (${staticCount})</button>
           </div>
         </div>
         <div class="family-grid" id="families-grid"></div>
@@ -587,7 +588,7 @@ export async function renderLibraryPage(
       filtered.forEach((latest) => {
         const fam=chosenVersions.get(latest.id)??latest;
         const card = document.createElement('div');
-        card.className = 'card family-card';
+        card.className = 'family-card';
 
         const drawCard = () => {
           const pv = previews.get(fam.id);
@@ -598,31 +599,18 @@ export async function renderLibraryPage(
             : '—';
 
           card.innerHTML = `
-            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
-              <div>
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                  ${
-                    fam.kind === 'parametric'
-                      ? `<span class="badge badge-info">⚡ Параметрическое</span>`
-                      : `<span class="badge badge-pass">📦 Фиксированное</span>`
-                  }
-                  <span class="badge badge-muted mono">${esc(fam.category)}</span>
-                  ${fam.ifcClassHint ? `<span class="badge badge-muted mono">${esc(fam.ifcClassHint)}</span>` : ''}
-                  <button class="btn btn-sm" data-versions>Версии · v${esc(fam.version)}${fam.version===latest.version?'':' · архив'}</button>
-                </div>
-                <h3 style="margin:8px 0 4px;font-size:16px;">${esc(fam.name)}</h3>
-              </div>
-            </div>
-
-            <p style="margin:0;color:var(--text-muted);font-size:13px;">${esc(fam.description)}</p>
-
-            <div class="actions-row" style="gap:4px;">
-              ${fam.tags.map((t) => `<span class="badge badge-muted">#${esc(t)}</span>`).join('')}
-            </div>
-
             <div data-svg-wrap>
-              ${ev ? renderFamilyBlueprintSvg(ev) : `<div class="card">Нет превью</div>`}
+              ${ev ? renderFamilyBlueprintSvg(ev) : '<p class="meta">Нет чертежа</p>'}
+              <div class="meta">${esc(dimsStr)}</div>
             </div>
+            <div class="family-info">
+              <div class="actions-row">
+                <h2>${esc(fam.name)}</h2>
+                <button class="btn btn-sm" data-versions>Версии · v${esc(fam.version)}${fam.version===latest.version?'':' · архив'}</button>
+              </div>
+              <div class="meta">${fam.kind === 'parametric' ? 'Параметрическое' : 'Фиксированное'}
+                · ${esc(fam.category)} ${fam.ifcClassHint ? ' · '+esc(fam.ifcClassHint) : ''}</div>
+              <p>${esc(fam.description)}</p>
 
             ${
               fam.paramsSchema.length > 0
@@ -666,30 +654,21 @@ export async function renderLibraryPage(
 
             ${
               ev
-                ? `<div class="tep-mini-row" style="font-size:12px;">
-                     <span><b>Габарит:</b> ${esc(dimsStr)}</span>
-                     <span><b>Примитивов:</b> ${esc(String(ev.metrics['primCount'] ?? '—'))}</span>
-                     <span><b>Коннекторы MEP:</b> ${
-                       ev.connectors.length === 0
-                         ? 'нет'
-                         : ev.connectors.map((c) => `${esc(c.id)} (${esc(c.domain)})`).join(', ')
-                     }</span>
-                     <span class="mono" style="color:var(--text-faint);">Type: ${esc(ev.typeId)}</span>
-                   </div>`
-                : ''
+                ? `<details class="family-details">
+                    <summary>Коннекторы (${ev.connectors.length}) и данные типа</summary>
+                    <div class="meta">${ev.connectors.map(c=>esc(c.id)+' ('+esc(c.domain)+')').join(', ')}</div>
+                    <div class="mono">${esc(ev.typeId)}</div>
+                    <div class="meta">Примитивов ${esc(String(ev.metrics['primCount'] ?? '—'))} · ${fam.tags.map(esc).join(', ')}</div>
+                   </details>` : ''
             }
-
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--border);">
-              <div class="actions-row" style="gap:6px;">
-                ${
-                  fam.assetSha256
-                    ? `<a class="btn btn-sm" href="${api.assetDownloadUrl(fam.assetSha256)}" download="${esc(fam.slug)}.glb">⬇ GLB ассет</a>`
-                    : ''
-                }
-                <button class="btn btn-sm" data-show-intent>📋 Intent JSON (MCP)</button>
-              </div>
+            <div class="actions-row family-actions">
+              ${fam.assetSha256
+                    ? `<a class="btn btn-sm quiet" href="${api.assetDownloadUrl(fam.assetSha256)}" download="${esc(fam.slug)}.glb">Скачать GLB</a>`
+                    : ''}
+              <button class="btn btn-sm quiet" data-show-intent>Intent JSON (MCP)</button>
               ${repoSlug?'<button class="btn btn-sm" data-update-family>Заменить тип в ветке</button>':''}
-              <button class="btn btn-primary btn-sm" data-insert-family>➕ Вставить в модель</button>
+              <button class="btn btn-primary btn-sm" data-insert-family>Вставить в модель</button>
+            </div>
             </div>
           `;
 
@@ -773,9 +752,9 @@ export async function renderLibraryPage(
     // ================= TAB 2: GLOBAL ASSET STORE =================
     body.innerHTML = `
       <div class="card" style="margin-bottom:14px;">
-        <h3 style="margin-top:0;font-size:15.5px;">Загрузить бинарный ассет в хранилище (Content-Addressed)</h3>
+        <h3 style="margin-top:0;font-size:15.5px;">Добавить файл</h3>
         <p style="font-size:12.5px;color:var(--text-muted);margin-top:0;">
-          Ассеты форматов <code>.glb</code>, <code>.step</code> и <code>.brep</code> автоматически синхронизируются с BIMbo Engine (<code>/api/v1/assets/{sha256}</code>) и могут использоваться в <code>FamilyType</code>.
+          Файлы GLB, STEP и BREP будут доступны в Studio. Из GLB можно создать семейство.
         </p>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;align-items:end;">
           <label>
@@ -783,7 +762,7 @@ export async function renderLibraryPage(
             <input class="input" type="file" id="as-file" />
           </label>
           <label>
-            <div style="font-size:12px;color:var(--text-muted);">Имя ассета</div>
+            <div style="font-size:12px;color:var(--text-muted);">Имя файла</div>
             <input class="input" id="as-name" placeholder="chillers-vrf.glb" />
           </label>
           <label>
@@ -802,12 +781,12 @@ export async function renderLibraryPage(
           </label>
         </div>
         <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap;align-items:center;">
-          <input class="input" id="as-desc" placeholder="Описание ассета…" style="flex:1;min-width:240px;" />
-          <button class="btn btn-primary" id="as-upload">⬆ Загрузить ассет</button>
+          <input class="input" id="as-desc" placeholder="Описание файла" style="flex:1;min-width:240px;" />
+          <button class="btn btn-primary" id="as-upload">Загрузить файл</button>
         </div>
       </div>
 
-      <div class="card" style="padding:0;overflow:hidden;">
+      <div class="table-wrap">
         <table class="table">
           <thead>
             <tr>
@@ -815,7 +794,7 @@ export async function renderLibraryPage(
               <th>Имя и описание</th>
               <th>Связанные семейства</th>
               <th>Размер</th>
-              <th>SHA-256 (BimEngine URI)</th>
+              <th>SHA-256</th>
               <th>Дата</th>
               <th>Действия</th>
             </tr>
@@ -851,12 +830,12 @@ export async function renderLibraryPage(
                             <button class="btn btn-sm mono" data-copy-asset-sha="${esc(a.sha256)}" title="${esc(a.sha256)}">
                               ${esc(a.sha256.slice(0, 12))}…
                             </button>
-                            <div class="mono" style="font-size:10.5px;color:var(--text-faint);margin-top:2px;">/api/v1/assets/${esc(a.sha256.slice(0, 10))}…</div>
+
                           </td>
                           <td style="font-size:12px;color:var(--text-muted);">${fmtDate(a.createdAtMs)}</td>
                           <td>
                             <div class="actions-row" style="gap:6px;">
-                              <a class="btn btn-sm btn-primary" href="${api.assetDownloadUrl(a.sha256)}" download="${esc(a.name)}">⬇ Скачать</a>
+                              <a class="btn btn-sm" href="${api.assetDownloadUrl(a.sha256)}" download="${esc(a.name)}">Скачать</a>
                               ${
                                 a.format === 'glb'
                                   ? `<button class="btn btn-sm" data-create-fam="${esc(a.sha256)}">+ Семейство</button>`

@@ -20,12 +20,9 @@ import {
   fmtBytes,
   fmtDate,
   fmtDelta,
-  gateBadge,
-  gateStatusBadge,
-  mrStatusBadge,
-  renderMiniPipelineStepper,
 } from '../components/format';
 import { bindPackages, packageButton } from '../components/delivery';
+import { overview, requestRows } from '../components/overview';
 import { createPipelineCard } from '../components/pipelineCard';
 import { renderRepoShell, type ForgeNavSection } from '../components/repoShell';
 import type { PageContext } from './repos';
@@ -34,7 +31,7 @@ export type RepoSection = ForgeNavSection;
 
 const SECTION_LABELS: Record<RepoSection, string> = {
   overview: 'Обзор',
-  mrs: 'Merge Requests',
+  mrs: 'Запросы на слияние',
   pipelines: 'Пайплайны',
   branches: 'Ветки',
   commits: 'Коммиты',
@@ -58,8 +55,8 @@ export async function renderRepoPage(
   try {
     [detail, mrs, pipelines] = await Promise.all([
       api.getRepo(slug),
-      api.listMrs(slug),
-      api.listRepoPipelines(slug, 50),
+      ['overview','mrs','branches'].includes(section) ? api.listMrs(slug) : [],
+      section === 'overview' || section === 'pipelines' ? api.listRepoPipelines(slug, section === 'overview' ? 5 : 50) : [],
     ]);
   } catch (err) {
     root.innerHTML = `<div class="card">Ошибка: ${esc(String(err))}</div>`;
@@ -119,7 +116,8 @@ export async function renderRepoPage(
         await api.createBranch(slug, { name, fromRef, fromWorkspaceRevision: draft?.dirty.liveRevision });
         modalEl.innerHTML = '';
         ctx.toast(`Ветка ${name} создана`);
-        await renderRepoPage(root, slug, ctx, 'branches');
+        if (section === 'branches') await renderRepoPage(root, slug, ctx, 'branches');
+        else ctx.navigate(`#/repos/${encSlug}/branches`);
       } catch (err) {
         ctx.toast(String(err), true);
       }
@@ -166,24 +164,32 @@ export async function renderRepoPage(
 
   const openMrModal = (defaultSource = '') => {
     const featureBranches = detail.branches.filter((b) => b.name !== detail.repo.defaultBranch);
+    if (!featureBranches.length) {
+      ctx.toast('Для запроса на слияние сначала создайте рабочую ветку.');
+      openBranchModal();
+      return;
+    }
+    const suggested = featureBranches.find(b => !mrs.some(m => m.status === 'open' &&
+      m.sourceBranch === b.name && m.targetBranch === detail.repo.defaultBranch));
+    const selectedSource = defaultSource || suggested?.name;
     modalEl.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal">
-          <h3 style="margin-top:0;">Открыть Merge Request</h3>
+          <h3 style="margin-top:0;">Новый запрос на слияние</h3>
           <div style="display:flex;flex-direction:column;gap:10px;">
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Source ветка</div>
+              <div style="font-size:12px;color:var(--text-muted);">Исходная ветка</div>
               <select class="select mono" id="mr-src">
                 ${featureBranches
                   .map(
                     (b) =>
-                      `<option value="${esc(b.name)}" ${b.name === defaultSource ? 'selected' : ''}>${esc(b.name)}</option>`,
+                      `<option value="${esc(b.name)}" ${b.name === selectedSource ? 'selected' : ''}>${esc(b.name)}</option>`,
                   )
                   .join('')}
               </select>
             </label>
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Target ветка</div>
+              <div style="font-size:12px;color:var(--text-muted);">Целевая ветка</div>
               <select class="select mono" id="mr-tgt">
                 ${detail.branches
                   .map(
@@ -195,24 +201,38 @@ export async function renderRepoPage(
             </label>
             <label>
               <div style="font-size:12px;color:var(--text-muted);">Заголовок MR</div>
-              <input class="input" id="mr-title" placeholder="feat: корректировка планировок" />
+              <input class="input" id="mr-title" placeholder="Корректировка планировок" />
             </label>
             <label>
               <div style="font-size:12px;color:var(--text-muted);">Описание</div>
               <textarea class="textarea" id="mr-desc"></textarea>
             </label>
           </div>
+          <div id="pair-status" role="status"></div>
           <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
             <button class="btn" id="m-cancel">Отмена</button>
-            <button class="btn btn-primary" id="m-ok">Создать MR и запустить гейты</button>
+            <button class="btn btn-primary" id="m-ok">Создать MR и запустить проверки</button>
           </div>
         </div>
       </div>
     `;
     modalEl.querySelector('#m-cancel')?.addEventListener('click', () => (modalEl.innerHTML = ''));
-    modalEl.querySelector('#m-ok')?.addEventListener('click', async () => {
-      const sourceBranch = modalEl.querySelector<HTMLSelectElement>('#mr-src')?.value ?? '';
-      const targetBranch = modalEl.querySelector<HTMLSelectElement>('#mr-tgt')?.value ?? 'main';
+    const source = modalEl.querySelector<HTMLSelectElement>('#mr-src')!;
+    const target = modalEl.querySelector<HTMLSelectElement>('#mr-tgt')!;
+    const submit = modalEl.querySelector<HTMLButtonElement>('#m-ok')!;
+    const status = modalEl.querySelector<HTMLElement>('#pair-status')!;
+    const checkPair = () => {
+      const existing = mrs.find(m=>m.status==='open' && m.sourceBranch===source.value && m.targetBranch===target.value);
+      submit.disabled = source.value === target.value || !!existing;
+      status.innerHTML = existing
+        ? `<p>Для этих веток уже открыт <a class="item-title" href="#/repos/${encSlug}/mr/${existing.number}">MR !${existing.number} · ${esc(existing.title)}</a></p>`
+        : source.value === target.value ? '<p>Выберите две разные ветки.</p>' : '';
+    };
+    source.onchange = target.onchange = checkPair;
+    checkPair();
+    submit.addEventListener('click', async () => {
+      const sourceBranch = source.value;
+      const targetBranch = target.value;
       const title = (modalEl.querySelector<HTMLInputElement>('#mr-title')?.value ?? '').trim();
       const description = (modalEl.querySelector<HTMLTextAreaElement>('#mr-desc')?.value ?? '').trim();
       try {
@@ -234,136 +254,7 @@ export async function renderRepoPage(
 
   // ================= SECTION: OVERVIEW =================
   if (section === 'overview') {
-    const metrics = detail.mainMetrics;
-    const mainHeadHash = metrics?.headCommit ?? detail.branches[0]?.headCommit ?? 'main';
-    const openMrs = mrs.filter((m) => m.status === 'open');
-    const latestPipes = pipelines.slice(0, 5);
-
-    mainEl.innerHTML = `
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">${esc(detail.repo.name)}</h1>
-          <p class="page-subtitle">${esc(detail.repo.description || 'BIM-репозиторий объекта строительства')}</p>
-        </div>
-        <div class="actions-row">
-          <button class="btn" id="ov-new-branch">+ Ветка</button>
-          <button class="btn btn-primary" id="ov-new-mr">+ Открыть MR</button>
-        </div>
-      </div>
-
-      ${
-        metrics
-          ? `<div class="kpi-grid" style="margin-bottom:14px;">
-               <div class="tep-kpi">
-                 <div class="label">Этажность (${esc(detail.repo.defaultBranch)})</div>
-                 <div class="val">${metrics.storeyCount} эт.</div>
-                 <div class="delta">${metrics.roomCount} помещений</div>
-               </div>
-               <div class="tep-kpi">
-                 <div class="label">Поэтажная (GFA)</div>
-                 <div class="val">${metrics.grossFloorAreaM2.toFixed(1)} м²</div>
-                 <div class="delta">Сети ОВ: ${metrics.mepTotalLengthM.toFixed(1)} м</div>
-               </div>
-               <div class="tep-kpi">
-                 <div class="label">Жилое использование</div>
-                 <div class="val">${metrics.residentialAreaM2.toFixed(1)} м²</div>
-                 <div class="delta">МОП: ${metrics.commonAreaM2.toFixed(1)} м²</div>
-               </div>
-               <div class="tep-kpi">
-                 <div class="label">Коэф. выхода K1</div>
-                 <div class="val">${metrics.efficiencyK1.toFixed(3)}</div>
-                 <div class="delta">Сущностей: ${metrics.entityCount}</div>
-               </div>
-             </div>`
-          : ''
-      }
-
-      <div class="card" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;">
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <span class="badge badge-info mono">${esc(detail.repo.defaultBranch)}</span>
-          <span class="mono" style="color:var(--text-muted);">HEAD ${esc(mainHeadHash.slice(0, 8))}</span>
-          <span style="color:var(--text-muted);font-size:13px;">Артефакты актуальной утверждённой модели:</span>
-        </div>
-        <div class="actions-row" style="gap:6px;">
-          <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${mainHeadHash}/export.ifc">⬇ IFC 4.3</a>
-          <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${mainHeadHash}/export.glb">⬇ GLB</a>
-          <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${mainHeadHash}/quantities" target="_blank">📊 ТЭП JSON</a>
-        </div>
-      </div>
-
-      <div class="overview-grid">
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-            <h3 style="margin:0;font-size:15px;">Открытые Merge Requests (${openMrs.length})</h3>
-            <a href="#/repos/${encSlug}/mrs" style="font-size:12.5px;">Все MR (${mrs.length}) →</a>
-          </div>
-          ${
-            openMrs.length === 0
-              ? `<div style="color:var(--text-muted);font-size:13px;">Нет открытых Merge Requests.</div>`
-              : `<div style="display:flex;flex-direction:column;gap:10px;">
-                   ${openMrs
-                     .slice(0, 5)
-                     .map(
-                       (m) => `
-                     <div style="border:1px solid var(--border);border-radius:8px;padding:10px;">
-                       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
-                         <div>
-                           <a href="#/repos/${encSlug}/mr/${m.number}" style="font-weight:700;">!${m.number} ${esc(m.title)}</a>
-                           <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
-                             ${esc(m.sourceBranch)} → ${esc(m.targetBranch)}
-                           </div>
-                         </div>
-                         ${gateBadge(m.gateStatus)}
-                       </div>
-                       <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                         ${renderMiniPipelineStepper(m.latestGates)}
-                         <div class="actions-row" style="gap:4px;">
-                           <a class="btn btn-sm" href="#/repos/${encSlug}/mr/${m.number}">Обзор</a>
-                           <a class="btn btn-sm" href="#/repos/${encSlug}/mr/${m.number}/3d">🧊 3D</a>
-                         </div>
-                       </div>
-                     </div>
-                   `,
-                     )
-                     .join('')}
-                 </div>`
-          }
-        </div>
-
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-            <h3 style="margin:0;font-size:15px;">Последние пайплайны проверок</h3>
-            <a href="#/repos/${encSlug}/pipelines" style="font-size:12.5px;">Все прогоны (${pipelines.length}) →</a>
-          </div>
-          ${
-            latestPipes.length === 0
-              ? `<div style="color:var(--text-muted);font-size:13px;">Пайплайны ещё не запускались.</div>`
-              : `<div style="display:flex;flex-direction:column;gap:10px;">
-                   ${latestPipes
-                     .map(
-                       (p) => `
-                     <div style="border:1px solid var(--border);border-radius:8px;padding:10px;">
-                       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                           ${gateStatusBadge(p.overallStatus)}
-                           <a href="#/repos/${encSlug}/mr/${p.mrNumber}/pipelines" style="font-weight:700;">!${p.mrNumber}</a>
-                           <span class="mono" style="font-size:11.5px;color:var(--text-muted);">${esc(p.sourceBranch)}</span>
-                         </div>
-                         <span style="font-size:11.5px;color:var(--text-faint);">${fmtDate(p.createdAtMs)}</span>
-                       </div>
-                       <div style="margin-top:7px;">
-                         ${renderMiniPipelineStepper(p.gates)}
-                       </div>
-                     </div>
-                   `,
-                     )
-                     .join('')}
-                 </div>`
-          }
-        </div>
-      </div>
-    `;
-
+    overview(mainEl, detail, mrs, pipelines);
     mainEl.querySelector('#ov-new-branch')?.addEventListener('click', () => openBranchModal());
     mainEl.querySelector('#ov-new-mr')?.addEventListener('click', () => openMrModal());
     return;
@@ -378,11 +269,10 @@ export async function renderRepoPage(
     mainEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Merge Requests</h1>
-          <p class="page-subtitle">Ревью проектных изменений, результаты CI/AI-гейтов и обсуждения по модели.</p>
+          <h1 class="page-title">Запросы на слияние</h1>
         </div>
         <div class="actions-row">
-          <button class="btn btn-primary" id="mr-btn-new">+ Открыть MR</button>
+          <button class="btn btn-primary" id="mr-btn-new">+ Создать MR</button>
         </div>
       </div>
 
@@ -401,10 +291,10 @@ export async function renderRepoPage(
             Все (${mrs.length})
           </button>
         </div>
-        <input class="input" id="mr-search" placeholder="Поиск по названию, ветке или автору…" style="max-width:300px;" />
+        <input class="input" id="mr-search" aria-label="Поиск запросов" placeholder="Название, ветка или автор" style="max-width:300px;" />
       </div>
 
-      <div id="mrs-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+      <div id="mrs-list"></div>
     `;
 
     const drawList = () => {
@@ -423,47 +313,11 @@ export async function renderRepoPage(
       });
 
       if (filtered.length === 0) {
-        listEl.innerHTML = `<div class="card">Подходящих Merge Requests не найдено.</div>`;
+        listEl.innerHTML = `<div class="card">Запросов не найдено.</div>`;
         return;
       }
 
-      listEl.innerHTML = filtered
-        .map(
-          (m) => `
-        <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">
-          <div style="min-width:280px;flex:1;">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span class="mono" style="color:var(--text-faint);">!${m.number}</span>
-              <a href="#/repos/${encSlug}/mr/${m.number}" style="font-size:15.5px;font-weight:700;">
-                ${esc(m.title)}
-              </a>
-              ${mrStatusBadge(m.status)}
-              ${gateBadge(m.gateStatus)}
-            </div>
-            <div style="margin-top:6px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px;color:var(--text-muted);">
-              <span class="mono badge badge-muted">${esc(m.sourceBranch)} → ${esc(m.targetBranch)}</span>
-              <span>Автор: <b>${esc(m.author)}</b></span>
-              <span>Замечаний: <b>${m.openThreadCount}</b> (блокеров: <b style="color:${m.unresolvedBlockerCount > 0 ? 'var(--red)' : 'inherit'}">${m.unresolvedBlockerCount}</b>)</span>
-            </div>
-            <div style="margin-top:8px;">
-              ${renderMiniPipelineStepper(m.latestGates)}
-            </div>
-          </div>
-          <div class="actions-row">
-            <a class="btn btn-primary btn-sm" href="#/repos/${encSlug}/mr/${m.number}">
-              Открыть MR
-            </a>
-            <a class="btn btn-sm" href="#/repos/${encSlug}/mr/${m.number}/pipelines">
-              Пайплайны
-            </a>
-            <a class="btn btn-sm" href="#/repos/${encSlug}/mr/${m.number}/3d">
-              🧊 3D Ревью
-            </a>
-          </div>
-        </div>
-      `,
-        )
-        .join('');
+      listEl.innerHTML = requestRows(`#/repos/${encSlug}`, filtered, statusFilter === 'all');
     };
 
     mainEl.querySelector('#mr-btn-new')?.addEventListener('click', () => openMrModal());
@@ -500,41 +354,19 @@ export async function renderRepoPage(
     mainEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Пайплайны проверок (CI / AI Gates)</h1>
-          <p class="page-subtitle">
-            История всех запусков 4-этапного пайплайна (Схема → 3D BVH Коллизии → Корпоративные стандарты → AI и ТЭП) с детальными отчётами вне 3D.
-          </p>
+          <h1 class="page-title">Пайплайны</h1>
+          ${detail.pipelineCount > pipelines.length ? `<p class="page-subtitle">Последние ${pipelines.length} из ${detail.pipelineCount} запусков</p>` : ''}
         </div>
       </div>
-
-      <div class="kpi-grid" style="margin-bottom:14px;">
-        <div class="tep-kpi">
-          <div class="label">Всего запусков</div>
-          <div class="val">${pipelines.length}</div>
-        </div>
-        <div class="tep-kpi">
-          <div class="label">✅ Pass</div>
-          <div class="val" style="color:var(--emerald);">${passCount}</div>
-        </div>
-        <div class="tep-kpi">
-          <div class="label">🟡 Warn</div>
-          <div class="val" style="color:var(--amber);">${warnCount}</div>
-        </div>
-        <div class="tep-kpi">
-          <div class="label">❌ Fail</div>
-          <div class="val" style="color:var(--red);">${failCount}</div>
-        </div>
-      </div>
-
       <div class="filter-bar">
         <div class="actions-row" style="gap:6px;">
           <button class="filter-chip active" data-p-status="all">Все (${pipelines.length})</button>
-          <button class="filter-chip" data-p-status="fail">❌ Fail (${failCount})</button>
-          <button class="filter-chip" data-p-status="warn">🟡 Warn (${warnCount})</button>
-          <button class="filter-chip" data-p-status="pass">✅ Pass (${passCount})</button>
+          <button class="filter-chip" data-p-status="fail">С ошибками (${failCount})</button>
+          <button class="filter-chip" data-p-status="warn">Предупреждения (${warnCount})</button>
+          <button class="filter-chip" data-p-status="pass">Успешные (${passCount})</button>
         </div>
-        <select class="select" id="p-mr-filter" style="max-width:300px;">
-          <option value="all">Все Merge Requests</option>
+        <select class="select" aria-label="Запрос на слияние" id="p-mr-filter" style="max-width:300px;">
+          <option value="all">Все запросы</option>
           ${mrChoices.map(([num, label]) => `<option value="${num}">${esc(label)}</option>`).join('')}
         </select>
       </div>
@@ -557,15 +389,20 @@ export async function renderRepoPage(
         return;
       }
 
-      const firstProblemIdx = filtered.findIndex((p) => p.overallStatus !== 'pass');
-      const expandIdx = firstProblemIdx >= 0 ? firstProblemIdx : 0;
-
+      const runId = initialQuery?.get('run');
+      const selected = filtered.findIndex(r=>r.id===runId);
+      if (runId && selected === -1 && statusFilter === 'all' && mrFilter === 'all') {
+        listEl.innerHTML = '<p class="meta">Запрошенного запуска нет среди последних проверок объекта. Проверьте историю соответствующего MR.</p>';
+      }
+      const firstProblem = filtered.findIndex(p=>p.overallStatus!=='pass');
+      const expandIdx = selected >= 0 ? selected : runId ? -1 : firstProblem;
       filtered.forEach((run, idx) => {
         const card = createPipelineCard({
           slug,
           run,
           mrNumber: run.mrNumber,
           defaultExpanded: idx === expandIdx,
+          initialGateId: idx === selected ? initialQuery?.get('stage') ?? undefined : undefined,
           canRerun: run.mrStatus === 'open',
           onRerun: async (mrNum) => {
             try {
@@ -578,6 +415,7 @@ export async function renderRepoPage(
           },
         });
         listEl.appendChild(card);
+        if (idx === selected) card.scrollIntoView({block: 'nearest'});
       });
     };
 
@@ -602,26 +440,39 @@ export async function renderRepoPage(
 
   // ================= SECTION: BRANCHES =================
   if (section === 'branches') {
+    const open = mrs.filter((mr) => mr.status === 'open');
+    const branchActions = (branch: BranchView) => {
+      if (branch.protected) return '';
+      // The server protects both sides of any open request from deletion.
+      const linked = open.filter((mr) => mr.sourceBranch === branch.name || mr.targetBranch === branch.name);
+      const actions = linked.map((mr) =>
+        `<a class="btn btn-sm" href="#/repos/${encSlug}/mr/${mr.number}" title="${esc(mr.title)}">MR !${mr.number}</a>`,
+      );
+      if (!linked.some((mr) => mr.sourceBranch === branch.name && mr.targetBranch === detail.repo.defaultBranch)) {
+        actions.push(`<button class="btn btn-sm" data-mr-branch="${esc(branch.name)}">Создать MR</button>`);
+      }
+      if (!linked.length && !branch.dirty.isDirty) {
+        actions.push(`<button class="btn btn-sm" style="color:var(--red)" data-delete-branch="${esc(branch.name)}">Удалить</button>`);
+      }
+      return actions.join('');
+    };
     mainEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Ветки и Live Workspaces</h1>
-          <p class="page-subtitle">
-            Каждая ветка имеет живое пространство BIMbo Engine для совместной работы в 3D Studio и по MCP.
-          </p>
+          <h1 class="page-title">Ветки</h1>
         </div>
         <div class="actions-row">
           <button class="btn btn-primary" id="br-btn-new">+ Ветка</button>
         </div>
       </div>
 
-      <div class="card" style="padding:0;overflow:hidden;">
+      <div class="table-wrap">
         <table class="table">
           <thead>
             <tr>
               <th>Ветка</th>
-              <th>HEAD коммит</th>
-              <th>Live Workspace (Studio / MCP)</th>
+              <th>Коммит</th>
+              <th>Документ Studio</th>
               <th>Черновик</th>
               <th>Действия</th>
             </tr>
@@ -634,13 +485,13 @@ export async function renderRepoPage(
                 <td>
                   <div style="display:flex;align-items:center;gap:6px;">
                     <span class="mono" style="font-weight:700;">${esc(b.name)}</span>
-                    ${b.protected ? `<span class="badge badge-info">protected</span>` : ''}
+                    ${b.protected ? `<span class="badge badge-info">Защищена</span>` : ''}
                   </div>
                 </td>
                 <td class="mono">${esc(b.headCommit.slice(0, 8))}</td>
                 <td>
                   <div style="display:flex;align-items:center;gap:6px;">
-                    <code class="mono" style="background:#f1f5f9;padding:2px 6px;border-radius:5px;">${esc(b.workspaceDocId)}</code>
+                    <code class="mono" >${esc(b.workspaceDocId)}</code>
                     <button class="btn btn-sm" data-copy-ws="${esc(b.workspaceDocId)}" title="Копировать docId для MCP">Копировать</button>
                   </div>
                 </td>
@@ -648,13 +499,13 @@ export async function renderRepoPage(
                   ${
                     b.dirty.isDirty
                       ? `<span class="badge badge-warn">+${b.dirty.added} ~${b.dirty.modified} -${b.dirty.deleted} (rev ${b.dirty.liveRevision})</span>`
-                      : `<span class="badge badge-pass">Синхронизирован (rev ${b.dirty.liveRevision})</span>`
+                      : `<span class="badge badge-pass">Без правок · рев. ${b.dirty.liveRevision}</span>`
                   }
                 </td>
                 <td>
                   <div class="actions-row" style="gap:6px;">
-                    <a class="btn btn-sm btn-primary" href="${studioUrl(b.workspaceDocId)}" target="_blank" rel="noreferrer">
-                      Открыть в 3D Studio ↗
+                    <a class="btn btn-sm" href="${studioUrl(b.workspaceDocId)}" target="_blank" rel="noreferrer">
+                      В Studio ↗
                     </a>
                     ${
                       b.dirty.isDirty
@@ -663,12 +514,7 @@ export async function renderRepoPage(
                            <button class="btn btn-sm" data-reset-branch="${esc(b.name)}">Сбросить</button>`
                         : ''
                     }
-                    ${
-                      !b.protected
-                        ? `<button class="btn btn-sm" data-mr-branch="${esc(b.name)}">Открыть MR</button>
-                           <button class="btn btn-sm" style="color:var(--red);" data-delete-branch="${esc(b.name)}" ${b.dirty.isDirty ? 'disabled' : ''}>Удалить</button>`
-                        : ''
-                    }
+                    ${branchActions(b)}
                   </div>
                 </td>
               </tr>
@@ -746,10 +592,9 @@ export async function renderRepoPage(
       <div class="page-header">
         <div>
           <h1 class="page-title">История коммитов</h1>
-          <p class="page-subtitle">Иммутабельный DAG-граф версий модели, семантический diff и выгрузки IFC / GLB / ТЭП.</p>
         </div>
         <div class="actions-row">
-          <select class="select mono" id="commit-ref-filter" style="min-width:220px;">
+          <select class="select mono" aria-label="Ветка" id="commit-ref-filter" style="min-width:220px;">
             <option value="">Все ветки (${detail.totalCommitCount} комм.)</option>
             ${detail.branches
               .map((b) => `<option value="${esc(b.name)}">ветка: ${esc(b.name)}</option>`)
@@ -758,7 +603,7 @@ export async function renderRepoPage(
         </div>
       </div>
 
-      <div class="card" style="padding:0;overflow:hidden;" id="commits-table-card"></div>
+      <div class="table-wrap" id="commits-table-card"></div>
     `;
 
     const drawCommits = () => {
@@ -910,7 +755,7 @@ export async function renderRepoPage(
           </p>
         </div>
         <div class="actions-row" style="gap:8px;">
-          <select class="select mono" id="art-build-ref" style="min-width:190px;">
+          <select class="select mono" aria-label="Ветка для сборки" id="art-build-ref" style="min-width:min(100%,190px);">
             ${detail.branches
               .map(
                 (b) =>
@@ -945,7 +790,7 @@ export async function renderRepoPage(
         }
       </div>
 
-      <div class="card" style="padding:0;overflow:hidden;" id="artifacts-table-wrap"></div>
+      <div class="table-wrap" id="artifacts-table-wrap"></div>
     `;
 
     const drawArtifacts = () => {
@@ -1001,7 +846,7 @@ export async function renderRepoPage(
                   <div class="actions-row" style="gap:6px;">
                     ${packageButton(a)}
                     <a class="btn btn-sm" href="${api.artifactDownloadUrl(slug, a.id)}" download="${esc(a.filename)}">
-                      ⬇ Скачать
+                      Скачать
                     </a>
                     ${
                       a.kind === 'storeySvg' || a.kind === 'quantities'
@@ -1063,14 +908,14 @@ export async function renderRepoPage(
   mainEl.innerHTML = `
     <div class="page-header">
       <div>
-        <h1 class="page-title">Корпоративные стандарты проектирования (Standards-as-Code)</h1>
+        <h1 class="page-title">Стандарты проектирования</h1>
         <p class="page-subtitle">
-          Сохранение автоматически пересчитает гейты во всех открытых Merge Request.
+          После сохранения все открытые запросы на слияние пройдут проверку заново.
         </p>
       </div>
     </div>
-    <div class="card" style="max-width:760px;">
-      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;">
+    <div class="standards">
+      <div class="standards-fields">
         <label>
           <div style="font-size:12px;color:var(--text-muted);">Мин. высота этажа (м)</div>
           <input class="input" type="number" step="0.05" id="std-min-h" value="${s.minStoreyHeightM}" />

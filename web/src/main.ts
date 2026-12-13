@@ -1,31 +1,32 @@
 import './style.css';
+import { esc } from './components/format';
+import { icon } from './components/icons';
+
 import type { Point3 } from './api';
 import { renderReposPage, type PageContext } from './pages/repos';
 import { renderRepoPage, type RepoSection } from './pages/repo';
 import { renderMrPage, type MrFocusTarget, type MrTab } from './pages/mr';
 import { renderLibraryPage } from './pages/library';
 
+const wordmark = new URL('../../vendor/bimbo-core/clients/viewer/src/brand.svg', import.meta.url).href;
 const app = document.querySelector<HTMLElement>('#app')!;
 app.innerHTML = `
   <header class="topbar">
-    <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;">
-      <a class="brand" href="#/">
-        <span class="brand-mark">BF</span>
-        <span>BIMbo Design Factory</span>
-      </a>
-      <nav class="breadcrumbs" id="breadcrumbs"></nav>
-    </div>
-    <div class="actions-row">
-      <a class="btn btn-sm" href="#/library">📚 Библиотека семейств и ассетов</a>
-      <a class="btn btn-sm" href="/studio/?lang=ru" target="_blank" rel="noreferrer">BIMbo 3D Studio ↗</a>
-    </div>
+    <a class="brand" href="#/" aria-label="BIMbo Factory">
+      <img alt="BIMbo" width="76" height="19" src="${wordmark}">Factory
+    </a>
+    <nav class="breadcrumbs" id="breadcrumbs" aria-label="Путь к разделу"></nav>
+    <nav class="global-links" aria-label="Приложения">
+      <a href="#/library">Библиотека</a>
+      <a href="/studio/?lang=ru" target="_blank" rel="noreferrer">3D Studio ${icon('external')}</a>
+    </nav>
   </header>
   <main class="container" id="page-root"></main>
-  <div id="toast-root"></div>
+  <div id="toast-root" role="status"></div>
 `;
 
 const breadcrumbsEl = app.querySelector<HTMLElement>('#breadcrumbs')!;
-const pageRoot = app.querySelector<HTMLElement>('#page-root')!;
+const main = app.querySelector<HTMLElement>('#page-root')!;
 const toastRoot = app.querySelector<HTMLElement>('#toast-root')!;
 
 let currentCleanup: (() => void) | null = null;
@@ -43,16 +44,9 @@ const REPO_SECTIONS = new Set<RepoSection>([
   'standards',
 ]);
 
-const MR_TABS = new Set<MrTab>([
-  'overview',
-  'pipelines',
-  'diff',
-  'conflicts',
-  'artifacts',
-  '3d',
-]);
+const MR_TABS = new Set<MrTab>(['overview', 'pipelines', 'diff', 'conflicts', 'artifacts', '3d']);
 
-const ctx: PageContext = {
+const context: PageContext = {
   navigate: (hash: string) => {
     window.location.hash = hash;
   },
@@ -69,12 +63,17 @@ const ctx: PageContext = {
     }, 3800);
   },
   setBreadcrumbs: (items) => {
+    document.title = [...items]
+      .reverse()
+      .map((i) => i.label)
+      .concat('BIMbo Factory')
+      .join(' · ');
     breadcrumbsEl.innerHTML = items
       .map((item, i) => {
-        const sep = i > 0 ? `<span style="color:var(--border-strong);">/</span>` : '';
+        const sep = i > 0 ? `<span aria-hidden="true" class="separator">/</span>` : '';
         const node = item.href
-          ? `<a href="${item.href}">${item.label}</a>`
-          : `<span style="color:var(--text);font-weight:600;">${item.label}</span>`;
+          ? `<a href="${item.href}">${esc(item.label)}</a>`
+          : `<span aria-current="page">${esc(item.label)}</span>`;
         return `${sep}${node}`;
       })
       .join('');
@@ -120,6 +119,16 @@ async function route(): Promise<void> {
     currentCleanup = null;
   }
 
+  // Async pages must only update their own host after a fast navigation.
+  const pageRoot = document.createElement('div');
+  main.replaceChildren(pageRoot);
+  main.classList.remove('container-forge');
+  const ctx: PageContext = {
+    ...context,
+    setBreadcrumbs: (items) => {
+      if (token === routeToken) context.setBreadcrumbs(items);
+    },
+  };
   const raw = window.location.hash || '#/';
   const noHash = raw.replace(/^#/, '');
   const qIdx = noHash.indexOf('?');
@@ -128,13 +137,13 @@ async function route(): Promise<void> {
 
   const mrMatch = path.match(/^\/repos\/([^/]+)\/mr\/(\d+)(?:\/([^/]+))?$/);
   if (mrMatch) {
-    pageRoot.classList.add('container-forge');
+    main.classList.add('container-forge');
     const slug = decodeURIComponent(mrMatch[1]);
     const num = Number(mrMatch[2]);
     const tabRaw = (mrMatch[3] ?? 'overview') as MrTab;
     const tab: MrTab = MR_TABS.has(tabRaw) ? tabRaw : 'overview';
     const focusTarget = parseFocusTarget(query);
-    const cleanup = await renderMrPage(pageRoot, slug, num, ctx, tab, focusTarget);
+    const cleanup = await renderMrPage(pageRoot, slug, num, ctx, tab, focusTarget, query);
     if (token !== routeToken) {
       cleanup();
       return;
@@ -145,7 +154,6 @@ async function route(): Promise<void> {
 
   const libGlobalMatch = path.match(/^\/library(?:\/(families|assets))?$/);
   if (libGlobalMatch) {
-    pageRoot.classList.remove('container-forge');
     const initialTab = libGlobalMatch[1] === 'assets' ? 'assets' : 'families';
     await renderLibraryPage(pageRoot, ctx, { initialTab });
     return;
@@ -153,7 +161,7 @@ async function route(): Promise<void> {
 
   const repoLibMatch = path.match(/^\/repos\/([^/]+)\/library(?:\/(families|assets))?$/);
   if (repoLibMatch) {
-    pageRoot.classList.add('container-forge');
+    main.classList.add('container-forge');
     const slug = decodeURIComponent(repoLibMatch[1]);
     const initialTab = repoLibMatch[2] === 'assets' ? 'assets' : 'families';
     await renderLibraryPage(pageRoot, ctx, { repoSlug: slug, initialTab });
@@ -162,7 +170,7 @@ async function route(): Promise<void> {
 
   const repoMatch = path.match(/^\/repos\/([^/]+)(?:\/([^/]+))?$/);
   if (repoMatch) {
-    pageRoot.classList.add('container-forge');
+    main.classList.add('container-forge');
     const slug = decodeURIComponent(repoMatch[1]);
     const secRaw = (repoMatch[2] ?? 'overview') as RepoSection;
     const section: RepoSection = REPO_SECTIONS.has(secRaw) ? secRaw : 'overview';
@@ -174,7 +182,6 @@ async function route(): Promise<void> {
     return;
   }
 
-  pageRoot.classList.remove('container-forge');
   await renderReposPage(pageRoot, ctx);
 }
 

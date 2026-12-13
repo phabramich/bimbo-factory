@@ -1,4 +1,5 @@
 import { api, type RepoSummary } from '../api';
+import { icon } from '../components/icons';
 import { esc } from '../components/format';
 
 export interface PageContext {
@@ -8,7 +9,7 @@ export interface PageContext {
 }
 
 export async function renderReposPage(root: HTMLElement, ctx: PageContext): Promise<void> {
-  ctx.setBreadcrumbs([{ label: 'Объекты (репозитории)' }]);
+  ctx.setBreadcrumbs([{ label: 'Объекты' }]);
   root.innerHTML = `<div class="card">Загрузка объектов…</div>`;
 
   let repos: RepoSummary[] = [];
@@ -23,74 +24,60 @@ export async function renderReposPage(root: HTMLElement, ctx: PageContext): Prom
 
   root.innerHTML = `
     <div class="page-header">
-      <div>
-        <h1 class="page-title">BIM Design Factory — Объекты строительства</h1>
-        <p class="page-subtitle">
-          Каждый объект — отдельный репозиторий с ветками, коммитами, CI/AI-пайплайнами, Merge Request и живыми пространствами в BIMbo 3D Studio + MCP.
-        </p>
-      </div>
+      <h1 class="page-title">Объекты <span class="count">${repos.length}</span></h1>
       <div class="actions-row">
-        <button class="btn btn-primary" id="btn-seed-demo">
-          ${hasDemo ? 'Пересоздать демо «ЖК Речной»' : 'Загрузить демо «ЖК Речной»'}
+        <button class="btn quiet" id="btn-seed-demo">
+          ${hasDemo ? 'Пересоздать демо' : 'Загрузить демо «ЖК Речной»'}
         </button>
-        <button class="btn" id="btn-new-repo">+ Новый объект</button>
+        <button class="btn btn-primary" id="btn-new-repo">${icon('plus')} Новый объект</button>
       </div>
     </div>
-
-    <div id="repos-grid" class="grid-cards"></div>
+    ${repos.length ? `<label class="find">${icon('search')}<input class="input" type="search" aria-label="Поиск объектов" placeholder="Найти объект"></label>` : ''}
+    <div id="repos-grid"></div>
     <div id="modal-root"></div>
   `;
 
   const grid = root.querySelector<HTMLElement>('#repos-grid')!;
-  if (repos.length === 0) {
-    grid.innerHTML = `
-      <div class="card" style="grid-column: 1 / -1;">
-        <h3 style="margin-top:0;">Пока нет ни одного объекта</h3>
-        <p style="color:var(--text-muted);">
-          Нажмите «Загрузить демо «ЖК Речной»», чтобы развернуть секцию с открытыми Merge Request, CI/AI-пайплайнами, 3D-коллизией, нарушениями корпоративных стандартов и AI авто-фиксами в 1 клик.
-        </p>
-      </div>
-    `;
-  } else {
-    grid.innerHTML = repos
-      .map((r) => {
-        const enc = encodeURIComponent(r.slug);
-        return `
-      <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;gap:12px;">
-        <div>
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <a href="#/repos/${enc}" style="font-size:17px;font-weight:700;">
-              ${esc(r.name)}
-            </a>
-            <span class="badge badge-muted mono">${esc(r.slug)}</span>
+  function renderList(query: string) {
+    const matches = repos.filter((r) =>
+      [r.name, r.slug, r.description].join(' ').toLowerCase().includes(query),
+    );
+    if (!matches.length) {
+      grid.innerHTML = `<p class="empty">${repos.length ? 'Объекты не найдены.' : 'Создайте первый объект или загрузите демо, чтобы проверить модель «ЖК Речной».'}</p>`;
+      return;
+    }
+    grid.innerHTML = `<div class="project-list">
+      <div class="list-label"><span>Объект</span><span>Ветки</span><span>Коммиты</span><span>Открытые MR</span><span>Проверки</span></div>
+      ${matches
+        .map((r) => {
+          const path = '#/repos/' + encodeURIComponent(r.slug);
+          return `<article class="project-row">
+          <div>
+            <a class="item-title" href="${path}">${esc(r.name)}</a>
+            <span class="mono meta">${esc(r.slug)}</span>
+            ${r.description ? `<div class="meta">${esc(r.description)}</div>` : ''}
           </div>
-          <p style="margin:6px 0 0;color:var(--text-muted);font-size:13px;">
-            ${esc(r.description || 'BIM-репозиторий объекта строительства')}
-          </p>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid var(--border);">
-          <div class="actions-row" style="gap:6px;">
-            <span class="badge badge-info">Веток: ${r.branchCount}</span>
-            <span class="badge badge-muted">Коммитов: ${r.commitCount}</span>
-            <span class="badge ${r.openMrCount > 0 ? 'badge-warn' : 'badge-pass'}">
-              Открытых MR: ${r.openMrCount}
-            </span>
-          </div>
-          <div class="actions-row" style="gap:6px;">
-            <a class="btn btn-sm btn-primary" href="#/repos/${enc}">Обзор</a>
-            <a class="btn btn-sm" href="#/repos/${enc}/mrs">MR (${r.openMrCount})</a>
-            <a class="btn btn-sm" href="#/repos/${enc}/pipelines">Пайплайны</a>
-            <a class="btn btn-sm" href="#/repos/${enc}/branches">Ветки (${r.branchCount})</a>
-          </div>
-        </div>
-      </div>
-    `;
-      })
-      .join('');
+          <a href="${path}/branches"><span class="compact-label">Ветки </span>${r.branchCount}</a>
+          <a href="${path}/commits"><span class="compact-label">Коммиты </span>${r.commitCount}</a>
+          <a href="${path}/mrs"><span class="compact-label">Открытые MR </span>${r.openMrCount}</a>
+          <a href="${path}/pipelines">Пайплайны</a>
+        </article>`;
+        })
+        .join('')}
+    </div>`;
   }
+  renderList('');
+  root.querySelector<HTMLInputElement>('.find input')?.addEventListener('input', (e) => {
+    renderList((e.target as HTMLInputElement).value.toLowerCase().trim());
+  });
 
   root.querySelector<HTMLButtonElement>('#btn-seed-demo')?.addEventListener('click', async () => {
     try {
+      if (
+        hasDemo &&
+        !window.confirm('Пересоздать «ЖК Речной»? Текущие ветки и изменения демо будут потеряны.')
+      )
+        return;
       const res = await api.seedDemo(hasDemo);
       ctx.toast(res.message);
       await renderReposPage(root, ctx);
@@ -104,7 +91,7 @@ export async function renderReposPage(root: HTMLElement, ctx: PageContext): Prom
     modalRoot.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal">
-          <h3 style="margin-top:0;">Создать новый объект (репозиторий)</h3>
+          <h3 style="margin-top:0;">Новый объект</h3>
           <div style="display:flex;flex-direction:column;gap:10px;">
             <label>
               <div style="font-size:12px;color:var(--text-muted);margin-bottom:3px;">Slug (латиница, цифры, дефис)</div>
