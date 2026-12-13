@@ -265,7 +265,7 @@ export async function renderRepoPage(
                  <div class="delta">Сети ОВ: ${metrics.mepTotalLengthM.toFixed(1)} м</div>
                </div>
                <div class="tep-kpi">
-                 <div class="label">Полезная жилая</div>
+                 <div class="label">Жилое использование</div>
                  <div class="val">${metrics.residentialAreaM2.toFixed(1)} м²</div>
                  <div class="delta">МОП: ${metrics.commonAreaM2.toFixed(1)} м²</div>
                </div>
@@ -926,6 +926,7 @@ export async function renderRepoPage(
         <div class="actions-row" style="gap:6px;">
           <button class="filter-chip active" data-art-kind="all">Все (${artifacts.length})</button>
           <button class="filter-chip" data-art-kind="manifest">Комплекты (${artifacts.filter(a => a.kind === 'manifest').length})</button>
+          <button class="filter-chip" data-art-kind="scheduleCsv">Ведомости CSV (${artifacts.filter(a => a.kind === 'scheduleCsv').length})</button>
           <button class="filter-chip" data-art-kind="roomsCsv">Экспликация CSV (${artifacts.filter(a => a.kind === 'roomsCsv').length})</button>
           <button class="filter-chip" data-art-kind="model">BIMbo (${artifacts.filter(a => a.kind === 'model').length})</button>
           ${artifacts.some(a => a.kind === 'asset') ? '<button class="filter-chip" data-art-kind="asset">Ресурсы</button>' : ''}

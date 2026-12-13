@@ -88,6 +88,7 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
             "/factory/api/v1/repos/{slug}/branches/intent",
             post(routes::apply_intent_to_branch),
         )
+        .route("/factory/api/v1/repos/{slug}/design", post(routes::design))
         .route(
             "/factory/api/v1/repos/{slug}/branches/instantiate-family",
             post(routes::instantiate_family_on_branch),
@@ -1213,6 +1214,29 @@ mod tests {
             StatusCode::OK
         );
         let (_, detail) = send_json(&app, Method::GET, &format!("{root}/mrs/2"), None).await;
+        let mut query = json!({"mr":2,"expectedBaseCommit":detail["mr"]["baseCommit"],
+            "expectedHeadCommit":detail["mr"]["headCommit"],"expectedMode":detail["evaluationMode"],
+            "query":{"action":"compare","from":"storey:1","to":"storey:1","layer":"spaces"}});
+        let (st, plans) = send_json(
+            &app,
+            Method::POST,
+            &format!("{root}/design"),
+            Some(query.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{plans}");
+        assert!(plans["pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["status"] == "geometry"));
+        query["expectedHeadCommit"] = json!("stale");
+        assert_eq!(
+            send_json(&app, Method::POST, &format!("{root}/design"), Some(query))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
         let room = detail["roomChanges"]
             .as_array()
             .unwrap()
@@ -1240,7 +1264,7 @@ mod tests {
         )
         .await;
         let entries = entries.as_array().unwrap();
-        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.len(), 9);
         assert!(entries.iter().all(|item| item["gateRunId"] == run));
         let id = entries.iter().find(|a| a["kind"] == "manifest").unwrap()["id"]
             .as_str()
@@ -1269,6 +1293,11 @@ mod tests {
             assert_eq!(file["sizeBytes"], data.len());
             match file["kind"].as_str().unwrap() {
                 "model" => model = Some(serde_json::from_slice::<Value>(&data).unwrap()),
+                "scheduleCsv" => {
+                    let text = std::str::from_utf8(&data).unwrap();
+                    assert!(text.contains("\"materials\""));
+                    assert!(text.contains("\"spaces\""));
+                }
                 "roomsCsv" => {
                     let text = std::str::from_utf8(&data).unwrap();
                     assert!(text.starts_with('\u{feff}'));

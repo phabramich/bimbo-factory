@@ -6,7 +6,7 @@ export type ReviewSeverity = 'blocker' | 'warning' | 'suggestion' | 'info';
 export type ThreadStatus = 'open' | 'resolved';
 export type ConflictKind = 'modifyModify' | 'modifyDelete' | 'addAdd';
 export type ConflictChoice = 'takeOurs' | 'takeTheirs' | 'delete';
-export type ArtifactKind = 'ifc43' | 'glb' | 'quantities' | 'storeySvg' | 'roomsCsv' | 'manifest' | 'model' | 'asset';
+export type ArtifactKind = 'ifc43' | 'glb' | 'quantities' | 'storeySvg' | 'roomsCsv' | 'scheduleCsv' | 'manifest' | 'model' | 'asset';
 export type FamilyKind = 'static' | 'parametric';
 export type FamilyParamType = 'number' | 'integer' | 'boolean';
 
@@ -224,6 +224,7 @@ export interface CountDelta {
 }
 
 export interface TepDiff {
+  areaCoverage?: { explicitM2:MetricDelta; inferredM2:MetricDelta; unclassifiedM2:MetricDelta; conflictingM2:MetricDelta; commercialM2:MetricDelta };
   grossFloorAreaM2: MetricDelta;
   totalSpaceAreaM2: MetricDelta;
   residentialAreaM2: MetricDelta;
@@ -609,6 +610,11 @@ export const api = {
       throw new Error(msg);
     }
   },
+
+  design: (slug: string, query: Record<string,unknown>, source: Record<string,unknown>) =>
+    fetchJson<unknown>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/design`, {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({query,...source})
+    }),
 
   listCommits: (slug: string, refName?: string, limit = 60) => {
     const qs = new URLSearchParams({ limit: String(limit) });

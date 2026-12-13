@@ -1,4 +1,4 @@
-import { studioUrl, type RepoDetailResponse } from '../api';
+import { api, studioUrl, type RepoDetailResponse } from '../api';
 import type { PageContext } from '../pages/repos';
 import { esc } from './format';
 
@@ -132,6 +132,7 @@ export function renderRepoShell(root: HTMLElement, opts: RepoShellOptions): Repo
             .join('')}
         </nav>
 
+        <button id="analyze-project" class="btn btn-sm">Анализ модели</button>
         <div class="sidebar-footer">
           <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-faint);margin-bottom:6px;">
             3D Рабочее место (${esc(detail.repo.defaultBranch)})
@@ -156,6 +157,22 @@ export function renderRepoShell(root: HTMLElement, opts: RepoShellOptions): Repo
     </div>
     <div id="modal-root"></div>
   `;
+
+  root.querySelector('#analyze-project')?.addEventListener('click',async()=>{
+    try {
+      const [{openDesign}, histories] = await Promise.all([
+        import('../../../vendor/bimbo-core/clients/viewer/src/design'),
+        Promise.all(detail.branches.map(b=>api.listCommits(slug,b.headCommit,60)))
+      ]);
+      if(!root.querySelector('#analyze-project'))return;
+      const refs:[string,string][]=detail.branches.map(b=>[b.headCommit,b.name+' · '+b.headCommit.slice(0,8)]);
+      const unique=new Map(histories.flat().map(c=>[c.hash,c.message]));
+      for(const [hash,message] of unique)refs.push([hash,hash.slice(0,8)+' · '+message.slice(0,75)]);
+      openDesign({title:detail.repo.name+' · зафиксированные версии',refs,
+        fromRef:mainBranch.headCommit, toRef:mainBranch.headCommit,
+        request:(query,base,head)=>api.design(slug,query,{base,head})});
+    }catch(e){ctx.toast(String(e),true)}
+  });
 
   root.querySelector<HTMLButtonElement>('#sidebar-copy-mcp')?.addEventListener('click', async () => {
     try {

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use bimbo_engine::{compute_quantities, coordination_report};
-use bimbo_schema::{BimboModel, SpaceFunction};
+use bimbo_schema::{BimboModel, SpaceFunction, ZoneKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -44,7 +44,19 @@ impl CountDelta {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AreaCoverage {
+    pub explicit_m2: MetricDelta,
+    pub inferred_m2: MetricDelta,
+    pub unclassified_m2: MetricDelta,
+    pub conflicting_m2: MetricDelta,
+    pub commercial_m2: MetricDelta,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TepDiff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_coverage: Option<AreaCoverage>,
     pub gross_floor_area_m2: MetricDelta,
     pub total_space_area_m2: MetricDelta,
     pub residential_area_m2: MetricDelta,
@@ -92,7 +104,17 @@ fn is_common(func: SpaceFunction) -> bool {
     )
 }
 
+#[derive(Default)]
+struct Coverage {
+    explicit: f64,
+    inferred: f64,
+    unknown: f64,
+    conflicting: f64,
+    commercial: f64,
+}
+
 struct SnapshotTep {
+    coverage: Coverage,
     gross_floor_area_m2: f64,
     total_space_area_m2: f64,
     residential_area_m2: f64,
@@ -111,6 +133,7 @@ fn compute_snapshot_tep(doc_id: &str, model: &BimboModel) -> SnapshotTep {
     let coord = coordination_report(model, None).ok();
 
     let mut area_by_function: BTreeMap<String, f64> = BTreeMap::new();
+    let mut coverage = Coverage::default();
     let mut residential = 0.0;
     let mut common = 0.0;
     let mut room_count = 0usize;
@@ -121,10 +144,44 @@ fn compute_snapshot_tep(doc_id: &str, model: &BimboModel) -> SnapshotTep {
         for room in &report.rooms {
             let key = function_key(room.function);
             *area_by_function.entry(key).or_insert(0.0) += room.area_m2;
-            if is_residential(room.function) {
-                residential += room.area_m2;
-            } else if is_common(room.function) {
-                common += room.area_m2;
+            // Functional and technical zones overlap. Count each space once.
+            let mut uses = room.zones.iter().filter(|z| {
+                matches!(
+                    z.kind,
+                    ZoneKind::Apartment
+                        | ZoneKind::CommonArea
+                        | ZoneKind::CommercialUnit
+                        | ZoneKind::Tenancy
+                )
+            });
+            let usage = uses.next().map(|z| z.kind);
+            let area = room.area_m2;
+            if uses.next().is_some() {
+                coverage.conflicting += area;
+                continue;
+            }
+            match usage {
+                Some(ZoneKind::Apartment) => {
+                    residential += area;
+                    coverage.explicit += area
+                }
+                Some(ZoneKind::CommonArea) => {
+                    common += area;
+                    coverage.explicit += area
+                }
+                Some(ZoneKind::CommercialUnit) => {
+                    coverage.commercial += area;
+                    coverage.explicit += area
+                }
+                None if is_residential(room.function) => {
+                    residential += area;
+                    coverage.inferred += area
+                }
+                None if is_common(room.function) => {
+                    common += area;
+                    coverage.inferred += area
+                }
+                _ => coverage.unknown += area,
             }
         }
         for sys in &report.systems {
@@ -148,6 +205,7 @@ fn compute_snapshot_tep(doc_id: &str, model: &BimboModel) -> SnapshotTep {
     }
 
     SnapshotTep {
+        coverage,
         gross_floor_area_m2: quantities.total_gross_floor_area_m2,
         total_space_area_m2: quantities.total_space_area_m2,
         residential_area_m2: residential,
@@ -191,6 +249,13 @@ pub fn compute_tep_diff(base: &BimboModel, head: &BimboModel) -> TepDiff {
         .collect();
 
     TepDiff {
+        area_coverage: Some(AreaCoverage {
+            explicit_m2: MetricDelta::from_pair(b.coverage.explicit, h.coverage.explicit),
+            inferred_m2: MetricDelta::from_pair(b.coverage.inferred, h.coverage.inferred),
+            unclassified_m2: MetricDelta::from_pair(b.coverage.unknown, h.coverage.unknown),
+            conflicting_m2: MetricDelta::from_pair(b.coverage.conflicting, h.coverage.conflicting),
+            commercial_m2: MetricDelta::from_pair(b.coverage.commercial, h.coverage.commercial),
+        }),
         gross_floor_area_m2: MetricDelta::from_pair(b.gross_floor_area_m2, h.gross_floor_area_m2),
         total_space_area_m2: MetricDelta::from_pair(b.total_space_area_m2, h.total_space_area_m2),
         residential_area_m2: MetricDelta::from_pair(b.residential_area_m2, h.residential_area_m2),
@@ -202,5 +267,41 @@ pub fn compute_tep_diff(base: &BimboModel, head: &BimboModel) -> TepDiff {
         room_count: CountDelta::from_pair(b.room_count, h.room_count),
         entity_count: CountDelta::from_pair(b.entity_count, h.entity_count),
         entity_counts_by_type,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn corridor_usage_respects_overlays_conflicts_and_missing_zones() {
+        let mut m = BimboModel::empty_site("site", "S");
+        for e in [
+            json!({"type":"Building","id":"b","name":"B","parent":"site","placement":{"position":[0,0,0],"rotationZ":0}}),
+            json!({"type":"Storey","id":"f","parent":"b","name":"1","elevation":0,"height":3}),
+            json!({"type":"Space","id":"s","parent":"f","name":"Hall","function":"corridor","geometry":{"kind":"polygon","outer":[[0,0],[2,0],[2,3],[0,3]]},"baseOffset":0,"height":3}),
+        ] {
+            m.entities.insert(
+                e["id"].as_str().unwrap().into(),
+                serde_json::from_value(e).unwrap(),
+            );
+        }
+        let mut zoned = m.clone();
+        for (id, kind) in [("a", "apartment"), ("h", "hvacZone")] {
+            zoned.entities.insert(id.into(),serde_json::from_value(json!({"type":"Zone","id":id,"name":id,"parent":"b","kind":kind,"spaceIds":["s"]})).unwrap());
+        }
+        bimbo_schema::validate_model(&zoned).unwrap();
+        let delta = compute_tep_diff(&m, &zoned);
+        assert_eq!(delta.common_area_m2.delta, -6.);
+        assert_eq!(delta.residential_area_m2.delta, 6.);
+        assert_eq!(delta.area_coverage.unwrap().explicit_m2.head, 6.);
+        zoned.entities.insert("common".into(), serde_json::from_value(json!({"type":"Zone","id":"common","name":"Common","parent":"b","kind":"commonArea","spaceIds":["s"]})).unwrap());
+        let delta = compute_tep_diff(&m, &zoned);
+        assert_eq!(delta.residential_area_m2.head, 0.);
+        assert_eq!(delta.common_area_m2.head, 0.);
+        assert_eq!(delta.area_coverage.unwrap().conflicting_m2.head, 6.);
     }
 }

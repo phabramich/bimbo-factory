@@ -182,6 +182,14 @@ impl FactoryState {
             "text/csv; charset=utf-8",
             crate::schedules::rooms_csv(model)?,
         ));
+        files.push(BuildFile::new(
+            ArtifactKind::ScheduleCsv,
+            "Ведомость элементов и материалов",
+            format!("{prefix}-schedule.csv"),
+            "text/csv; charset=utf-8",
+            bimbo_engine::design::schedule_csv(&bimbo_engine::design::schedule_rows(model, None))
+                .into_bytes(),
+        ));
         let mut missing = Vec::new();
         for sha in bimbo_engine::collect_referenced_asset_sha256s(model) {
             if let Some(asset) = self.engine.get_asset(&sha)? {

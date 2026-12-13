@@ -60,7 +60,7 @@ const FUNCTION_LABELS: Record<string, string> = {
   bedroom: 'Спальня',
   kitchen: 'Кухня',
   bathroom: 'Санузел / ванная',
-  corridor: 'Коридор / МОП',
+  corridor: 'Коридор',
   lobby: 'Вестибюль / холл',
   stairwell: 'Лестничная клетка',
   elevator: 'Лифтовой холл',
@@ -350,6 +350,17 @@ export async function renderMrPage(
   });
 
   const bodyEl = mainEl.querySelector<HTMLElement>('#mr-tab-body')!;
+  const comparison=document.createElement('button');
+  comparison.className='btn btn-sm';
+  comparison.textContent='Сравнить планы MR';
+  comparison.style.marginBottom='12px';
+  comparison.onclick=async()=>{
+    const {openDesign}=await import('../../../vendor/bimbo-core/clients/viewer/src/design');
+    openDesign({title:'MR !'+mrNumber+' · '+detail.mr.targetBranch+' → '+(detail.evaluationMode==='mergedResult'?'результат слияния':detail.evaluationMode),
+      request:query=>api.design(slug,query,{mr:mrNumber,expectedBaseCommit:detail.mr.baseCommit,
+        expectedHeadCommit:detail.mr.headCommit,expectedMode:detail.evaluationMode})});
+  };
+  bodyEl.before(comparison);
 
   const renderThreadCardHtml = (t: ReviewThreadRecord, compact3d: boolean): string => {
     const focusLink = buildMr3dLink(slug, mrNumber, { threadId: t.id });
@@ -494,12 +505,12 @@ export async function renderMrPage(
           <div class="delta ${deltaClass(tep.grossFloorAreaM2.delta)}">${fmtDelta(tep.grossFloorAreaM2.delta)} м²</div>
         </div>
         <div class="tep-kpi">
-          <div class="label">Полезная жилая</div>
+          <div class="label">Жилое использование</div>
           <div class="val">${tep.residentialAreaM2.head.toFixed(1)} м²</div>
           <div class="delta ${deltaClass(tep.residentialAreaM2.delta)}">${fmtDelta(tep.residentialAreaM2.delta)} м²</div>
         </div>
         <div class="tep-kpi">
-          <div class="label">МОП и коридоры</div>
+          <div class="label">Общее пользование</div>
           <div class="val">${tep.commonAreaM2.head.toFixed(1)} м²</div>
           <div class="delta ${deltaClass(tep.commonAreaM2.delta)}">${fmtDelta(tep.commonAreaM2.delta)} м²</div>
         </div>
@@ -549,6 +560,13 @@ export async function renderMrPage(
           : ''
       }
 
+      ${tep.areaCoverage ? `<div class="card">
+        <h3>Как распределена площадь помещений</h3>
+        <p>По явным зонам ${tep.areaCoverage.explicitM2.head.toFixed(1)} м², из них коммерческих ${tep.areaCoverage.commercialM2.head.toFixed(1)} м².
+        Оценка по функции ${tep.areaCoverage.inferredM2.head.toFixed(1)} м².
+        Без классификации ${tep.areaCoverage.unclassifiedM2.head.toFixed(1)} м².
+        Конфликтующие зоны ${tep.areaCoverage.conflictingM2.head.toFixed(1)} м².</p>
+        <small>Зона имеет приоритет над назначением комнаты. K1 здесь отражает долю жилого использования в GFA. Для нормативных и продаваемых площадей нужна методика проекта.</small></div>` : ''}
       ${roomReview(detail.roomChanges, slug, mrNumber)}
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">

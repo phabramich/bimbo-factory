@@ -259,8 +259,9 @@ function renderGateJobDetails(
       tep?.grossFloorAreaM2
         ? `<div class="tep-mini-row">
              <span><b>GFA:</b> ${tep.grossFloorAreaM2.head.toFixed(1)} м² (<span class="${deltaClass(tep.grossFloorAreaM2.delta)}">${fmtDelta(tep.grossFloorAreaM2.delta)}</span>)</span>
-             <span><b>Жилая:</b> ${tep.residentialAreaM2.head.toFixed(1)} м² (<span class="${deltaClass(tep.residentialAreaM2.delta)}">${fmtDelta(tep.residentialAreaM2.delta)}</span>)</span>
+             <span><b>Жилое использование</b> ${tep.residentialAreaM2.head.toFixed(1)} м² (<span class="${deltaClass(tep.residentialAreaM2.delta)}">${fmtDelta(tep.residentialAreaM2.delta)}</span>)</span>
              <span><b>МОП:</b> ${tep.commonAreaM2.head.toFixed(1)} м² (<span class="${deltaClass(tep.commonAreaM2.delta)}">${fmtDelta(tep.commonAreaM2.delta)}</span>)</span>
+             ${tep.areaCoverage ? `<span>По зонам ${tep.areaCoverage.explicitM2.head.toFixed(1)} м² · по функциям ${tep.areaCoverage.inferredM2.head.toFixed(1)} м² · конфликты ${tep.areaCoverage.conflictingM2.head.toFixed(1)} м²</span>` : ''}
              <span><b>K1:</b> ${tep.efficiencyK1.head.toFixed(3)} (<span class="${deltaClass(tep.efficiencyK1.delta)}">${fmtDelta(tep.efficiencyK1.delta, 3)}</span>)</span>
              <span><b>Сети ОВ:</b> ${tep.mepTotalLengthM.head.toFixed(1)} м (<span class="${deltaClass(tep.mepTotalLengthM.delta)}">${fmtDelta(tep.mepTotalLengthM.delta)}</span>)</span>
            </div>`

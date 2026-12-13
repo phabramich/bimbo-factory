@@ -1291,6 +1291,55 @@ pub async fn check_mr(
     Ok(Json(build_mr_detail(&state, &slug, number)?))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesignRequest {
+    query: bimbo_engine::design::DesignQuery,
+    base: Option<String>,
+    head: Option<String>,
+    mr: Option<u64>,
+    expected_base_commit: Option<String>,
+    expected_head_commit: Option<String>,
+    expected_mode: Option<String>,
+}
+
+pub async fn design(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Json(req): Json<DesignRequest>,
+) -> Result<Json<Value>, FactoryApiError> {
+    let repo_id = state.lock_vcs()?.get_repo_by_slug(&slug)?.id;
+    let (base, head) = if let Some(number) = req.mr {
+        let ctx = state.resolve_mr_models(&repo_id, number, false)?;
+        if req.expected_base_commit.as_deref() != Some(&ctx.mr.base_commit)
+            || req.expected_head_commit.as_deref() != Some(&ctx.mr.head_commit)
+            || req.expected_mode.as_deref() != Some(&ctx.evaluation_mode)
+        {
+            return Err(FactoryApiError::new(
+                StatusCode::CONFLICT,
+                "STALE_REVIEW",
+                "Модель изменилась. Откройте MR заново.",
+            ));
+        }
+        (Some(ctx.base_model), ctx.eval_head_model)
+    } else {
+        let vcs = state.lock_vcs()?;
+        let left = vcs.resolve_ref(&repo_id, req.base.as_deref().unwrap_or("main"))?;
+        let right = vcs.resolve_ref(&repo_id, req.head.as_deref().unwrap_or("main"))?;
+        let base = if left == right {
+            None
+        } else {
+            Some(vcs.load_model(&repo_id, &left)?)
+        };
+        (base, vcs.load_model(&repo_id, &right)?)
+    };
+    Ok(Json(bimbo_engine::design::analyze(
+        base.as_ref(),
+        &head,
+        &req.query,
+    )?))
+}
+
 pub async fn get_mr_render_plan(
     State(state): State<FactoryState>,
     Path((slug, number)): Path<(String, u64)>,

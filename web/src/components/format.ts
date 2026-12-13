@@ -152,6 +152,8 @@ export function artifactKindBadge(kind: ArtifactKind): string {
       return '<span class="badge badge-info">BIMbo</span>';
     case 'asset':
       return '<span class="badge badge-muted">Ресурс</span>';
+    case 'scheduleCsv':
+      return '<span class="badge badge-pass">Ведомость CSV</span>';
     case 'roomsCsv':
       return '<span class="badge badge-pass">Экспликация CSV</span>';
     case 'manifest':
