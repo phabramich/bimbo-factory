@@ -85,7 +85,17 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
     shape.onclick = () => choose(p);
     paths.get(p)?.push(shape);
   };
-  const details = add(map, 'div', '', 'bd-detail');
+  const details = add(root, 'div', '', 'bd-detail');
+  details.setAttribute('aria-live', 'polite');
+  function reset() {
+    if (current) {
+      paths.get(current)?.forEach((s) => s.classList.remove('picked'));
+      buttons.get(current)?.classList.remove('active');
+      current = undefined;
+    }
+    all();
+    details.replaceChildren();
+  }
   function choose(p: Pair) {
     if (current) paths.get(current)?.forEach((s) => s.classList.remove('picked'));
     current = p;
@@ -113,6 +123,9 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
       if (n && open.select) button(line, 'В модели', () => open.select?.(i.id));
     });
     for (const [pair, row] of buttons) row.classList.toggle('active', p === pair);
+    const row = buttons.get(p);
+    if (row && (row.offsetTop < list.scrollTop || row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight))
+      list.scrollTop = row.offsetTop - (list.clientHeight - row.offsetHeight) / 2;
   }
   for (const p of [...d.pairs].sort((a, b) => Number(b.status === 'same') - Number(a.status === 'same'))) {
     paths.set(p, []);
@@ -153,17 +166,17 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
         d.pairs.length ? 'В пределах допуска расхождений нет.' : 'На выбранных слоях нет элементов.',
       );
   }
-  filter.onchange = render;
+  filter.onchange = () => {
+    reset();
+    render();
+    list.scrollTop = 0;
+  };
   render();
   all();
-  const legend = add(map, 'div', '', 'bd-legend');
+  const legend = add(header, 'div', '', 'bd-legend');
   add(legend, 'span', 'А  исходное', 'bd-old');
   add(legend, 'span', 'Б  сравнение', 'bd-new');
-  button(legend, 'Весь план', () => {
-    all();
-    details.replaceChildren();
-    paths.get(current!)?.forEach((s) => s.classList.remove('picked'));
-  });
+  button(legend, 'Весь план', reset);
   svg.onwheel = (ev) => {
     ev.preventDefault();
     const matrix = svg.getScreenCTM()?.inverse();
