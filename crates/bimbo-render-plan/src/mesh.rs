@@ -3015,7 +3015,16 @@ fn build_instance_mesh_ref(
     let format = shape_asset_format_str(shape)?.to_owned();
     let local_box = shape.local_aabb()?;
     let bbox = transformed_aabb3(&local_box, world_p, scale, mirrored);
-    let transform = placement3_to_mat4(world_p, scale, mirrored);
+    let mut transform = placement3_to_mat4(world_p, scale, mirrored);
+    if format == "glb" {
+        // GLB stores (x, z, -y). Right-multiply the column-major BIM
+        // placement by Rx(+90°), before anisotropic scale and mirroring.
+        // Bounds are already in BIM axes.
+        for i in 0..3 {
+            transform.swap(4 + i, 8 + i);
+            transform[8 + i] = -transform[8 + i];
+        }
+    }
     let material_override_color = material_override_id.and_then(|mid| match index.get(mid) {
         Some(Entity::Material(mat)) => Some(mat.color.clone()),
         _ => None,

@@ -150,7 +150,10 @@ export class BimViewport {
   private readonly previewGroup = new THREE.Group();
   private readonly previewLinesGroup = new THREE.Group();
 
-  private readonly gltfLoader = new GLTFLoader();
+  private readonly gltfLoader = new GLTFLoader(new THREE.LoadingManager().setURLModifier(url => {
+    if (!/^(blob:|data:)/.test(url)) throw new Error('Use self-contained GLB resources.');
+    return url;
+  }));
   private readonly gltfCache = new Map<string, Promise<THREE.Group | null>>();
   private readonly entityObjects = new Map<string, Set<THREE.Object3D>>();
   private readonly meshBatches = new Map<MeshBatchKind, MeshBatchRecord>();
@@ -1771,7 +1774,7 @@ export class BimViewport {
 
   private async addInstance(inst: InstanceMeshRef, seq: number): Promise<void> {
     this.types.set(inst.entityId, 'FamilyInstance');
-    const template = await this.loadGltfCached(inst.sha256);
+    const template = inst.format === 'glb' ? await this.loadGltfCached(inst.sha256) : null;
     if (seq !== this.applySeq) return;
 
     if (template) {

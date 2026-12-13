@@ -1765,6 +1765,15 @@ mod tests {
         );
         assert!((chair_inst.transform[12] - 1.5).abs() < 1e-6);
         assert!((chair_inst.transform[13] - 2.0).abs() < 1e-6);
+        // A corner exported as (x,z,-y) on a chair rotated 90° in plan.
+        let m = chair_inst.transform;
+        let point = [0.3, 0.9, -0.3];
+        let world: [f64; 3] = std::array::from_fn(|i| {
+            m[i] * point[0] + m[4 + i] * point[1] + m[8 + i] * point[2] + m[12 + i]
+        });
+        assert!((world[0] - chair_inst.bbox.min[0]).abs() < 1e-6);
+        assert!((world[1] - chair_inst.bbox.max[1]).abs() < 1e-6);
+        assert!((world[2] - chair_inst.bbox.max[2]).abs() < 1e-6);
 
         let door_inst = plan
             .instances
@@ -1776,6 +1785,10 @@ mod tests {
         // s_mid = 2.0 + 0.45 = 2.45; flip_facing rotates 180 deg -> transform[0] reflects flip_hand & 180° (+1.0)
         assert!((door_inst.transform[12] - 2.45).abs() < 1e-6);
         assert!((door_inst.transform[0] - 1.0).abs() < 1e-6);
+        assert!(
+            door_inst.transform[6] > 0.0,
+            "mirrored door remains upright"
+        );
 
         let detailed =
             crate::svg::render_working_plan(&model, "storey:1", &SvgOptions::default(), None)
