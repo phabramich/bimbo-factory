@@ -1,0 +1,505 @@
+export type ActorType = 'human' | 'aiAgent' | 'pipeline';
+export type GateStatus = 'pass' | 'warn' | 'fail';
+export type MergeRequestStatus = 'open' | 'merged' | 'closed';
+export type ReviewSource = 'ciClash' | 'ciStandard' | 'aiReviewer' | 'human';
+export type ReviewSeverity = 'blocker' | 'warning' | 'suggestion' | 'info';
+export type ThreadStatus = 'open' | 'resolved';
+export type ConflictKind = 'modifyModify' | 'modifyDelete' | 'addAdd';
+export type ConflictChoice = 'takeOurs' | 'takeTheirs' | 'delete';
+
+export type Point3 = [number, number, number];
+
+export interface Aabb3 {
+  min: Point3;
+  max: Point3;
+}
+
+export interface RepoRecord {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  defaultBranch: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface RepoSummary extends RepoRecord {
+  branchCount: number;
+  commitCount: number;
+  openMrCount: number;
+}
+
+export interface DirtyStatus {
+  isDirty: boolean;
+  added: number;
+  modified: number;
+  deleted: number;
+  liveRevision: number;
+}
+
+export interface BranchView {
+  repoId: string;
+  name: string;
+  headCommit: string;
+  workspaceDocId: string;
+  protected: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+  dirty: DirtyStatus;
+}
+
+export interface CommitRecord {
+  hash: string;
+  repoId: string;
+  parents: string[];
+  treeHash: string;
+  tree: Record<string, string>;
+  roots: string[];
+  format: string;
+  version: string;
+  author: string;
+  actorType: ActorType;
+  message: string;
+  intentSummary?: string | null;
+  entityCount: number;
+  createdAtMs: number;
+}
+
+export interface StandardsConfig {
+  minStoreyHeightM: number;
+  maxStoreyHeightM: number;
+  minCorridorWidthM: number;
+  minAreaByFunction: Record<string, number>;
+  maxNewClashes: number;
+  requireMepConnected: boolean;
+  includeSoftDiagnostics: boolean;
+  blockOnSoftDiagnostics: boolean;
+}
+
+export interface MergeRequestRecord {
+  id: string;
+  repoId: string;
+  number: number;
+  title: string;
+  description: string;
+  sourceBranch: string;
+  targetBranch: string;
+  baseCommit: string;
+  headCommit: string;
+  status: MergeRequestStatus;
+  author: string;
+  mergeCommit?: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface MrListItem extends MergeRequestRecord {
+  gateStatus?: GateStatus | null;
+  openThreadCount: number;
+  unresolvedBlockerCount: number;
+}
+
+export interface GateResult {
+  id: string;
+  name: string;
+  status: GateStatus;
+  blocking: boolean;
+  summary: string;
+  details: unknown;
+}
+
+export interface GateRunRecord {
+  id: string;
+  mrId: string;
+  baseCommit: string;
+  headCommit: string;
+  overallStatus: GateStatus;
+  gates: GateResult[];
+  tepDiff: TepDiff;
+  deltaClashes: DeltaClashReport;
+  createdAtMs: number;
+}
+
+export interface FieldChange {
+  path: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface DiffAddedItem {
+  id: string;
+  entityType: string;
+  name: string;
+  storeyId?: string | null;
+  aabb?: Aabb3 | null;
+  after: unknown;
+}
+
+export interface DiffModifiedItem {
+  id: string;
+  entityType: string;
+  name: string;
+  storeyId?: string | null;
+  aabb?: Aabb3 | null;
+  fields: FieldChange[];
+  before: unknown;
+  after: unknown;
+}
+
+export interface DiffDeletedItem {
+  id: string;
+  entityType: string;
+  name: string;
+  storeyId?: string | null;
+  aabb?: Aabb3 | null;
+  before: unknown;
+}
+
+export interface SemanticDiff {
+  baseCommit?: string | null;
+  headCommit: string;
+  summary: {
+    added: number;
+    modified: number;
+    deleted: number;
+    unchanged: number;
+  };
+  added: DiffAddedItem[];
+  modified: DiffModifiedItem[];
+  deleted: DiffDeletedItem[];
+  unchangedIds: string[];
+  unchangedCount: number;
+}
+
+export interface MetricDelta {
+  base: number;
+  head: number;
+  delta: number;
+}
+
+export interface CountDelta {
+  base: number;
+  head: number;
+  delta: number;
+}
+
+export interface TepDiff {
+  grossFloorAreaM2: MetricDelta;
+  totalSpaceAreaM2: MetricDelta;
+  residentialAreaM2: MetricDelta;
+  commonAreaM2: MetricDelta;
+  efficiencyK1: MetricDelta;
+  areaByFunction: Record<string, MetricDelta>;
+  rebarMassKg: MetricDelta;
+  mepTotalLengthM: MetricDelta;
+  roomCount: CountDelta;
+  entityCount: CountDelta;
+  entityCountsByType: Record<string, CountDelta>;
+}
+
+export interface ClashReport {
+  kind: string;
+  entityA: string;
+  entityB: string;
+  penetrationM: number;
+  point: Point3;
+}
+
+export interface DeltaClashReport {
+  newClashes: ClashReport[];
+  resolvedClashes: ClashReport[];
+  existingClashes: ClashReport[];
+  baseTotal: number;
+  headTotal: number;
+}
+
+export interface ReviewAnchor {
+  entityIds: string[];
+  point?: Point3 | null;
+  storeyId?: string | null;
+}
+
+export interface ReviewComment {
+  id: string;
+  threadId: string;
+  author: string;
+  actorType: ActorType;
+  body: string;
+  createdAtMs: number;
+}
+
+export interface ReviewThreadRecord {
+  id: string;
+  mrId: string;
+  source: ReviewSource;
+  severity: ReviewSeverity;
+  status: ThreadStatus;
+  title: string;
+  ruleCode?: string | null;
+  botKey?: string | null;
+  anchor: ReviewAnchor;
+  suggestedIntent?: unknown;
+  suggestedFixLabel?: string | null;
+  appliedCommit?: string | null;
+  comments: ReviewComment[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface MergeConflict {
+  entityId: string;
+  entityType: string;
+  name: string;
+  kind: ConflictKind;
+  aabb?: Aabb3 | null;
+  base?: unknown;
+  ours?: unknown;
+  theirs?: unknown;
+}
+
+export interface MergeCheckInfo {
+  canMerge: boolean;
+  lcaCommit?: string | null;
+  conflicts: MergeConflict[];
+  blockedReasons: string[];
+}
+
+export interface MrDetailResponse {
+  repo: RepoRecord;
+  mr: MergeRequestRecord;
+  latestGateRun?: GateRunRecord | null;
+  diff: SemanticDiff;
+  tepDiff: TepDiff;
+  deltaClashes: DeltaClashReport;
+  threads: ReviewThreadRecord[];
+  mergeCheck: MergeCheckInfo;
+  sourceWorkspaceDocId: string;
+}
+
+export interface RepoDetailResponse {
+  repo: RepoRecord;
+  branches: BranchView[];
+  recentCommits: CommitRecord[];
+  standards: StandardsConfig;
+  openMrCount: number;
+}
+
+export interface RenderMesh {
+  entityId: string;
+  entityType: string;
+  name: string;
+  buildingId: string | null;
+  storeyId: string | null;
+  materialId: string | null;
+  color: string;
+  opacity: number;
+  positions: Point3[];
+  normals: Point3[];
+  indices: number[];
+  aabb: Aabb3;
+}
+
+export interface RenderLine {
+  entityId: string;
+  entityType: string;
+  label: string;
+  buildingId: string | null;
+  start: Point3;
+  end: Point3;
+  color: string;
+}
+
+export interface RenderPlan {
+  revision: number;
+  meshes: RenderMesh[];
+  lines: RenderLine[];
+  worldAabb: Aabb3 | null;
+}
+
+export interface CommitDetailResponse {
+  commit: CommitRecord;
+  summary: {
+    buildings: Array<{
+      id: string;
+      name: string;
+      storeys: Array<{ id: string; name: string; elevation: number; height: number }>;
+    }>;
+  };
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init);
+  if (!resp.ok) {
+    let msg = `${resp.status} ${resp.statusText}`;
+    try {
+      const body = (await resp.json()) as { code?: string; message?: string };
+      if (body.message) {
+        msg = body.code ? `${body.code}: ${body.message}` : body.message;
+      }
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(msg);
+  }
+  return (await resp.json()) as T;
+}
+
+export const api = {
+  seedDemo: (reset = false) =>
+    fetchJson<{ repo: RepoRecord; message: string }>('/factory/api/v1/demo/seed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reset }),
+    }),
+
+  listRepos: () => fetchJson<RepoSummary[]>('/factory/api/v1/repos'),
+
+  createRepo: (payload: { slug: string; name: string; description: string; author?: string }) =>
+    fetchJson<{ repo: RepoRecord }>('/factory/api/v1/repos', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getRepo: (slug: string) =>
+    fetchJson<RepoDetailResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}`),
+
+  putStandards: (slug: string, cfg: StandardsConfig) =>
+    fetchJson<StandardsConfig>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/standards`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cfg),
+    }),
+
+  createBranch: (slug: string, payload: { name: string; fromRef: string }) =>
+    fetchJson<BranchView>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/branches`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  resetBranch: (slug: string, branch: string) =>
+    fetchJson<BranchView>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/branches/reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ branch }),
+    }),
+
+  createCommit: (slug: string, payload: { branch: string; message: string; author: string }) =>
+    fetchJson<CommitRecord>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/commits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getCommit: (slug: string, hash: string) =>
+    fetchJson<CommitDetailResponse>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/commits/${encodeURIComponent(hash)}`,
+    ),
+
+  getCommitRenderPlan: (slug: string, hash: string) =>
+    fetchJson<RenderPlan>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/commits/${encodeURIComponent(hash)}/render-plan?spaces=true&grid=true`,
+    ),
+
+  listMrs: (slug: string) =>
+    fetchJson<MrListItem[]>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs`),
+
+  createMr: (
+    slug: string,
+    payload: { title: string; description: string; sourceBranch: string; targetBranch: string; author: string },
+  ) =>
+    fetchJson<MrDetailResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getMr: (slug: string, num: number) =>
+    fetchJson<MrDetailResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}`),
+
+  checkMr: (slug: string, num: number) =>
+    fetchJson<MrDetailResponse>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/check`,
+      { method: 'POST' },
+    ),
+
+  createThread: (
+    slug: string,
+    num: number,
+    payload: {
+      title: string;
+      body: string;
+      author: string;
+      severity: ReviewSeverity;
+      anchor: ReviewAnchor;
+    },
+  ) =>
+    fetchJson<ReviewThreadRecord>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/threads`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  addComment: (slug: string, num: number, threadId: string, payload: { body: string; author: string }) =>
+    fetchJson<ReviewThreadRecord>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/threads/${encodeURIComponent(threadId)}/comments`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  resolveThread: (slug: string, num: number, threadId: string, resolved: boolean) =>
+    fetchJson<ReviewThreadRecord>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/threads/${encodeURIComponent(threadId)}/resolve`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resolved }),
+      },
+    ),
+
+  applyThreadFix: (slug: string, num: number, threadId: string) =>
+    fetchJson<MrDetailResponse>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/threads/${encodeURIComponent(threadId)}/apply-fix`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actor: 'reviewer-ui' }),
+      },
+    ),
+
+  applyAllFixes: (slug: string, num: number) =>
+    fetchJson<MrDetailResponse>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/apply-all-fixes`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actor: 'reviewer-ui' }),
+      },
+    ),
+
+  mergeMr: (
+    slug: string,
+    num: number,
+    payload: { author?: string; conflictResolutions?: Record<string, ConflictChoice> },
+  ) =>
+    fetchJson<{ mergeCommit: CommitRecord; detail: MrDetailResponse }>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/merge`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+};
+
+export function studioUrl(docId: string): string {
+  return `/studio/?doc=${encodeURIComponent(docId)}&lang=ru`;
+}

@@ -1,0 +1,25 @@
+[package]
+name = "factory-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "bimbo-factory"
+path = "src/main.rs"
+
+[dependencies]
+factory-vcs.workspace = true
+factory-gates.workspace = true
+factory-server.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq.workspace = true
+serde.workspace = true
+serde_json.workspace = true

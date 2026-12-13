@@ -1,0 +1,553 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import type { Aabb3, Point3, RenderMesh, RenderPlan, ReviewSeverity, SemanticDiff, ThreadStatus } from '../api';
+
+THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
+
+export type DiffViewMode = 'diff' | 'head' | 'base';
+
+export interface ViewportPin {
+  id: string;
+  label: string;
+  severity: ReviewSeverity;
+  status: ThreadStatus;
+  point: Point3;
+  entityIds: string[];
+}
+
+interface FlyAnim {
+  startPos: THREE.Vector3;
+  endPos: THREE.Vector3;
+  startTarget: THREE.Vector3;
+  endTarget: THREE.Vector3;
+  startMs: number;
+  durationMs: number;
+}
+
+export class DiffViewport {
+  private readonly container: HTMLElement;
+  private readonly pinLayer: HTMLElement;
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly controls: OrbitControls;
+  private readonly clipPlane: THREE.Plane;
+  private clipEnabled = false;
+
+  private readonly addedGroup = new THREE.Group();
+  private readonly modifiedGroup = new THREE.Group();
+  private readonly ghostGroup = new THREE.Group();
+  private readonly deletedGroup = new THREE.Group();
+  private readonly contextGroup = new THREE.Group();
+  private readonly baseOnlyGroup = new THREE.Group();
+  private readonly linesGroup = new THREE.Group();
+  private readonly highlightGroup = new THREE.Group();
+
+  private viewMode: DiffViewMode = 'diff';
+  private showGhost = true;
+  private showContext = true;
+  private showPins = true;
+
+  private pins: ViewportPin[] = [];
+  private pinElements: Array<{ pin: ViewportPin; el: HTMLButtonElement }> = [];
+  private activePinId: string | null = null;
+  private onPinClick: ((pin: ViewportPin) => void) | null = null;
+
+  private placePinMode = false;
+  private onPlacePin: ((point: Point3, entityId: string | null) => void) | null = null;
+  private pointerDownPos = { x: 0, y: 0 };
+
+  private headMeshesById = new Map<string, RenderMesh>();
+  private baseMeshesById = new Map<string, RenderMesh>();
+  private worldBox: THREE.Box3 | null = null;
+  private flyAnim: FlyAnim | null = null;
+  private animId = 0;
+  private resizeObs: ResizeObserver;
+
+  constructor(container: HTMLElement, pinLayer: HTMLElement) {
+    this.container = container;
+    this.pinLayer = pinLayer;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color('#f1f5f9');
+
+    const w = Math.max(container.clientWidth, 400);
+    const h = Math.max(container.clientHeight, 360);
+    this.camera = new THREE.PerspectiveCamera(45, w / h, 0.1, 1000);
+    this.camera.position.set(22, -18, 16);
+    this.camera.up.set(0, 0, 1);
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setSize(w, h);
+    this.renderer.localClippingEnabled = true;
+    container.appendChild(this.renderer.domElement);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.08;
+    this.controls.target.set(8, 6, 3);
+
+    this.clipPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 100);
+
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x94a3b8, 1.15);
+    const dir1 = new THREE.DirectionalLight(0xffffff, 0.9);
+    dir1.position.set(30, -25, 45);
+    const dir2 = new THREE.DirectionalLight(0xe2e8f0, 0.45);
+    dir2.position.set(-25, 30, 20);
+    this.scene.add(hemi, dir1, dir2);
+
+    const grid = new THREE.GridHelper(60, 60, 0xcbd5e1, 0xe2e8f0);
+    grid.rotation.x = Math.PI / 2;
+    grid.position.z = -0.02;
+    this.scene.add(grid);
+
+    this.scene.add(
+      this.contextGroup,
+      this.baseOnlyGroup,
+      this.ghostGroup,
+      this.deletedGroup,
+      this.modifiedGroup,
+      this.addedGroup,
+      this.linesGroup,
+      this.highlightGroup,
+    );
+
+    this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
+    this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp);
+
+    this.resizeObs = new ResizeObserver(() => this.handleResize());
+    this.resizeObs.observe(container);
+    this.animate();
+  }
+
+  private handleResize(): void {
+    const w = Math.max(this.container.clientWidth, 100);
+    const h = Math.max(this.container.clientHeight, 100);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+  }
+
+  private handlePointerDown = (e: PointerEvent): void => {
+    this.pointerDownPos = { x: e.clientX, y: e.clientY };
+  };
+
+  private handlePointerUp = (e: PointerEvent): void => {
+    if (!this.placePinMode || !this.onPlacePin) {
+      return;
+    }
+    const dist = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
+    if (dist > 5) {
+      return;
+    }
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(
+      ((e.clientX - rect.left) / rect.width) * 2 - 1,
+      -((e.clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(ndc, this.camera);
+    const targets: THREE.Object3D[] = [];
+    for (const grp of [this.addedGroup, this.modifiedGroup, this.contextGroup, this.baseOnlyGroup]) {
+      if (grp.visible) {
+        targets.push(grp);
+      }
+    }
+    const hits = raycaster.intersectObjects(targets, true);
+    if (hits.length > 0) {
+      const hit = hits[0];
+      const entityId = (hit.object.userData?.entityId as string | undefined) ?? null;
+      const pt: Point3 = [
+        Math.round(hit.point.x * 100) / 100,
+        Math.round(hit.point.y * 100) / 100,
+        Math.round(hit.point.z * 100) / 100,
+      ];
+      this.onPlacePin(pt, entityId);
+    }
+  };
+
+  setPlacePinMode(
+    enabled: boolean,
+    onPlace?: (point: Point3, entityId: string | null) => void,
+  ): void {
+    this.placePinMode = enabled;
+    this.onPlacePin = onPlace ?? null;
+    this.renderer.domElement.style.cursor = enabled ? 'crosshair' : 'grab';
+  }
+
+  setSceneData(basePlan: RenderPlan, headPlan: RenderPlan, diff: SemanticDiff): void {
+    this.clearGroup(this.addedGroup);
+    this.clearGroup(this.modifiedGroup);
+    this.clearGroup(this.ghostGroup);
+    this.clearGroup(this.deletedGroup);
+    this.clearGroup(this.contextGroup);
+    this.clearGroup(this.baseOnlyGroup);
+    this.clearGroup(this.linesGroup);
+    this.clearGroup(this.highlightGroup);
+    this.headMeshesById.clear();
+    this.baseMeshesById.clear();
+
+    const addedIds = new Set(diff.added.map((a) => a.id));
+    const modifiedIds = new Set(diff.modified.map((m) => m.id));
+    const deletedIds = new Set(diff.deleted.map((d) => d.id));
+
+    for (const m of headPlan.meshes) {
+      this.headMeshesById.set(m.entityId, m);
+      if (addedIds.has(m.entityId)) {
+        this.addedGroup.add(this.buildMeshObject(m, '#16a34a', 0.94, false));
+      } else if (modifiedIds.has(m.entityId)) {
+        this.modifiedGroup.add(this.buildMeshObject(m, '#f59e0b', 0.94, false));
+      } else {
+        const useOriginal = this.viewMode !== 'diff';
+        const color = useOriginal ? m.color : '#cbd5e1';
+        const opacity = useOriginal ? Math.min(m.opacity, 0.95) : Math.min(m.opacity, 0.3);
+        this.contextGroup.add(this.buildMeshObject(m, color, opacity, !useOriginal));
+      }
+    }
+
+    for (const m of basePlan.meshes) {
+      this.baseMeshesById.set(m.entityId, m);
+      if (deletedIds.has(m.entityId)) {
+        this.deletedGroup.add(this.buildMeshObject(m, '#ef4444', 0.48, false));
+      } else if (modifiedIds.has(m.entityId)) {
+        this.ghostGroup.add(this.buildMeshObject(m, '#6366f1', 0.24, true));
+      }
+      this.baseOnlyGroup.add(this.buildMeshObject(m, m.color, Math.min(m.opacity, 0.95), false));
+    }
+
+    for (const line of headPlan.lines) {
+      const geo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(...line.start),
+        new THREE.Vector3(...line.end),
+      ]);
+      const mat = new THREE.LineBasicMaterial({ color: 0x94a3b8, transparent: true, opacity: 0.45 });
+      this.linesGroup.add(new THREE.Line(geo, mat));
+    }
+
+    const box = new THREE.Box3();
+    const aabb = headPlan.worldAabb ?? basePlan.worldAabb;
+    if (aabb) {
+      box.set(new THREE.Vector3(...aabb.min), new THREE.Vector3(...aabb.max));
+    } else {
+      box.set(new THREE.Vector3(0, 0, 0), new THREE.Vector3(16, 12, 6));
+    }
+    this.worldBox = box;
+    this.applyVisibility();
+    this.fitAll();
+  }
+
+  private buildMeshObject(
+    mesh: RenderMesh,
+    hexColor: string,
+    opacity: number,
+    softContext: boolean,
+  ): THREE.Object3D {
+    const geom = new THREE.BufferGeometry();
+    const posArr = new Float32Array(mesh.positions.length * 3);
+    const normArr = new Float32Array(mesh.normals.length * 3);
+    for (let i = 0; i < mesh.positions.length; i++) {
+      posArr[i * 3] = mesh.positions[i][0];
+      posArr[i * 3 + 1] = mesh.positions[i][1];
+      posArr[i * 3 + 2] = mesh.positions[i][2];
+    }
+    for (let i = 0; i < mesh.normals.length; i++) {
+      normArr[i * 3] = mesh.normals[i][0];
+      normArr[i * 3 + 1] = mesh.normals[i][1];
+      normArr[i * 3 + 2] = mesh.normals[i][2];
+    }
+    geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+    if (mesh.normals.length === mesh.positions.length) {
+      geom.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
+    } else {
+      geom.computeVertexNormals();
+    }
+    geom.setIndex(mesh.indices);
+
+    const mat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(hexColor),
+      transparent: opacity < 0.99,
+      opacity,
+      roughness: softContext ? 0.85 : 0.6,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+      depthWrite: opacity >= 0.9,
+      clippingPlanes: this.clipEnabled ? [this.clipPlane] : [],
+    });
+
+    const threeMesh = new THREE.Mesh(geom, mat);
+    threeMesh.userData = { entityId: mesh.entityId, entityType: mesh.entityType, name: mesh.name };
+
+    if (!softContext || opacity > 0.25) {
+      const edges = new THREE.EdgesGeometry(geom, 25);
+      const lineMat = new THREE.LineBasicMaterial({
+        color: softContext ? 0x64748b : 0x1e293b,
+        transparent: true,
+        opacity: softContext ? 0.35 : 0.45,
+        clippingPlanes: this.clipEnabled ? [this.clipPlane] : [],
+      });
+      const segs = new THREE.LineSegments(edges, lineMat);
+      threeMesh.add(segs);
+    }
+
+    return threeMesh;
+  }
+
+  private clearGroup(grp: THREE.Group): void {
+    while (grp.children.length > 0) {
+      const child = grp.children[0];
+      grp.remove(child);
+      child.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.LineSegments) {
+          obj.geometry.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material.dispose();
+          }
+        }
+      });
+    }
+  }
+
+  setViewMode(mode: DiffViewMode): void {
+    this.viewMode = mode;
+    this.applyVisibility();
+  }
+
+  setToggles(opts: { showGhost?: boolean; showContext?: boolean; showPins?: boolean }): void {
+    if (opts.showGhost !== undefined) this.showGhost = opts.showGhost;
+    if (opts.showContext !== undefined) this.showContext = opts.showContext;
+    if (opts.showPins !== undefined) {
+      this.showPins = opts.showPins;
+      this.pinLayer.style.display = this.showPins ? 'block' : 'none';
+    }
+    this.applyVisibility();
+  }
+
+  setClipZ(z: number | null): void {
+    if (z === null) {
+      this.clipEnabled = false;
+    } else {
+      this.clipEnabled = true;
+      this.clipPlane.constant = z;
+    }
+    const planes = this.clipEnabled ? [this.clipPlane] : [];
+    for (const grp of [
+      this.addedGroup,
+      this.modifiedGroup,
+      this.ghostGroup,
+      this.deletedGroup,
+      this.contextGroup,
+      this.baseOnlyGroup,
+    ]) {
+      grp.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const m of mats) {
+            m.clippingPlanes = planes;
+            m.needsUpdate = true;
+          }
+        }
+      });
+    }
+  }
+
+  getZBounds(): { min: number; max: number } {
+    if (!this.worldBox) return { min: 0, max: 12 };
+    return { min: this.worldBox.min.z, max: this.worldBox.max.z };
+  }
+
+  private applyVisibility(): void {
+    if (this.viewMode === 'diff') {
+      this.addedGroup.visible = true;
+      this.modifiedGroup.visible = true;
+      this.deletedGroup.visible = true;
+      this.ghostGroup.visible = this.showGhost;
+      this.contextGroup.visible = this.showContext;
+      this.baseOnlyGroup.visible = false;
+    } else if (this.viewMode === 'head') {
+      this.addedGroup.visible = true;
+      this.modifiedGroup.visible = true;
+      this.deletedGroup.visible = false;
+      this.ghostGroup.visible = false;
+      this.contextGroup.visible = true;
+      this.baseOnlyGroup.visible = false;
+    } else {
+      this.addedGroup.visible = false;
+      this.modifiedGroup.visible = false;
+      this.deletedGroup.visible = false;
+      this.ghostGroup.visible = false;
+      this.contextGroup.visible = false;
+      this.baseOnlyGroup.visible = true;
+    }
+  }
+
+  setPins(pins: ViewportPin[], onClick: (pin: ViewportPin) => void): void {
+    this.pins = pins;
+    this.onPinClick = onClick;
+    this.pinLayer.innerHTML = '';
+    this.pinElements = [];
+
+    for (const pin of pins) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `pin-badge ${pin.status === 'resolved' ? 'resolved' : pin.severity}`;
+      if (pin.id === this.activePinId) {
+        btn.classList.add('active');
+      }
+      btn.textContent = pin.label;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.setActivePin(pin.id);
+        this.onPinClick?.(pin);
+      });
+      this.pinLayer.appendChild(btn);
+      this.pinElements.push({ pin, el: btn });
+    }
+  }
+
+  setActivePin(pinId: string | null): void {
+    this.activePinId = pinId;
+    for (const { pin, el } of this.pinElements) {
+      el.classList.toggle('active', pin.id === pinId);
+    }
+  }
+
+  highlightEntities(entityIds: string[]): void {
+    this.clearGroup(this.highlightGroup);
+    if (entityIds.length === 0) return;
+
+    for (const id of entityIds) {
+      const mesh = this.headMeshesById.get(id) ?? this.baseMeshesById.get(id);
+      if (!mesh) continue;
+      const box = new THREE.Box3(
+        new THREE.Vector3(mesh.aabb.min[0] - 0.08, mesh.aabb.min[1] - 0.08, mesh.aabb.min[2] - 0.08),
+        new THREE.Vector3(mesh.aabb.max[0] + 0.08, mesh.aabb.max[1] + 0.08, mesh.aabb.max[2] + 0.08),
+      );
+      const helper = new THREE.Box3Helper(box, 0x2563eb);
+      this.highlightGroup.add(helper);
+    }
+  }
+
+  fitAll(): void {
+    if (!this.worldBox) return;
+    const center = new THREE.Vector3();
+    const size = new THREE.Vector3();
+    this.worldBox.getCenter(center);
+    this.worldBox.getSize(size);
+    const radius = Math.max(size.length() * 0.65, 8);
+    const endTarget = center.clone();
+    const endPos = center.clone().add(new THREE.Vector3(radius * 0.95, -radius * 0.95, radius * 0.68));
+    this.flyAnim = {
+      startPos: this.camera.position.clone(),
+      endPos,
+      startTarget: this.controls.target.clone(),
+      endTarget,
+      startMs: performance.now(),
+      durationMs: 360,
+    };
+  }
+
+  flyTo(point?: Point3 | null, aabb?: Aabb3 | null, entityIds: string[] = []): void {
+    this.highlightEntities(entityIds);
+    let target: THREE.Vector3 | null = null;
+    let dist = 8.5;
+
+    if (point) {
+      target = new THREE.Vector3(...point);
+    } else if (aabb) {
+      target = new THREE.Vector3(
+        0.5 * (aabb.min[0] + aabb.max[0]),
+        0.5 * (aabb.min[1] + aabb.max[1]),
+        0.5 * (aabb.min[2] + aabb.max[2]),
+      );
+      const diag = Math.hypot(
+        aabb.max[0] - aabb.min[0],
+        aabb.max[1] - aabb.min[1],
+        aabb.max[2] - aabb.min[2],
+      );
+      dist = Math.max(diag * 1.4, 6.5);
+    } else if (entityIds.length > 0) {
+      for (const id of entityIds) {
+        const m = this.headMeshesById.get(id) ?? this.baseMeshesById.get(id);
+        if (m) {
+          target = new THREE.Vector3(
+            0.5 * (m.aabb.min[0] + m.aabb.max[0]),
+            0.5 * (m.aabb.min[1] + m.aabb.max[1]),
+            0.5 * (m.aabb.min[2] + m.aabb.max[2]),
+          );
+          const diag = Math.hypot(
+            m.aabb.max[0] - m.aabb.min[0],
+            m.aabb.max[1] - m.aabb.min[1],
+            m.aabb.max[2] - m.aabb.min[2],
+          );
+          dist = Math.max(diag * 1.4, 6.5);
+          break;
+        }
+      }
+    }
+
+    if (!target) return;
+    const endPos = target.clone().add(new THREE.Vector3(dist * 0.72, -dist * 0.72, dist * 0.52));
+    this.flyAnim = {
+      startPos: this.camera.position.clone(),
+      endPos,
+      startTarget: this.controls.target.clone(),
+      endTarget: target,
+      startMs: performance.now(),
+      durationMs: 420,
+    };
+  }
+
+  private updatePinOverlay(): void {
+    if (!this.showPins || this.pins.length === 0) return;
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    const v = new THREE.Vector3();
+
+    for (const { pin, el } of this.pinElements) {
+      v.set(pin.point[0], pin.point[1], pin.point[2]);
+      v.project(this.camera);
+      if (v.z > 1 || v.z < -1) {
+        el.style.display = 'none';
+        continue;
+      }
+      const x = (v.x * 0.5 + 0.5) * w;
+      const y = (-v.y * 0.5 + 0.5) * h;
+      if (x < -40 || x > w + 40 || y < -40 || y > h + 40) {
+        el.style.display = 'none';
+        continue;
+      }
+      el.style.display = 'inline-flex';
+      el.style.left = `${x.toFixed(1)}px`;
+      el.style.top = `${y.toFixed(1)}px`;
+    }
+  }
+
+  private animate = (): void => {
+    this.animId = requestAnimationFrame(this.animate);
+    if (this.flyAnim) {
+      const elapsed = performance.now() - this.flyAnim.startMs;
+      const t = Math.min(elapsed / this.flyAnim.durationMs, 1);
+      const ease = 1 - Math.pow(1 - t, 3);
+      this.camera.position.lerpVectors(this.flyAnim.startPos, this.flyAnim.endPos, ease);
+      this.controls.target.lerpVectors(this.flyAnim.startTarget, this.flyAnim.endTarget, ease);
+      if (t >= 1) {
+        this.flyAnim = null;
+      }
+    }
+    this.controls.update();
+    this.renderer.render(this.scene, this.camera);
+    this.updatePinOverlay();
+  };
+
+  dispose(): void {
+    cancelAnimationFrame(this.animId);
+    this.resizeObs.disconnect();
+    this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
+    this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp);
+    this.controls.dispose();
+    this.renderer.dispose();
+  }
+}

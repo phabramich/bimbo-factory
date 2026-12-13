@@ -1,0 +1,1348 @@
+use std::collections::BTreeMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use bimbo_engine::{compute_quantities, CommitMetadata, CommitResult, QuantityReport};
+use bimbo_intents::{compile_intent, Intent, UuidIdGenerator};
+use bimbo_render_plan::{
+    build_render_plan, export_model_to_ifc43, export_render_plan_to_glb, render_storey_svg,
+    RenderPlan, RenderPlanOptions, SvgOptions,
+};
+use bimbo_schema::{
+    apply_patch, validate_model, BimboModel, EntityId, BIMBO_FORMAT, BIMBO_VERSION,
+};
+use factory_gates::{compute_delta_clashes, compute_tep_diff, DeltaClashReport, TepDiff};
+use factory_vcs::{
+    diff_models, find_lca, three_way_merge, ActorType, BranchRecord, CommitRecord, ConflictChoice,
+    DirtyStatus, GateRunRecord, GateStatus, MergeConflict, MergeOutcome, MergeRequestRecord,
+    MergeRequestStatus, RepoRecord, RepoSummary, ReviewAnchor, ReviewSeverity, ReviewSource,
+    ReviewThreadRecord, SemanticDiff, StandardsConfig, ThreadStatus, VcsError,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::demo::{seed_demo_repo, DemoSeedResult};
+use crate::error::FactoryApiError;
+use crate::state::FactoryState;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryHealthResponse {
+    pub ok: bool,
+    pub service: &'static str,
+    pub bimbo_format: &'static str,
+    pub bimbo_version: &'static str,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeedDemoRequest {
+    #[serde(default)]
+    pub reset: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateRepoRequest {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub model: Option<BimboModel>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateRepoResponse {
+    pub repo: RepoRecord,
+    pub branch: BranchView,
+    pub commit: CommitRecord,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchView {
+    #[serde(flatten)]
+    pub branch: BranchRecord,
+    pub dirty: DirtyStatus,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoDetailResponse {
+    pub repo: RepoRecord,
+    pub branches: Vec<BranchView>,
+    pub recent_commits: Vec<CommitRecord>,
+    pub standards: StandardsConfig,
+    pub open_mr_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBranchRequest {
+    pub name: String,
+    #[serde(default)]
+    pub from_ref: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetBranchRequest {
+    pub branch: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchIntentRequest {
+    pub branch: String,
+    pub intent: Intent,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub commit: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchIntentResponse {
+    pub branch: BranchView,
+    pub revision: u64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitRecord>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitsQuery {
+    #[serde(rename = "ref")]
+    pub reference: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCommitRequest {
+    pub branch: String,
+    pub message: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub actor_type: Option<ActorType>,
+    #[serde(default)]
+    pub intent_summary: Option<String>,
+    #[serde(default)]
+    pub allow_empty: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffQuery {
+    pub base: String,
+    pub head: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffResponse {
+    pub base_commit: String,
+    pub head_commit: String,
+    pub diff: SemanticDiff,
+    pub tep_diff: TepDiff,
+    pub delta_clashes: DeltaClashReport,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderQuery {
+    pub spaces: Option<bool>,
+    pub grid: Option<bool>,
+    pub openings: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDetailResponse {
+    pub commit: CommitRecord,
+    pub summary: bimbo_engine::DocumentSummaryView,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrListItem {
+    #[serde(flatten)]
+    pub mr: MergeRequestRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_status: Option<GateStatus>,
+    pub open_thread_count: usize,
+    pub unresolved_blocker_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMrRequest {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub source_branch: String,
+    #[serde(default)]
+    pub target_branch: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeCheckInfo {
+    pub can_merge: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lca_commit: Option<String>,
+    pub conflicts: Vec<MergeConflict>,
+    pub blocked_reasons: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrDetailResponse {
+    pub repo: RepoRecord,
+    pub mr: MergeRequestRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_gate_run: Option<GateRunRecord>,
+    pub diff: SemanticDiff,
+    pub tep_diff: TepDiff,
+    pub delta_clashes: DeltaClashReport,
+    pub threads: Vec<ReviewThreadRecord>,
+    pub merge_check: MergeCheckInfo,
+    pub source_workspace_doc_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateThreadRequest {
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub actor_type: Option<ActorType>,
+    #[serde(default)]
+    pub severity: Option<ReviewSeverity>,
+    #[serde(default)]
+    pub source: Option<ReviewSource>,
+    #[serde(default)]
+    pub anchor: Option<ReviewAnchor>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddCommentRequest {
+    pub body: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub actor_type: Option<ActorType>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveThreadRequest {
+    pub resolved: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyFixRequest {
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeMrRequest {
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub conflict_resolutions: BTreeMap<EntityId, ConflictChoice>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeMrResponse {
+    pub merge_commit: CommitRecord,
+    pub detail: MrDetailResponse,
+}
+
+fn build_branch_view(
+    state: &FactoryState,
+    repo_id: &str,
+    branch: BranchRecord,
+) -> Result<BranchView, FactoryApiError> {
+    let dirty =
+        state.branch_dirty_status(repo_id, &branch.head_commit, &branch.workspace_doc_id)?;
+    Ok(BranchView { branch, dirty })
+}
+
+fn build_mr_detail(
+    state: &FactoryState,
+    slug: &str,
+    number: u64,
+) -> Result<MrDetailResponse, FactoryApiError> {
+    let (
+        repo,
+        mr,
+        latest_gate_run,
+        threads,
+        base_model,
+        head_model,
+        target_model,
+        source_model,
+        lca_commit,
+        lca_model,
+        source_workspace_doc_id,
+    ) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(slug)?;
+        let mr = vcs.get_mr_by_number(&repo.id, number)?;
+        let latest_gate_run = vcs.latest_gate_run(&mr.id)?;
+        let threads = vcs.list_threads(&mr.id)?;
+        let base_model = vcs.load_model(&repo.id, &mr.base_commit)?;
+        let head_model = vcs.load_model(&repo.id, &mr.head_commit)?;
+        let src_branch = vcs.get_branch(&repo.id, &mr.source_branch)?;
+        let tgt_branch = vcs.get_branch(&repo.id, &mr.target_branch)?;
+        let target_model = vcs.load_model(&repo.id, &tgt_branch.head_commit)?;
+        let source_model = vcs.load_model(&repo.id, &src_branch.head_commit)?;
+        let lca_commit = find_lca(
+            &vcs,
+            &repo.id,
+            &tgt_branch.head_commit,
+            &src_branch.head_commit,
+        )?;
+        let lca_model = match &lca_commit {
+            Some(h) => vcs.load_model(&repo.id, h)?,
+            None => BimboModel::empty_site("site:main", "Site"),
+        };
+        (
+            repo,
+            mr,
+            latest_gate_run,
+            threads,
+            base_model,
+            head_model,
+            target_model,
+            source_model,
+            lca_commit,
+            lca_model,
+            src_branch.workspace_doc_id,
+        )
+    };
+
+    let diff = diff_models(
+        &base_model,
+        &head_model,
+        Some(mr.base_commit.clone()),
+        mr.head_commit.clone(),
+    )?;
+    let tep_diff = compute_tep_diff(&base_model, &head_model);
+    let delta_clashes = compute_delta_clashes(&base_model, &head_model);
+
+    let mut blocked_reasons = Vec::new();
+    let mut conflicts = Vec::new();
+
+    if mr.status != MergeRequestStatus::Open {
+        blocked_reasons.push(format!("MR уже находится в статусе {:?}", mr.status));
+    }
+    match &latest_gate_run {
+        None => blocked_reasons.push("Гейты проверки ещё не запускались".to_owned()),
+        Some(run) => {
+            for gate in &run.gates {
+                if gate.blocking && gate.status == GateStatus::Fail {
+                    blocked_reasons.push(format!("{}: {}", gate.name, gate.summary));
+                }
+            }
+        }
+    }
+
+    match three_way_merge(&lca_model, &target_model, &source_model, &BTreeMap::new())? {
+        MergeOutcome::Clean { .. } => {}
+        MergeOutcome::Conflicts { conflicts: c } => {
+            blocked_reasons.push(format!("Обнаружены 3-way конфликты ({})", c.len()));
+            conflicts = c;
+        }
+        MergeOutcome::ValidationFailed { errors } => {
+            blocked_reasons.push(format!(
+                "Объединённая модель не проходит валидацию ({} ошибок)",
+                errors.len()
+            ));
+        }
+    }
+
+    let can_merge = mr.status == MergeRequestStatus::Open && blocked_reasons.is_empty();
+
+    Ok(MrDetailResponse {
+        repo,
+        mr,
+        latest_gate_run,
+        diff,
+        tep_diff,
+        delta_clashes,
+        threads,
+        merge_check: MergeCheckInfo {
+            can_merge,
+            lca_commit,
+            conflicts,
+            blocked_reasons,
+        },
+        source_workspace_doc_id,
+    })
+}
+
+pub async fn health() -> Json<FactoryHealthResponse> {
+    Json(FactoryHealthResponse {
+        ok: true,
+        service: "bimbo-factory",
+        bimbo_format: BIMBO_FORMAT,
+        bimbo_version: BIMBO_VERSION,
+    })
+}
+
+pub async fn seed_demo(
+    State(state): State<FactoryState>,
+    req: Option<Json<SeedDemoRequest>>,
+) -> Result<Json<DemoSeedResult>, FactoryApiError> {
+    let reset = req.map(|r| r.reset).unwrap_or(false);
+    let res = seed_demo_repo(&state, reset)?;
+    Ok(Json(res))
+}
+
+pub async fn list_repos(
+    State(state): State<FactoryState>,
+) -> Result<Json<Vec<RepoSummary>>, FactoryApiError> {
+    let repos = state.lock_vcs()?.list_repos()?;
+    Ok(Json(repos))
+}
+
+pub async fn create_repo(
+    State(state): State<FactoryState>,
+    Json(req): Json<CreateRepoRequest>,
+) -> Result<(StatusCode, Json<CreateRepoResponse>), FactoryApiError> {
+    let model = req
+        .model
+        .unwrap_or_else(|| BimboModel::empty_site("site:main", &req.name));
+    let author = req.author.as_deref().unwrap_or("architect");
+    let (repo, branch, commit) = state.lock_vcs()?.create_repo(
+        &req.slug,
+        &req.name,
+        &req.description,
+        &model,
+        author,
+        ActorType::Human,
+        req.message.as_deref(),
+    )?;
+    state.sync_workspace_to_model(&branch.workspace_doc_id, &model, author)?;
+    let branch_view = build_branch_view(&state, &repo.id, branch)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateRepoResponse {
+            repo,
+            branch: branch_view,
+            commit,
+        }),
+    ))
+}
+
+pub async fn get_repo(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+) -> Result<Json<RepoDetailResponse>, FactoryApiError> {
+    let (repo, branches, recent_commits, standards, mrs) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let branches = vcs.list_branches(&repo.id)?;
+        let recent_commits = vcs.list_commits(&repo.id, None, 20)?;
+        let standards = vcs.get_standards(&repo.id)?;
+        let mrs = vcs.list_mrs(&repo.id)?;
+        (repo, branches, recent_commits, standards, mrs)
+    };
+    let open_mr_count = mrs
+        .iter()
+        .filter(|m| m.status == MergeRequestStatus::Open)
+        .count();
+    let mut branch_views = Vec::with_capacity(branches.len());
+    for b in branches {
+        branch_views.push(build_branch_view(&state, &repo.id, b)?);
+    }
+    Ok(Json(RepoDetailResponse {
+        repo,
+        branches: branch_views,
+        recent_commits,
+        standards,
+        open_mr_count,
+    }))
+}
+
+pub async fn get_standards(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+) -> Result<Json<StandardsConfig>, FactoryApiError> {
+    let vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    Ok(Json(vcs.get_standards(&repo.id)?))
+}
+
+pub async fn put_standards(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Json(config): Json<StandardsConfig>,
+) -> Result<Json<StandardsConfig>, FactoryApiError> {
+    let (repo_id, saved, open_mrs) = {
+        let mut vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let saved = vcs.put_standards(&repo.id, &config)?;
+        let mrs: Vec<u64> = vcs
+            .list_mrs(&repo.id)?
+            .into_iter()
+            .filter(|m| m.status == MergeRequestStatus::Open)
+            .map(|m| m.number)
+            .collect();
+        (repo.id, saved, mrs)
+    };
+    for mr_num in open_mrs {
+        state.run_and_store_gates_for_mr(&repo_id, mr_num)?;
+    }
+    Ok(Json(saved))
+}
+
+pub async fn list_branches(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+) -> Result<Json<Vec<BranchView>>, FactoryApiError> {
+    let (repo_id, branches) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let branches = vcs.list_branches(&repo.id)?;
+        (repo.id, branches)
+    };
+    let mut out = Vec::with_capacity(branches.len());
+    for b in branches {
+        out.push(build_branch_view(&state, &repo_id, b)?);
+    }
+    Ok(Json(out))
+}
+
+pub async fn create_branch(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Json(req): Json<CreateBranchRequest>,
+) -> Result<(StatusCode, Json<BranchView>), FactoryApiError> {
+    let (repo, branch, head_model) = {
+        let mut vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let branch = vcs.create_branch(&repo, &req.name, req.from_ref.as_deref())?;
+        let head_model = vcs.load_model(&repo.id, &branch.head_commit)?;
+        (repo, branch, head_model)
+    };
+    state.sync_workspace_to_model(&branch.workspace_doc_id, &head_model, "system")?;
+    let view = build_branch_view(&state, &repo.id, branch)?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+pub async fn reset_branch_workspace(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Json(req): Json<ResetBranchRequest>,
+) -> Result<Json<BranchView>, FactoryApiError> {
+    let (repo_id, branch, head_model) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let branch = vcs.get_branch(&repo.id, &req.branch)?;
+        let head_model = vcs.load_model(&repo.id, &branch.head_commit)?;
+        (repo.id, branch, head_model)
+    };
+    state.sync_workspace_to_model(&branch.workspace_doc_id, &head_model, "reset")?;
+    Ok(Json(build_branch_view(&state, &repo_id, branch)?))
+}
+
+pub async fn apply_intent_to_branch(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Json(req): Json<BranchIntentRequest>,
+) -> Result<Json<BranchIntentResponse>, FactoryApiError> {
+    let (repo_id, branch) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let branch = vcs.get_branch(&repo.id, &req.branch)?;
+        (repo.id, branch)
+    };
+    if branch.protected && req.commit {
+        return Err(VcsError::ProtectedBranch(format!(
+            "прямой коммит в защищённую ветку '{}' запрещён — создайте Merge Request",
+            branch.name
+        ))
+        .into());
+    }
+
+    let live =
+        state.ensure_branch_workspace(&repo_id, &branch.head_commit, &branch.workspace_doc_id)?;
+    let mut id_gen = UuidIdGenerator::new();
+    let tx_id = format!("tx:{}", Uuid::new_v4());
+    let compiled = compile_intent(&live, &req.intent, &tx_id, &mut id_gen)?;
+    let actor = req.actor.as_deref().unwrap_or("mcp-agent");
+    let req_id = format!("req:{}", Uuid::new_v4());
+    let intent_json = serde_json::to_value(&req.intent).ok();
+    let commit_res = state.engine.commit_patch(
+        &branch.workspace_doc_id,
+        &req_id,
+        compiled.patch.clone(),
+        CommitMetadata {
+            actor: actor.to_owned(),
+            intent_json,
+        },
+    )?;
+
+    let new_rev = match commit_res {
+        CommitResult::Committed { change_set, .. } => {
+            let rev = change_set.revision;
+            let mut touched = compiled.created_ids.clone();
+            touched.extend(compiled.updated_ids.clone());
+            touched.extend(compiled.deleted_ids.clone());
+            state
+                .ws_hub
+                .broadcast_change_set(&branch.workspace_doc_id, &change_set, touched);
+            rev
+        }
+        CommitResult::Conflict { current_revision } => {
+            return Err(FactoryApiError::new(
+                StatusCode::CONFLICT,
+                "REVISION_CONFLICT",
+                format!("workspace conflict at revision {current_revision}"),
+            ));
+        }
+        CommitResult::Rejected {
+            message, errors, ..
+        } => {
+            return Err(FactoryApiError {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                body: crate::error::ApiErrorBody {
+                    code: "PATCH_REJECTED".to_owned(),
+                    message,
+                    errors,
+                    details: None,
+                },
+            });
+        }
+    };
+
+    let mut vcs_commit = None;
+    let mut updated_branch = branch;
+    if req.commit {
+        let next_snapshot = state
+            .engine
+            .get_snapshot(&updated_branch.workspace_doc_id)?;
+        let msg = req
+            .message
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(&compiled.summary);
+        let c = state.lock_vcs()?.commit_model(
+            &repo_id,
+            vec![updated_branch.head_commit.clone()],
+            &next_snapshot,
+            actor,
+            ActorType::AiAgent,
+            msg,
+            Some(&compiled.summary),
+        )?;
+        updated_branch =
+            state
+                .lock_vcs()?
+                .update_branch_head(&repo_id, &updated_branch.name, &c.hash)?;
+        vcs_commit = Some(c);
+        state.refresh_open_mrs_for_branch(&repo_id, &updated_branch.name)?;
+    }
+
+    let branch_view = build_branch_view(&state, &repo_id, updated_branch)?;
+    Ok(Json(BranchIntentResponse {
+        branch: branch_view,
+        revision: new_rev,
+        summary: compiled.summary,
+        commit: vcs_commit,
+    }))
+}
+
+pub async fn list_commits(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Query(query): Query<CommitsQuery>,
+) -> Result<Json<Vec<CommitRecord>>, FactoryApiError> {
+    let vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    let head_hash = match &query.reference {
+        Some(r) if !r.trim().is_empty() => Some(vcs.resolve_ref(&repo.id, r)?),
+        _ => None,
+    };
+    let commits = vcs.list_commits(&repo.id, head_hash.as_deref(), query.limit.unwrap_or(50))?;
+    Ok(Json(commits))
+}
+
+pub async fn create_commit(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Json(req): Json<CreateCommitRequest>,
+) -> Result<(StatusCode, Json<CommitRecord>), FactoryApiError> {
+    let (repo_id, branch) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let branch = vcs.get_branch(&repo.id, &req.branch)?;
+        (repo.id, branch)
+    };
+    if branch.protected {
+        return Err(VcsError::ProtectedBranch(format!(
+            "прямой коммит в защищённую ветку '{}' запрещён — используйте Merge Request",
+            branch.name
+        ))
+        .into());
+    }
+
+    let live_model =
+        state.ensure_branch_workspace(&repo_id, &branch.head_commit, &branch.workspace_doc_id)?;
+
+    if !req.allow_empty {
+        let head_model = state
+            .lock_vcs()?
+            .load_model(&repo_id, &branch.head_commit)?;
+        let diff = diff_models(
+            &head_model,
+            &live_model,
+            Some(branch.head_commit.clone()),
+            "live".to_owned(),
+        )?;
+        if diff.summary.added == 0 && diff.summary.modified == 0 && diff.summary.deleted == 0 {
+            return Err(FactoryApiError::new(
+                StatusCode::BAD_REQUEST,
+                "EMPTY_COMMIT",
+                "В рабочей области ветки нет незафиксированных изменений",
+            ));
+        }
+    }
+
+    let author = req.author.as_deref().unwrap_or("architect");
+    let actor_type = req.actor_type.unwrap_or(ActorType::Human);
+    let commit = state.lock_vcs()?.commit_model(
+        &repo_id,
+        vec![branch.head_commit.clone()],
+        &live_model,
+        author,
+        actor_type,
+        &req.message,
+        req.intent_summary.as_deref(),
+    )?;
+    state
+        .lock_vcs()?
+        .update_branch_head(&repo_id, &branch.name, &commit.hash)?;
+    state.refresh_open_mrs_for_branch(&repo_id, &branch.name)?;
+
+    Ok((StatusCode::CREATED, Json(commit)))
+}
+
+pub async fn get_commit(
+    State(state): State<FactoryState>,
+    Path((slug, hash)): Path<(String, String)>,
+) -> Result<Json<CommitDetailResponse>, FactoryApiError> {
+    let vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+    let commit = vcs.get_commit(&repo.id, &full_hash)?;
+    let model = vcs.load_model(&repo.id, &full_hash)?;
+    let summary = bimbo_engine::build_summary_view(&commit.hash, &model);
+    Ok(Json(CommitDetailResponse { commit, summary }))
+}
+
+pub async fn get_commit_render_plan(
+    State(state): State<FactoryState>,
+    Path((slug, hash)): Path<(String, String)>,
+    Query(query): Query<RenderQuery>,
+) -> Result<Json<RenderPlan>, FactoryApiError> {
+    let model = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+        vcs.load_model(&repo.id, &full_hash)?
+    };
+    let opts = RenderPlanOptions {
+        include_spaces: query.spaces.unwrap_or(true),
+        include_openings: query.openings.unwrap_or(true),
+        include_grid: query.grid.unwrap_or(true),
+        ..RenderPlanOptions::default()
+    };
+    Ok(Json(build_render_plan(&model, &opts)))
+}
+
+pub async fn export_commit_ifc(
+    State(state): State<FactoryState>,
+    Path((slug, hash)): Path<(String, String)>,
+) -> Result<Response, FactoryApiError> {
+    let (short_hash, model) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+        let model = vcs.load_model(&repo.id, &full_hash)?;
+        (full_hash[..full_hash.len().min(8)].to_owned(), model)
+    };
+    let opts = RenderPlanOptions {
+        include_spaces: true,
+        include_grid: false,
+        ..RenderPlanOptions::default()
+    };
+    let plan = build_render_plan(&model, &opts);
+    let step = export_model_to_ifc43(&model, &plan)?;
+    let disp = format!("attachment; filename=\"{slug}-{short_hash}.ifc\"");
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/x-step; charset=utf-8".to_owned(),
+            ),
+            (header::CONTENT_DISPOSITION, disp),
+        ],
+        step,
+    )
+        .into_response())
+}
+
+pub async fn export_commit_glb(
+    State(state): State<FactoryState>,
+    Path((slug, hash)): Path<(String, String)>,
+) -> Result<Response, FactoryApiError> {
+    let (short_hash, model) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+        let model = vcs.load_model(&repo.id, &full_hash)?;
+        (full_hash[..full_hash.len().min(8)].to_owned(), model)
+    };
+    let opts = RenderPlanOptions {
+        include_grid: false,
+        ..RenderPlanOptions::default()
+    };
+    let plan = build_render_plan(&model, &opts);
+    let bytes = export_render_plan_to_glb(&plan)?;
+    let disp = format!("attachment; filename=\"{slug}-{short_hash}.glb\"");
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "model/gltf-binary".to_owned()),
+            (header::CONTENT_DISPOSITION, disp),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+pub async fn get_commit_quantities(
+    State(state): State<FactoryState>,
+    Path((slug, hash)): Path<(String, String)>,
+) -> Result<Json<QuantityReport>, FactoryApiError> {
+    let (full_hash, model) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+        let model = vcs.load_model(&repo.id, &full_hash)?;
+        (full_hash, model)
+    };
+    Ok(Json(compute_quantities(&full_hash, &model, None)))
+}
+
+pub async fn get_commit_storey_svg(
+    State(state): State<FactoryState>,
+    Path((slug, hash, storey_id)): Path<(String, String, String)>,
+) -> Result<Response, FactoryApiError> {
+    let model = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+        vcs.load_model(&repo.id, &full_hash)?
+    };
+    let svg = render_storey_svg(&model, &storey_id, &SvgOptions::default())?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+        svg,
+    )
+        .into_response())
+}
+
+pub async fn diff_refs(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Query(query): Query<DiffQuery>,
+) -> Result<Json<DiffResponse>, FactoryApiError> {
+    let (base_commit, head_commit, base_model, head_model) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let base_commit = vcs.resolve_ref(&repo.id, &query.base)?;
+        let head_commit = vcs.resolve_ref(&repo.id, &query.head)?;
+        let base_model = vcs.load_model(&repo.id, &base_commit)?;
+        let head_model = vcs.load_model(&repo.id, &head_commit)?;
+        (base_commit, head_commit, base_model, head_model)
+    };
+
+    let diff = diff_models(
+        &base_model,
+        &head_model,
+        Some(base_commit.clone()),
+        head_commit.clone(),
+    )?;
+    let tep_diff = compute_tep_diff(&base_model, &head_model);
+    let delta_clashes = compute_delta_clashes(&base_model, &head_model);
+
+    Ok(Json(DiffResponse {
+        base_commit,
+        head_commit,
+        diff,
+        tep_diff,
+        delta_clashes,
+    }))
+}
+
+pub async fn list_mrs(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+) -> Result<Json<Vec<MrListItem>>, FactoryApiError> {
+    let vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    let mrs = vcs.list_mrs(&repo.id)?;
+    let mut out = Vec::with_capacity(mrs.len());
+    for mr in mrs {
+        let gate_status = vcs.latest_gate_run(&mr.id)?.map(|g| g.overall_status);
+        let threads = vcs.list_threads(&mr.id)?;
+        let open_thread_count = threads
+            .iter()
+            .filter(|t| t.status == ThreadStatus::Open)
+            .count();
+        let unresolved_blocker_count = threads
+            .iter()
+            .filter(|t| t.status == ThreadStatus::Open && t.severity == ReviewSeverity::Blocker)
+            .count();
+        out.push(MrListItem {
+            mr,
+            gate_status,
+            open_thread_count,
+            unresolved_blocker_count,
+        });
+    }
+    Ok(Json(out))
+}
+
+pub async fn create_mr(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Json(req): Json<CreateMrRequest>,
+) -> Result<(StatusCode, Json<MrDetailResponse>), FactoryApiError> {
+    let (repo_id, mr_num) = {
+        let mut vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let target = req.target_branch.as_deref().unwrap_or(&repo.default_branch);
+        let author = req.author.as_deref().unwrap_or("architect");
+        let mr = vcs.create_mr(
+            &repo.id,
+            &req.title,
+            &req.description,
+            &req.source_branch,
+            target,
+            author,
+        )?;
+        (repo.id, mr.number)
+    };
+    state.run_and_store_gates_for_mr(&repo_id, mr_num)?;
+    let detail = build_mr_detail(&state, &slug, mr_num)?;
+    Ok((StatusCode::CREATED, Json(detail)))
+}
+
+pub async fn get_mr(
+    State(state): State<FactoryState>,
+    Path((slug, number)): Path<(String, u64)>,
+) -> Result<Json<MrDetailResponse>, FactoryApiError> {
+    Ok(Json(build_mr_detail(&state, &slug, number)?))
+}
+
+pub async fn check_mr(
+    State(state): State<FactoryState>,
+    Path((slug, number)): Path<(String, u64)>,
+) -> Result<Json<MrDetailResponse>, FactoryApiError> {
+    let repo_id = state.lock_vcs()?.get_repo_by_slug(&slug)?.id;
+    state.run_and_store_gates_for_mr(&repo_id, number)?;
+    Ok(Json(build_mr_detail(&state, &slug, number)?))
+}
+
+pub async fn create_mr_thread(
+    State(state): State<FactoryState>,
+    Path((slug, number)): Path<(String, u64)>,
+    Json(req): Json<CreateThreadRequest>,
+) -> Result<(StatusCode, Json<ReviewThreadRecord>), FactoryApiError> {
+    let mut vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    let mr = vcs.get_mr_by_number(&repo.id, number)?;
+    let thread = vcs.create_thread(
+        &mr.id,
+        req.source.unwrap_or(ReviewSource::Human),
+        req.severity.unwrap_or(ReviewSeverity::Info),
+        &req.title,
+        None,
+        &req.anchor.unwrap_or_default(),
+        req.author.as_deref().unwrap_or("reviewer"),
+        req.actor_type.unwrap_or(ActorType::Human),
+        &req.body,
+        None,
+        None,
+    )?;
+    Ok((StatusCode::CREATED, Json(thread)))
+}
+
+pub async fn add_thread_comment(
+    State(state): State<FactoryState>,
+    Path((slug, number, thread_id)): Path<(String, u64, String)>,
+    Json(req): Json<AddCommentRequest>,
+) -> Result<Json<ReviewThreadRecord>, FactoryApiError> {
+    let mut vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    let mr = vcs.get_mr_by_number(&repo.id, number)?;
+    let updated = vcs.add_comment(
+        &mr.id,
+        &thread_id,
+        req.author.as_deref().unwrap_or("reviewer"),
+        req.actor_type.unwrap_or(ActorType::Human),
+        &req.body,
+    )?;
+    Ok(Json(updated))
+}
+
+pub async fn resolve_mr_thread(
+    State(state): State<FactoryState>,
+    Path((slug, number, thread_id)): Path<(String, u64, String)>,
+    req: Option<Json<ResolveThreadRequest>>,
+) -> Result<Json<ReviewThreadRecord>, FactoryApiError> {
+    let resolved = req.and_then(|r| r.resolved).unwrap_or(true);
+    let status = if resolved {
+        ThreadStatus::Resolved
+    } else {
+        ThreadStatus::Open
+    };
+    let mut vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    let mr = vcs.get_mr_by_number(&repo.id, number)?;
+    let updated = vcs.set_thread_status(&mr.id, &thread_id, status)?;
+    Ok(Json(updated))
+}
+
+pub async fn apply_thread_fix(
+    State(state): State<FactoryState>,
+    Path((slug, number, thread_id)): Path<(String, u64, String)>,
+    req: Option<Json<ApplyFixRequest>>,
+) -> Result<Json<MrDetailResponse>, FactoryApiError> {
+    let actor = req
+        .and_then(|r| r.0.actor)
+        .unwrap_or_else(|| "ai-autofix-bot".to_owned());
+    let (repo_id, mr, branch, thread, head_model) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let mr = vcs.get_mr_by_number(&repo.id, number)?;
+        let branch = vcs.get_branch(&repo.id, &mr.source_branch)?;
+        let thread = vcs.get_thread(&mr.id, &thread_id)?;
+        let head_model = vcs.load_model(&repo.id, &branch.head_commit)?;
+        (repo.id, mr, branch, thread, head_model)
+    };
+
+    if mr.status != MergeRequestStatus::Open {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "MR_NOT_OPEN",
+            "Невозможно применить фикс к закрытому/слитому MR",
+        ));
+    }
+
+    let intent_val = thread.suggested_intent.ok_or_else(|| {
+        FactoryApiError::new(
+            StatusCode::BAD_REQUEST,
+            "NO_SUGGESTED_FIX",
+            "У этого треда нет автоматического исправления",
+        )
+    })?;
+    let intent: Intent =
+        serde_json::from_value(intent_val).map_err(|e| VcsError::Serialization(e.to_string()))?;
+
+    let mut id_gen = UuidIdGenerator::new();
+    let tx_id = format!("fix:{}", Uuid::new_v4());
+    let compiled = compile_intent(&head_model, &intent, &tx_id, &mut id_gen)?;
+    let fixed_model = apply_patch(&head_model, &compiled.patch)
+        .map_err(|e| VcsError::InvalidArgument(e.to_string()))?;
+    if let Err(errors) = validate_model(&fixed_model) {
+        return Err(VcsError::Validation(errors).into());
+    }
+
+    let commit_msg = format!(
+        "fix(ai): {} ({})",
+        thread
+            .suggested_fix_label
+            .as_deref()
+            .unwrap_or(&thread.title),
+        thread.rule_code.as_deref().unwrap_or("review")
+    );
+
+    let commit = {
+        let mut vcs = state.lock_vcs()?;
+        let c = vcs.commit_model(
+            &repo_id,
+            vec![branch.head_commit.clone()],
+            &fixed_model,
+            &actor,
+            ActorType::AiAgent,
+            &commit_msg,
+            Some(&compiled.summary),
+        )?;
+        vcs.update_branch_head(&repo_id, &branch.name, &c.hash)?;
+        vcs.mark_thread_fix_applied(&mr.id, &thread.id, &c.hash, &actor)?;
+        c
+    };
+
+    state.sync_workspace_to_model(&branch.workspace_doc_id, &fixed_model, &actor)?;
+    let _ = commit;
+    state.run_and_store_gates_for_mr(&repo_id, number)?;
+    Ok(Json(build_mr_detail(&state, &slug, number)?))
+}
+
+pub async fn apply_all_fixes(
+    State(state): State<FactoryState>,
+    Path((slug, number)): Path<(String, u64)>,
+    req: Option<Json<ApplyFixRequest>>,
+) -> Result<Json<MrDetailResponse>, FactoryApiError> {
+    let actor = req
+        .and_then(|r| r.0.actor)
+        .unwrap_or_else(|| "ai-autofix-bot".to_owned());
+    let (repo_id, mr, branch, threads, mut working_model) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let mr = vcs.get_mr_by_number(&repo.id, number)?;
+        let branch = vcs.get_branch(&repo.id, &mr.source_branch)?;
+        let threads = vcs.list_threads(&mr.id)?;
+        let head_model = vcs.load_model(&repo.id, &branch.head_commit)?;
+        (repo.id, mr, branch, threads, head_model)
+    };
+
+    if mr.status != MergeRequestStatus::Open {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "MR_NOT_OPEN",
+            "Невозможно применить фиксы к закрытому/слитому MR",
+        ));
+    }
+
+    let mut applied_thread_ids = Vec::new();
+    let mut applied_summaries = Vec::new();
+
+    for thread in &threads {
+        if thread.status != ThreadStatus::Open {
+            continue;
+        }
+        let Some(intent_val) = &thread.suggested_intent else {
+            continue;
+        };
+        let Ok(intent) = serde_json::from_value::<Intent>(intent_val.clone()) else {
+            continue;
+        };
+        let mut id_gen = UuidIdGenerator::new();
+        let tx_id = format!("fix:{}", Uuid::new_v4());
+        let Ok(compiled) = compile_intent(&working_model, &intent, &tx_id, &mut id_gen) else {
+            continue;
+        };
+        let Ok(candidate) = apply_patch(&working_model, &compiled.patch) else {
+            continue;
+        };
+        if validate_model(&candidate).is_ok() {
+            working_model = candidate;
+            applied_thread_ids.push(thread.id.clone());
+            applied_summaries.push(
+                thread
+                    .suggested_fix_label
+                    .clone()
+                    .unwrap_or_else(|| thread.title.clone()),
+            );
+        }
+    }
+
+    if applied_thread_ids.is_empty() {
+        return Err(FactoryApiError::new(
+            StatusCode::BAD_REQUEST,
+            "NO_APPLICABLE_FIXES",
+            "Нет доступных автоматических фиксов для открытых тредов",
+        ));
+    }
+
+    let commit_msg = format!(
+        "fix(ai): применено {} авто-фиксов по замечаниям CI/AI",
+        applied_thread_ids.len()
+    );
+    let intent_summary = applied_summaries.join("; ");
+
+    let commit = {
+        let mut vcs = state.lock_vcs()?;
+        let c = vcs.commit_model(
+            &repo_id,
+            vec![branch.head_commit.clone()],
+            &working_model,
+            &actor,
+            ActorType::AiAgent,
+            &commit_msg,
+            Some(&intent_summary),
+        )?;
+        vcs.update_branch_head(&repo_id, &branch.name, &c.hash)?;
+        for tid in &applied_thread_ids {
+            let _ = vcs.mark_thread_fix_applied(&mr.id, tid, &c.hash, &actor);
+        }
+        c
+    };
+    let _ = commit;
+
+    state.sync_workspace_to_model(&branch.workspace_doc_id, &working_model, &actor)?;
+    state.run_and_store_gates_for_mr(&repo_id, number)?;
+    Ok(Json(build_mr_detail(&state, &slug, number)?))
+}
+
+pub async fn merge_mr(
+    State(state): State<FactoryState>,
+    Path((slug, number)): Path<(String, u64)>,
+    req: Option<Json<MergeMrRequest>>,
+) -> Result<Json<MergeMrResponse>, FactoryApiError> {
+    let body = req.map(|r| r.0).unwrap_or_default();
+    let author = body.author.as_deref().unwrap_or("lead-architect");
+
+    // Ensure gate run reflects latest source/target heads before enforcing gate policy.
+    let repo_id = state.lock_vcs()?.get_repo_by_slug(&slug)?.id;
+    state.run_and_store_gates_for_mr(&repo_id, number)?;
+
+    let (mr, src_branch, tgt_branch, latest_gate) = {
+        let vcs = state.lock_vcs()?;
+        let mr = vcs.get_mr_by_number(&repo_id, number)?;
+        let src_branch = vcs.get_branch(&repo_id, &mr.source_branch)?;
+        let tgt_branch = vcs.get_branch(&repo_id, &mr.target_branch)?;
+        let latest_gate = vcs.latest_gate_run(&mr.id)?;
+        (mr, src_branch, tgt_branch, latest_gate)
+    };
+
+    if mr.status != MergeRequestStatus::Open {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "MR_NOT_OPEN",
+            format!("MR !{number} уже имеет статус {:?}", mr.status),
+        ));
+    }
+
+    if let Some(run) = &latest_gate {
+        let failed: Vec<String> = run
+            .gates
+            .iter()
+            .filter(|g| g.blocking && g.status == GateStatus::Fail)
+            .map(|g| format!("{}: {}", g.name, g.summary))
+            .collect();
+        if !failed.is_empty() {
+            return Err(FactoryApiError::new(
+                StatusCode::CONFLICT,
+                "MERGE_BLOCKED_BY_GATES",
+                format!("Слияние заблокировано гейтами: {}", failed.join("; ")),
+            )
+            .with_details(json!({ "failedGates": failed })));
+        }
+    }
+
+    let (lca_model, target_model, source_model) = {
+        let vcs = state.lock_vcs()?;
+        let lca_hash = find_lca(
+            &vcs,
+            &repo_id,
+            &tgt_branch.head_commit,
+            &src_branch.head_commit,
+        )?;
+        let lca_model = match lca_hash {
+            Some(h) => vcs.load_model(&repo_id, &h)?,
+            None => BimboModel::empty_site("site:main", "Site"),
+        };
+        let target_model = vcs.load_model(&repo_id, &tgt_branch.head_commit)?;
+        let source_model = vcs.load_model(&repo_id, &src_branch.head_commit)?;
+        (lca_model, target_model, source_model)
+    };
+
+    let merged_model = match three_way_merge(
+        &lca_model,
+        &target_model,
+        &source_model,
+        &body.conflict_resolutions,
+    )? {
+        MergeOutcome::Clean { model } => model,
+        MergeOutcome::Conflicts { conflicts } => {
+            return Err(FactoryApiError::new(
+                StatusCode::CONFLICT,
+                "MERGE_CONFLICTS",
+                format!(
+                    "Обнаружены 3-way конфликты ({}) — укажите выбор для каждой сущности",
+                    conflicts.len()
+                ),
+            )
+            .with_details(json!({ "conflicts": conflicts })));
+        }
+        MergeOutcome::ValidationFailed { errors } => {
+            return Err(VcsError::Validation(errors).into());
+        }
+    };
+
+    let merge_message = body
+        .message
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "merge(!{number}): {} -> {}",
+                mr.source_branch, mr.target_branch
+            )
+        });
+
+    let merge_commit = {
+        let mut vcs = state.lock_vcs()?;
+        let c = vcs.commit_model(
+            &repo_id,
+            vec![
+                tgt_branch.head_commit.clone(),
+                src_branch.head_commit.clone(),
+            ],
+            &merged_model,
+            author,
+            ActorType::Human,
+            &merge_message,
+            Some(&format!("3-way merge of MR !{number}")),
+        )?;
+        vcs.update_branch_head(&repo_id, &tgt_branch.name, &c.hash)?;
+        vcs.mark_mr_merged(&repo_id, &mr.id, &c.hash)?;
+        c
+    };
+
+    state.sync_workspace_to_model(&tgt_branch.workspace_doc_id, &merged_model, author)?;
+    state.refresh_open_mrs_for_branch(&repo_id, &tgt_branch.name)?;
+
+    let detail = build_mr_detail(&state, &slug, number)?;
+    Ok(Json(MergeMrResponse {
+        merge_commit,
+        detail,
+    }))
+}

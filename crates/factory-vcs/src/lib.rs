@@ -1,0 +1,362 @@
+//! Layer 1: Content-addressed BIM model VCS (commits, branches, semantic diff, 3-way merge, MRs).
+
+pub mod diff;
+pub mod error;
+pub mod merge;
+pub mod model;
+pub mod store;
+
+pub use diff::{
+    canonical_entity_hash, canonical_tree_hash, diff_models, model_diff_to_patch,
+    resolve_storey_id, DiffAddedItem, DiffDeletedItem, DiffModifiedItem, DiffSummaryCounts,
+    FieldChange, SemanticDiff,
+};
+pub use error::VcsError;
+pub use merge::{find_lca, three_way_merge};
+pub use model::{
+    ActorType, BranchRecord, CommitRecord, ConflictChoice, ConflictKind, DirtyStatus, GateResult,
+    GateRunRecord, GateStatus, MergeConflict, MergeOutcome, MergeRequestRecord, MergeRequestStatus,
+    NewBotThread, RepoRecord, RepoSummary, ReviewAnchor, ReviewComment, ReviewSeverity,
+    ReviewSource, ReviewThreadRecord, StandardsConfig, ThreadStatus,
+};
+pub use store::{validate_branch_name, validate_slug, workspace_doc_id, VcsStore};
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use bimbo_schema::{
+        AssemblyTypeEntity, AssemblyUsage, BimboModel, BuildingEntity, BuildingKind, Entity,
+        EntityMeta, LayerRole, MaterialCategory, MaterialEntity, MaterialLayer, Placement2,
+        StoreyEntity, StoreyKind, VerticalSpan, WallAlignment, WallEntity,
+    };
+
+    use super::*;
+
+    fn base_model() -> BimboModel {
+        let mut model = BimboModel::empty_site("site:main", "Main Site");
+        let entities = vec![
+            Entity::Material(MaterialEntity {
+                id: "mat:c".into(),
+                name: "Concrete".into(),
+                parent: Some("site:main".into()),
+                meta: EntityMeta::default(),
+                category: MaterialCategory::Concrete,
+                color: "#BFBFBF".into(),
+                opacity: 1.0,
+                density_kg_m3: Some(2400.0),
+                thermal_conductivity_wmk: None,
+                fire_class: None,
+                strength_grade: None,
+            }),
+            Entity::AssemblyType(AssemblyTypeEntity {
+                id: "asm:w200".into(),
+                name: "Wall 200".into(),
+                parent: Some("site:main".into()),
+                meta: EntityMeta::default(),
+                usage: AssemblyUsage::Wall,
+                layers: vec![MaterialLayer {
+                    material_id: "mat:c".into(),
+                    thickness: 0.2,
+                    role: LayerRole::Structure,
+                }],
+                fire_rating: None,
+                acoustic_rw_db: None,
+            }),
+            Entity::Building(BuildingEntity {
+                id: "bldg:1".into(),
+                name: "Building 1".into(),
+                parent: Some("site:main".into()),
+                meta: EntityMeta::default(),
+                placement: Placement2::default(),
+                kind: BuildingKind::Residential,
+            }),
+            Entity::Storey(StoreyEntity {
+                id: "storey:1".into(),
+                name: "Level 1".into(),
+                parent: Some("bldg:1".into()),
+                meta: EntityMeta::default(),
+                elevation: 0.0,
+                height: 3.0,
+                kind: StoreyKind::Ground,
+            }),
+            Entity::Wall(WallEntity {
+                id: "wall:a".into(),
+                name: "Wall A".into(),
+                parent: Some("storey:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:w200".into(),
+                curve: bimbo_schema::Curve2::Line {
+                    start: [0.0, 0.0],
+                    end: [6.0, 0.0],
+                },
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                alignment: WallAlignment::Center,
+                structural: true,
+                room_bounding: true,
+                join_policy: Default::default(),
+                slant_rad: 0.0,
+            }),
+        ];
+        for e in entities {
+            model.entities.insert(e.id().to_owned(), Arc::new(e));
+        }
+        model
+    }
+
+    fn make_wall(id: &str, name: &str, start: [f64; 2], end: [f64; 2]) -> Entity {
+        Entity::Wall(WallEntity {
+            id: id.into(),
+            name: name.into(),
+            parent: Some("storey:1".into()),
+            meta: EntityMeta::default(),
+            type_id: "asm:w200".into(),
+            curve: bimbo_schema::Curve2::Line { start, end },
+            base_offset: 0.0,
+            span: VerticalSpan::Fixed { height: 3.0 },
+            alignment: WallAlignment::Center,
+            structural: true,
+            room_bounding: true,
+            join_policy: Default::default(),
+            slant_rad: 0.0,
+        })
+    }
+
+    #[test]
+    fn blob_dedup_commit_dag_and_diff() {
+        let mut store = VcsStore::open_in_memory().unwrap();
+        let m0 = base_model();
+        let (repo, branch, c0) = store
+            .create_repo(
+                "demo",
+                "Demo",
+                "Test repo",
+                &m0,
+                "alice",
+                ActorType::Human,
+                Some("init"),
+            )
+            .unwrap();
+        assert!(branch.protected);
+        assert_eq!(branch.workspace_doc_id, "ws:demo:main");
+
+        let mut m1 = m0.clone();
+        m1.entities.insert(
+            "wall:b".into(),
+            Arc::new(make_wall("wall:b", "Wall B", [6.0, 0.0], [6.0, 4.0])),
+        );
+        let c1 = store
+            .commit_model(
+                &repo.id,
+                vec![c0.hash.clone()],
+                &m1,
+                "agent-1",
+                ActorType::AiAgent,
+                "add wall b",
+                None,
+            )
+            .unwrap();
+
+        let loaded = store.load_model(&repo.id, &c1.hash).unwrap();
+        assert_eq!(loaded.entities.len(), m1.entities.len());
+
+        let diff = diff_models(&m0, &m1, Some(c0.hash.clone()), c1.hash.clone()).unwrap();
+        assert_eq!(diff.summary.added, 1);
+        assert_eq!(diff.summary.modified, 0);
+        assert_eq!(diff.summary.deleted, 0);
+        assert_eq!(diff.added[0].id, "wall:b");
+        assert_eq!(diff.added[0].storey_id.as_deref(), Some("storey:1"));
+        assert!(diff.added[0].aabb.is_some());
+    }
+
+    #[test]
+    fn lca_and_three_way_merge_clean_and_conflict() {
+        let mut store = VcsStore::open_in_memory().unwrap();
+        let base = base_model();
+        let (repo, _main_b, c0) = store
+            .create_repo(
+                "merge-test",
+                "Merge Test",
+                "",
+                &base,
+                "alice",
+                ActorType::Human,
+                None,
+            )
+            .unwrap();
+
+        let _b1 = store
+            .create_branch(&repo, "feat/wall-b", Some("main"))
+            .unwrap();
+        let _b2 = store
+            .create_branch(&repo, "feat/wall-c", Some("main"))
+            .unwrap();
+
+        // Branch 1 adds wall:b
+        let mut ours = base.clone();
+        ours.entities.insert(
+            "wall:b".into(),
+            Arc::new(make_wall("wall:b", "Wall B", [6.0, 0.0], [6.0, 4.0])),
+        );
+        let c_ours = store
+            .commit_model(
+                &repo.id,
+                vec![c0.hash.clone()],
+                &ours,
+                "alice",
+                ActorType::Human,
+                "add b",
+                None,
+            )
+            .unwrap();
+
+        // Branch 2 adds wall:c
+        let mut theirs = base.clone();
+        theirs.entities.insert(
+            "wall:c".into(),
+            Arc::new(make_wall("wall:c", "Wall C", [0.0, 4.0], [6.0, 4.0])),
+        );
+        let c_theirs = store
+            .commit_model(
+                &repo.id,
+                vec![c0.hash.clone()],
+                &theirs,
+                "bob",
+                ActorType::Human,
+                "add c",
+                None,
+            )
+            .unwrap();
+
+        let lca = find_lca(&store, &repo.id, &c_ours.hash, &c_theirs.hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lca, c0.hash);
+
+        let clean = three_way_merge(&base, &ours, &theirs, &BTreeMap::new()).unwrap();
+        match clean {
+            MergeOutcome::Clean { model } => {
+                assert!(model.entities.contains_key("wall:b"));
+                assert!(model.entities.contains_key("wall:c"));
+            }
+            other => panic!("expected clean merge, got {other:?}"),
+        }
+
+        // Now modify wall:a differently in both branches -> conflict!
+        let mut ours_conflict = ours.clone();
+        ours_conflict.entities.insert(
+            "wall:a".into(),
+            Arc::new(make_wall("wall:a", "Wall A (Ours)", [0.0, 0.0], [7.0, 0.0])),
+        );
+        let mut theirs_conflict = theirs.clone();
+        theirs_conflict.entities.insert(
+            "wall:a".into(),
+            Arc::new(make_wall(
+                "wall:a",
+                "Wall A (Theirs)",
+                [0.0, 0.0],
+                [8.0, 0.0],
+            )),
+        );
+
+        let conflict_res =
+            three_way_merge(&base, &ours_conflict, &theirs_conflict, &BTreeMap::new()).unwrap();
+        match conflict_res {
+            MergeOutcome::Conflicts { conflicts } => {
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].entity_id, "wall:a");
+                assert_eq!(conflicts[0].kind, ConflictKind::ModifyModify);
+            }
+            other => panic!("expected conflict, got {other:?}"),
+        }
+
+        let mut resolutions = BTreeMap::new();
+        resolutions.insert("wall:a".to_owned(), ConflictChoice::TakeTheirs);
+        let resolved =
+            three_way_merge(&base, &ours_conflict, &theirs_conflict, &resolutions).unwrap();
+        match resolved {
+            MergeOutcome::Clean { model } => {
+                assert_eq!(model.entities["wall:a"].name(), "Wall A (Theirs)");
+            }
+            other => panic!("expected resolved clean merge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bot_thread_sync_preserves_human_comments_and_auto_resolves() {
+        let mut store = VcsStore::open_in_memory().unwrap();
+        let m0 = base_model();
+        let (repo, _b, _c0) = store
+            .create_repo(
+                "threads",
+                "Threads",
+                "",
+                &m0,
+                "alice",
+                ActorType::Human,
+                None,
+            )
+            .unwrap();
+        let _feat = store.create_branch(&repo, "feat/x", Some("main")).unwrap();
+        let mr = store
+            .create_mr(&repo.id, "Test MR", "", "feat/x", "main", "alice")
+            .unwrap();
+
+        let human = store
+            .create_thread(
+                &mr.id,
+                ReviewSource::Human,
+                ReviewSeverity::Info,
+                "Human note",
+                None,
+                &ReviewAnchor::default(),
+                "alice",
+                ActorType::Human,
+                "Check this wall",
+                None,
+                None,
+            )
+            .unwrap();
+
+        store
+            .sync_bot_threads(
+                &mr.id,
+                &[NewBotThread {
+                    bot_key: "ciStandard:TEST:wall:a".into(),
+                    source: ReviewSource::CiStandard,
+                    severity: ReviewSeverity::Blocker,
+                    title: "Rule X".into(),
+                    rule_code: Some("TEST".into()),
+                    anchor: ReviewAnchor {
+                        entity_ids: vec!["wall:a".into()],
+                        point: Some([3.0, 0.0, 1.5]),
+                        storey_id: Some("storey:1".into()),
+                    },
+                    body: "Problem detected".into(),
+                    author: "standards-bot".into(),
+                    actor_type: ActorType::Pipeline,
+                    suggested_intent: None,
+                    suggested_fix_label: None,
+                }],
+            )
+            .unwrap();
+
+        let threads = store.list_threads(&mr.id).unwrap();
+        assert_eq!(threads.len(), 2);
+
+        // Re-sync with empty bot threads -> bot thread auto-resolved, human untouched.
+        store.sync_bot_threads(&mr.id, &[]).unwrap();
+        let threads_after = store.list_threads(&mr.id).unwrap();
+        assert_eq!(threads_after.len(), 2);
+        let h_after = threads_after.iter().find(|t| t.id == human.id).unwrap();
+        assert_eq!(h_after.status, ThreadStatus::Open);
+        let b_after = threads_after
+            .iter()
+            .find(|t| t.bot_key.as_deref() == Some("ciStandard:TEST:wall:a"))
+            .unwrap();
+        assert_eq!(b_after.status, ThreadStatus::Resolved);
+    }
+}

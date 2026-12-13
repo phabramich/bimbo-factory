@@ -1,0 +1,1598 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bimbo_engine::{canonical_json_bytes, sha256_hex};
+use bimbo_schema::{validate_entity_id, validate_model, BimboModel, Entity, EntityId};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::diff::{canonical_entity_hash, canonical_tree_hash};
+use crate::error::VcsError;
+use crate::model::{
+    ActorType, BranchRecord, CommitRecord, GateResult, GateRunRecord, GateStatus,
+    MergeRequestRecord, MergeRequestStatus, NewBotThread, RepoRecord, RepoSummary, ReviewAnchor,
+    ReviewComment, ReviewSeverity, ReviewSource, ReviewThreadRecord, StandardsConfig, ThreadStatus,
+};
+
+const SCHEMA_VERSION: i32 = 1;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS repo (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  default_branch TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS entity_blob (
+  sha256 TEXT PRIMARY KEY,
+  entity_type TEXT NOT NULL,
+  data_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS commit_obj (
+  hash TEXT PRIMARY KEY,
+  repo_id TEXT NOT NULL REFERENCES repo(id) ON DELETE CASCADE,
+  parents_json TEXT NOT NULL,
+  tree_hash TEXT NOT NULL,
+  tree_json TEXT NOT NULL,
+  roots_json TEXT NOT NULL,
+  format TEXT NOT NULL,
+  version TEXT NOT NULL,
+  author TEXT NOT NULL,
+  actor_type TEXT NOT NULL,
+  message TEXT NOT NULL,
+  intent_summary TEXT,
+  entity_count INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_commit_repo_created ON commit_obj(repo_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS branch (
+  repo_id TEXT NOT NULL REFERENCES repo(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  head_commit TEXT NOT NULL REFERENCES commit_obj(hash),
+  workspace_doc_id TEXT NOT NULL UNIQUE,
+  protected INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (repo_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS repo_standards (
+  repo_id TEXT PRIMARY KEY REFERENCES repo(id) ON DELETE CASCADE,
+  config_json TEXT NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS merge_request (
+  id TEXT PRIMARY KEY,
+  repo_id TEXT NOT NULL REFERENCES repo(id) ON DELETE CASCADE,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  source_branch TEXT NOT NULL,
+  target_branch TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  head_commit TEXT NOT NULL,
+  status TEXT NOT NULL,
+  author TEXT NOT NULL,
+  merge_commit TEXT,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  UNIQUE(repo_id, number)
+);
+CREATE INDEX IF NOT EXISTS idx_mr_repo_status ON merge_request(repo_id, status, number DESC);
+
+CREATE TABLE IF NOT EXISTS gate_run (
+  id TEXT PRIMARY KEY,
+  mr_id TEXT NOT NULL REFERENCES merge_request(id) ON DELETE CASCADE,
+  base_commit TEXT NOT NULL,
+  head_commit TEXT NOT NULL,
+  overall_status TEXT NOT NULL,
+  gates_json TEXT NOT NULL,
+  tep_diff_json TEXT NOT NULL,
+  delta_clashes_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gate_mr_created ON gate_run(mr_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS review_thread (
+  id TEXT PRIMARY KEY,
+  mr_id TEXT NOT NULL REFERENCES merge_request(id) ON DELETE CASCADE,
+  source TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  status TEXT NOT NULL,
+  title TEXT NOT NULL,
+  rule_code TEXT,
+  bot_key TEXT,
+  anchor_json TEXT NOT NULL,
+  suggested_intent_json TEXT,
+  suggested_fix_label TEXT,
+  applied_commit TEXT,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thread_mr ON review_thread(mr_id, created_at_ms ASC);
+
+CREATE TABLE IF NOT EXISTS review_comment (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES review_thread(id) ON DELETE CASCADE,
+  author TEXT NOT NULL,
+  actor_type TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comment_thread ON review_comment(thread_id, created_at_ms ASC);
+"#;
+
+pub fn now_ms() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(dur) => i64::try_from(dur.as_millis()).unwrap_or(i64::MAX),
+        Err(_) => 0,
+    }
+}
+
+pub fn validate_slug(slug: &str) -> Result<String, VcsError> {
+    let trimmed = slug.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(VcsError::InvalidArgument(
+            "repo slug must be 1..=64 ASCII characters".to_owned(),
+        ));
+    }
+    let valid = trimmed.bytes().enumerate().all(|(i, b)| match b {
+        b'a'..=b'z' | b'0'..=b'9' => true,
+        b'-' | b'_' => i > 0,
+        _ => false,
+    });
+    if !valid {
+        return Err(VcsError::InvalidArgument(format!(
+            "invalid repo slug '{trimmed}': expected lowercase [a-z0-9][a-z0-9_-]*"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_branch_name(name: &str) -> Result<String, VcsError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return Err(VcsError::InvalidArgument(
+            "branch name must be 1..=96 characters".to_owned(),
+        ));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains("//")
+        || trimmed.contains("..")
+    {
+        return Err(VcsError::InvalidArgument(format!(
+            "invalid branch name '{trimmed}'"
+        )));
+    }
+    let valid = trimmed.bytes().all(|b| {
+        matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'/' | b'.'
+        )
+    });
+    if !valid {
+        return Err(VcsError::InvalidArgument(format!(
+            "invalid branch name '{trimmed}': allowed [A-Za-z0-9._/-]"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn workspace_doc_id(repo_slug: &str, branch_name: &str) -> String {
+    let mut sanitized = String::with_capacity(branch_name.len());
+    for ch in branch_name.chars() {
+        match ch {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | ':' | '_' | '-' => sanitized.push(ch),
+            '/' => sanitized.push_str("__"),
+            _ => sanitized.push('_'),
+        }
+    }
+    let candidate = format!("ws:{repo_slug}:{sanitized}");
+    if candidate.len() <= 128 && validate_entity_id(&candidate) {
+        return candidate;
+    }
+    let digest = sha256_hex(format!("{repo_slug}:{branch_name}").as_bytes());
+    let short_hash = &digest[..12];
+    let prefix = format!("ws:{repo_slug}:");
+    let max_body = 128usize.saturating_sub(prefix.len() + 1 + short_hash.len());
+    let truncated: String = sanitized.chars().take(max_body).collect();
+    format!("{prefix}{truncated}-{short_hash}")
+}
+
+pub struct VcsStore {
+    conn: Connection,
+}
+
+impl VcsStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, VcsError> {
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| VcsError::Storage(e.to_string()))?;
+            }
+        }
+        let conn = Connection::open(path_ref)?;
+        Self::init_connection(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, VcsError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_connection(conn)
+    }
+
+    fn init_connection(conn: Connection) -> Result<Self, VcsError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+
+        let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if user_version != 0 && user_version != SCHEMA_VERSION {
+            return Err(VcsError::Storage(format!(
+                "unsupported VCS SQLite schema version: {user_version}"
+            )));
+        }
+
+        conn.execute_batch(SCHEMA_SQL)?;
+        if user_version == 0 {
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        }
+
+        Ok(Self { conn })
+    }
+
+    pub fn list_repos(&self) -> Result<Vec<RepoSummary>, VcsError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.slug, r.name, r.description, r.default_branch, r.created_at_ms, r.updated_at_ms,
+                    (SELECT COUNT(*) FROM branch b WHERE b.repo_id = r.id),
+                    (SELECT COUNT(*) FROM commit_obj c WHERE c.repo_id = r.id),
+                    (SELECT COUNT(*) FROM merge_request m WHERE m.repo_id = r.id AND m.status = 'open')
+             FROM repo r
+             ORDER BY r.created_at_ms DESC, r.slug ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RepoSummary {
+                id: row.get(0)?,
+                slug: row.get(1)?,
+                name: row.get(2)?,
+                description: row.get(3)?,
+                default_branch: row.get(4)?,
+                branch_count: usize::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                commit_count: usize::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                open_mr_count: usize::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
+                created_at_ms: row.get(5)?,
+                updated_at_ms: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_repo_by_slug(&self, slug: &str) -> Result<RepoRecord, VcsError> {
+        let record: Option<RepoRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, slug, name, description, default_branch, created_at_ms, updated_at_ms
+                 FROM repo WHERE slug = ?1",
+                params![slug],
+                |row| {
+                    Ok(RepoRecord {
+                        id: row.get(0)?,
+                        slug: row.get(1)?,
+                        name: row.get(2)?,
+                        description: row.get(3)?,
+                        default_branch: row.get(4)?,
+                        created_at_ms: row.get(5)?,
+                        updated_at_ms: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        record.ok_or_else(|| VcsError::NotFound(format!("repository '{slug}' not found")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_repo(
+        &mut self,
+        slug: &str,
+        name: &str,
+        description: &str,
+        initial_model: &BimboModel,
+        author: &str,
+        actor_type: ActorType,
+        initial_message: Option<&str>,
+    ) -> Result<(RepoRecord, BranchRecord, CommitRecord), VcsError> {
+        let slug = validate_slug(slug)?;
+        let clean_name = name.trim();
+        if clean_name.is_empty() || clean_name.chars().count() > 256 {
+            return Err(VcsError::InvalidArgument(
+                "repository name must be 1..=256 characters".to_owned(),
+            ));
+        }
+        if let Err(errors) = validate_model(initial_model) {
+            return Err(VcsError::Validation(errors));
+        }
+
+        let exists: Option<i64> = self
+            .conn
+            .query_row("SELECT 1 FROM repo WHERE slug = ?1", params![slug], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if exists.is_some() {
+            return Err(VcsError::AlreadyExists(format!(
+                "repository '{slug}' already exists"
+            )));
+        }
+
+        let ts = now_ms();
+        let repo_id = format!("repo:{}", Uuid::new_v4());
+        let default_branch = "main".to_owned();
+        let ws_doc = workspace_doc_id(&slug, &default_branch);
+        let msg = initial_message
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("Initial commit")
+            .to_owned();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "INSERT INTO repo (id, slug, name, description, default_branch, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![repo_id, slug, clean_name, description.trim(), default_branch, ts, ts],
+        )?;
+
+        let standards_json = serde_json::to_string(&StandardsConfig::default())?;
+        tx.execute(
+            "INSERT INTO repo_standards (repo_id, config_json, updated_at_ms) VALUES (?1, ?2, ?3)",
+            params![repo_id, standards_json, ts],
+        )?;
+
+        let commit = write_commit_in_tx(
+            &tx,
+            &repo_id,
+            Vec::new(),
+            initial_model,
+            author,
+            actor_type,
+            &msg,
+            None,
+            ts,
+        )?;
+
+        tx.execute(
+            "INSERT INTO branch (repo_id, name, head_commit, workspace_doc_id, protected, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+            params![repo_id, default_branch, commit.hash, ws_doc, ts, ts],
+        )?;
+
+        tx.commit()?;
+
+        let repo = RepoRecord {
+            id: repo_id.clone(),
+            slug,
+            name: clean_name.to_owned(),
+            description: description.trim().to_owned(),
+            default_branch: default_branch.clone(),
+            created_at_ms: ts,
+            updated_at_ms: ts,
+        };
+        let branch = BranchRecord {
+            repo_id,
+            name: default_branch,
+            head_commit: commit.hash.clone(),
+            workspace_doc_id: ws_doc,
+            protected: true,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+        };
+        Ok((repo, branch, commit))
+    }
+
+    pub fn delete_repo_by_slug(&mut self, slug: &str) -> Result<Vec<String>, VcsError> {
+        let repo = self.get_repo_by_slug(slug)?;
+        let branches = self.list_branches(&repo.id)?;
+        let ws_ids: Vec<String> = branches.into_iter().map(|b| b.workspace_doc_id).collect();
+        self.conn
+            .execute("DELETE FROM repo WHERE id = ?1", params![repo.id])?;
+        Ok(ws_ids)
+    }
+
+    pub fn get_standards(&self, repo_id: &str) -> Result<StandardsConfig, VcsError> {
+        let json_opt: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT config_json FROM repo_standards WHERE repo_id = ?1",
+                params![repo_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json_opt {
+            Some(raw) => Ok(serde_json::from_str(&raw)?),
+            None => Ok(StandardsConfig::default()),
+        }
+    }
+
+    pub fn put_standards(
+        &mut self,
+        repo_id: &str,
+        config: &StandardsConfig,
+    ) -> Result<StandardsConfig, VcsError> {
+        if !config.min_storey_height_m.is_finite()
+            || !config.max_storey_height_m.is_finite()
+            || !config.min_corridor_width_m.is_finite()
+            || config.min_storey_height_m <= 0.0
+            || config.max_storey_height_m < config.min_storey_height_m
+            || config.min_corridor_width_m <= 0.0
+        {
+            return Err(VcsError::InvalidArgument(
+                "invalid storey height or corridor width bounds in standards".to_owned(),
+            ));
+        }
+        for (func, min_area) in &config.min_area_by_function {
+            if !min_area.is_finite() || *min_area < 0.0 {
+                return Err(VcsError::InvalidArgument(format!(
+                    "invalid minArea for function '{func}'"
+                )));
+            }
+        }
+        let ts = now_ms();
+        let json_str = serde_json::to_string(config)?;
+        self.conn.execute(
+            "INSERT INTO repo_standards (repo_id, config_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(repo_id) DO UPDATE SET config_json = excluded.config_json, updated_at_ms = excluded.updated_at_ms",
+            params![repo_id, json_str, ts],
+        )?;
+        Ok(config.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_model(
+        &mut self,
+        repo_id: &str,
+        parents: Vec<String>,
+        model: &BimboModel,
+        author: &str,
+        actor_type: ActorType,
+        message: &str,
+        intent_summary: Option<&str>,
+    ) -> Result<CommitRecord, VcsError> {
+        if let Err(errors) = validate_model(model) {
+            return Err(VcsError::Validation(errors));
+        }
+        let clean_msg = message.trim();
+        if clean_msg.is_empty() {
+            return Err(VcsError::InvalidArgument(
+                "commit message must not be empty".to_owned(),
+            ));
+        }
+        for parent in &parents {
+            let _ = self.get_commit(repo_id, parent)?;
+        }
+        let ts = now_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let commit = write_commit_in_tx(
+            &tx,
+            repo_id,
+            parents,
+            model,
+            author,
+            actor_type,
+            clean_msg,
+            intent_summary,
+            ts,
+        )?;
+        tx.execute(
+            "UPDATE repo SET updated_at_ms = ?1 WHERE id = ?2",
+            params![ts, repo_id],
+        )?;
+        tx.commit()?;
+        Ok(commit)
+    }
+
+    pub fn get_commit(&self, repo_id: &str, hash: &str) -> Result<CommitRecord, VcsError> {
+        let rec: Option<CommitRecord> = self
+            .conn
+            .query_row(
+                "SELECT hash, repo_id, parents_json, tree_hash, tree_json, roots_json, format, version,
+                        author, actor_type, message, intent_summary, entity_count, created_at_ms
+                 FROM commit_obj WHERE repo_id = ?1 AND hash = ?2",
+                params![repo_id, hash],
+                row_to_commit,
+            )
+            .optional()?;
+        rec.ok_or_else(|| VcsError::NotFound(format!("commit '{hash}' not found")))
+    }
+
+    pub fn list_commits(
+        &self,
+        repo_id: &str,
+        head_hash: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CommitRecord>, VcsError> {
+        let clamped = limit.clamp(1, 500);
+        if let Some(start) = head_hash {
+            let mut visited = BTreeSet::new();
+            let mut commits = Vec::new();
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back(start.to_owned());
+            while let Some(hash) = queue.pop_front() {
+                if !visited.insert(hash.clone()) {
+                    continue;
+                }
+                let commit = self.get_commit(repo_id, &hash)?;
+                for p in &commit.parents {
+                    if !visited.contains(p) {
+                        queue.push_back(p.clone());
+                    }
+                }
+                commits.push(commit);
+                if commits.len() >= clamped {
+                    break;
+                }
+            }
+            commits.sort_by(|a, b| {
+                b.created_at_ms
+                    .cmp(&a.created_at_ms)
+                    .then_with(|| a.hash.cmp(&b.hash))
+            });
+            return Ok(commits);
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT hash, repo_id, parents_json, tree_hash, tree_json, roots_json, format, version,
+                    author, actor_type, message, intent_summary, entity_count, created_at_ms
+             FROM commit_obj
+             WHERE repo_id = ?1
+             ORDER BY created_at_ms DESC, hash ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![repo_id, i64::try_from(clamped).unwrap_or(500)],
+            row_to_commit,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn load_model(&self, repo_id: &str, commit_hash: &str) -> Result<BimboModel, VcsError> {
+        let commit = self.get_commit(repo_id, commit_hash)?;
+        let mut entities = BTreeMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT data_json FROM entity_blob WHERE sha256 = ?1")?;
+        for (entity_id, blob_hash) in &commit.tree {
+            let json_str: Option<String> = stmt
+                .query_row(params![blob_hash], |row| row.get(0))
+                .optional()?;
+            let raw = json_str.ok_or_else(|| {
+                VcsError::Storage(format!(
+                    "missing entity blob '{blob_hash}' for '{entity_id}'"
+                ))
+            })?;
+            let entity: Entity = serde_json::from_str(&raw)?;
+            entities.insert(entity_id.clone(), Arc::new(entity));
+        }
+        Ok(BimboModel {
+            format: commit.format,
+            version: commit.version,
+            revision: 0,
+            roots: commit.roots,
+            entities,
+        })
+    }
+
+    pub fn list_branches(&self, repo_id: &str) -> Result<Vec<BranchRecord>, VcsError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT repo_id, name, head_commit, workspace_doc_id, protected, created_at_ms, updated_at_ms
+             FROM branch
+             WHERE repo_id = ?1
+             ORDER BY protected DESC, name ASC",
+        )?;
+        let rows = stmt.query_map(params![repo_id], row_to_branch)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_branch(&self, repo_id: &str, name: &str) -> Result<BranchRecord, VcsError> {
+        let rec: Option<BranchRecord> = self
+            .conn
+            .query_row(
+                "SELECT repo_id, name, head_commit, workspace_doc_id, protected, created_at_ms, updated_at_ms
+                 FROM branch WHERE repo_id = ?1 AND name = ?2",
+                params![repo_id, name],
+                row_to_branch,
+            )
+            .optional()?;
+        rec.ok_or_else(|| VcsError::NotFound(format!("branch '{name}' not found")))
+    }
+
+    pub fn create_branch(
+        &mut self,
+        repo: &RepoRecord,
+        name: &str,
+        from_ref: Option<&str>,
+    ) -> Result<BranchRecord, VcsError> {
+        let branch_name = validate_branch_name(name)?;
+        if self.get_branch(&repo.id, &branch_name).is_ok() {
+            return Err(VcsError::AlreadyExists(format!(
+                "branch '{branch_name}' already exists"
+            )));
+        }
+        let target_ref = from_ref.unwrap_or(&repo.default_branch);
+        let head_commit = self.resolve_ref(&repo.id, target_ref)?;
+        let ws_doc = workspace_doc_id(&repo.slug, &branch_name);
+        let ts = now_ms();
+        self.conn.execute(
+            "INSERT INTO branch (repo_id, name, head_commit, workspace_doc_id, protected, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+            params![repo.id, branch_name, head_commit, ws_doc, ts, ts],
+        )?;
+        self.conn.execute(
+            "UPDATE repo SET updated_at_ms = ?1 WHERE id = ?2",
+            params![ts, repo.id],
+        )?;
+        Ok(BranchRecord {
+            repo_id: repo.id.clone(),
+            name: branch_name,
+            head_commit,
+            workspace_doc_id: ws_doc,
+            protected: false,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+        })
+    }
+
+    pub fn update_branch_head(
+        &mut self,
+        repo_id: &str,
+        branch_name: &str,
+        new_head: &str,
+    ) -> Result<BranchRecord, VcsError> {
+        let _ = self.get_commit(repo_id, new_head)?;
+        let ts = now_ms();
+        let affected = self.conn.execute(
+            "UPDATE branch SET head_commit = ?1, updated_at_ms = ?2 WHERE repo_id = ?3 AND name = ?4",
+            params![new_head, ts, repo_id, branch_name],
+        )?;
+        if affected == 0 {
+            return Err(VcsError::NotFound(format!(
+                "branch '{branch_name}' not found"
+            )));
+        }
+        self.conn.execute(
+            "UPDATE repo SET updated_at_ms = ?1 WHERE id = ?2",
+            params![ts, repo_id],
+        )?;
+        self.get_branch(repo_id, branch_name)
+    }
+
+    pub fn resolve_ref(&self, repo_id: &str, reference: &str) -> Result<String, VcsError> {
+        let trimmed = reference.trim();
+        if trimmed.is_empty() {
+            return Err(VcsError::InvalidArgument(
+                "ref must not be empty".to_owned(),
+            ));
+        }
+        if let Ok(branch) = self.get_branch(repo_id, trimmed) {
+            return Ok(branch.head_commit);
+        }
+        if let Ok(commit) = self.get_commit(repo_id, trimmed) {
+            return Ok(commit.hash);
+        }
+        // Prefix lookup on commit hash (e.g. 8-char short hash).
+        if trimmed.len() >= 6 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT hash FROM commit_obj WHERE repo_id = ?1 AND hash LIKE ?2 LIMIT 2",
+            )?;
+            let pattern = format!("{trimmed}%");
+            let matches: Vec<String> = stmt
+                .query_map(params![repo_id, pattern], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if matches.len() == 1 {
+                return Ok(matches[0].clone());
+            }
+            if matches.len() > 1 {
+                return Err(VcsError::InvalidArgument(format!(
+                    "ambiguous commit prefix '{trimmed}'"
+                )));
+            }
+        }
+        Err(VcsError::NotFound(format!(
+            "ref '{trimmed}' not found in repository"
+        )))
+    }
+
+    pub fn create_mr(
+        &mut self,
+        repo_id: &str,
+        title: &str,
+        description: &str,
+        source_branch: &str,
+        target_branch: &str,
+        author: &str,
+    ) -> Result<MergeRequestRecord, VcsError> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err(VcsError::InvalidArgument(
+                "MR title must not be empty".to_owned(),
+            ));
+        }
+        if source_branch == target_branch {
+            return Err(VcsError::InvalidArgument(
+                "source and target branches must be different".to_owned(),
+            ));
+        }
+        let source = self.get_branch(repo_id, source_branch)?;
+        let target = self.get_branch(repo_id, target_branch)?;
+        let ts = now_ms();
+
+        let next_num: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM merge_request WHERE repo_id = ?1",
+            params![repo_id],
+            |row| row.get(0),
+        )?;
+        let mr_id = format!("mr:{}", Uuid::new_v4());
+        let clean_author = normalize_author(author);
+
+        self.conn.execute(
+            "INSERT INTO merge_request (
+               id, repo_id, number, title, description, source_branch, target_branch,
+               base_commit, head_commit, status, author, merge_commit, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10, NULL, ?11, ?12)",
+            params![
+                mr_id,
+                repo_id,
+                next_num,
+                clean_title,
+                description.trim(),
+                source.name,
+                target.name,
+                target.head_commit,
+                source.head_commit,
+                clean_author,
+                ts,
+                ts
+            ],
+        )?;
+        self.get_mr_by_number(repo_id, u64::try_from(next_num).unwrap_or(1))
+    }
+
+    pub fn list_mrs(&self, repo_id: &str) -> Result<Vec<MergeRequestRecord>, VcsError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, repo_id, number, title, description, source_branch, target_branch,
+                    base_commit, head_commit, status, author, merge_commit, created_at_ms, updated_at_ms
+             FROM merge_request
+             WHERE repo_id = ?1
+             ORDER BY number DESC",
+        )?;
+        let rows = stmt.query_map(params![repo_id], row_to_mr)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_open_mrs_for_branch(
+        &self,
+        repo_id: &str,
+        branch_name: &str,
+    ) -> Result<Vec<MergeRequestRecord>, VcsError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, repo_id, number, title, description, source_branch, target_branch,
+                    base_commit, head_commit, status, author, merge_commit, created_at_ms, updated_at_ms
+             FROM merge_request
+             WHERE repo_id = ?1 AND status = 'open' AND (source_branch = ?2 OR target_branch = ?2)
+             ORDER BY number DESC",
+        )?;
+        let rows = stmt.query_map(params![repo_id, branch_name], row_to_mr)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_mr_by_number(
+        &self,
+        repo_id: &str,
+        number: u64,
+    ) -> Result<MergeRequestRecord, VcsError> {
+        let num_i64 = i64::try_from(number)
+            .map_err(|_| VcsError::InvalidArgument("MR number out of range".to_owned()))?;
+        let rec: Option<MergeRequestRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, repo_id, number, title, description, source_branch, target_branch,
+                        base_commit, head_commit, status, author, merge_commit, created_at_ms, updated_at_ms
+                 FROM merge_request WHERE repo_id = ?1 AND number = ?2",
+                params![repo_id, num_i64],
+                row_to_mr,
+            )
+            .optional()?;
+        rec.ok_or_else(|| VcsError::NotFound(format!("MR !{number} not found")))
+    }
+
+    pub fn sync_mr_refs(
+        &mut self,
+        repo_id: &str,
+        mr_id: &str,
+        base_commit: &str,
+        head_commit: &str,
+    ) -> Result<MergeRequestRecord, VcsError> {
+        let ts = now_ms();
+        self.conn.execute(
+            "UPDATE merge_request SET base_commit = ?1, head_commit = ?2, updated_at_ms = ?3
+             WHERE repo_id = ?4 AND id = ?5",
+            params![base_commit, head_commit, ts, repo_id, mr_id],
+        )?;
+        let rec: Option<MergeRequestRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, repo_id, number, title, description, source_branch, target_branch,
+                        base_commit, head_commit, status, author, merge_commit, created_at_ms, updated_at_ms
+                 FROM merge_request WHERE id = ?1",
+                params![mr_id],
+                row_to_mr,
+            )
+            .optional()?;
+        rec.ok_or_else(|| VcsError::NotFound(format!("MR '{mr_id}' not found")))
+    }
+
+    pub fn mark_mr_merged(
+        &mut self,
+        repo_id: &str,
+        mr_id: &str,
+        merge_commit: &str,
+    ) -> Result<MergeRequestRecord, VcsError> {
+        let ts = now_ms();
+        self.conn.execute(
+            "UPDATE merge_request
+             SET status = 'merged', merge_commit = ?1, updated_at_ms = ?2
+             WHERE repo_id = ?3 AND id = ?4",
+            params![merge_commit, ts, repo_id, mr_id],
+        )?;
+        let rec: Option<MergeRequestRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, repo_id, number, title, description, source_branch, target_branch,
+                        base_commit, head_commit, status, author, merge_commit, created_at_ms, updated_at_ms
+                 FROM merge_request WHERE id = ?1",
+                params![mr_id],
+                row_to_mr,
+            )
+            .optional()?;
+        rec.ok_or_else(|| VcsError::NotFound(format!("MR '{mr_id}' not found")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_gate_run(
+        &mut self,
+        mr_id: &str,
+        base_commit: &str,
+        head_commit: &str,
+        overall_status: GateStatus,
+        gates: &[GateResult],
+        tep_diff: &Value,
+        delta_clashes: &Value,
+    ) -> Result<GateRunRecord, VcsError> {
+        let id = format!("gate:{}", Uuid::new_v4());
+        let ts = now_ms();
+        let gates_json = serde_json::to_string(gates)?;
+        let tep_json = serde_json::to_string(tep_diff)?;
+        let clashes_json = serde_json::to_string(delta_clashes)?;
+
+        self.conn.execute(
+            "INSERT INTO gate_run (
+               id, mr_id, base_commit, head_commit, overall_status,
+               gates_json, tep_diff_json, delta_clashes_json, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                mr_id,
+                base_commit,
+                head_commit,
+                overall_status.as_str(),
+                gates_json,
+                tep_json,
+                clashes_json,
+                ts
+            ],
+        )?;
+
+        Ok(GateRunRecord {
+            id,
+            mr_id: mr_id.to_owned(),
+            base_commit: base_commit.to_owned(),
+            head_commit: head_commit.to_owned(),
+            overall_status,
+            gates: gates.to_vec(),
+            tep_diff: tep_diff.clone(),
+            delta_clashes: delta_clashes.clone(),
+            created_at_ms: ts,
+        })
+    }
+
+    pub fn latest_gate_run(&self, mr_id: &str) -> Result<Option<GateRunRecord>, VcsError> {
+        let rec: Option<GateRunRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, mr_id, base_commit, head_commit, overall_status,
+                        gates_json, tep_diff_json, delta_clashes_json, created_at_ms
+                 FROM gate_run
+                 WHERE mr_id = ?1
+                 ORDER BY created_at_ms DESC, rowid DESC
+                 LIMIT 1",
+                params![mr_id],
+                row_to_gate_run,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn list_threads(&self, mr_id: &str) -> Result<Vec<ReviewThreadRecord>, VcsError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, mr_id, source, severity, status, title, rule_code, bot_key,
+                    anchor_json, suggested_intent_json, suggested_fix_label, applied_commit,
+                    created_at_ms, updated_at_ms
+             FROM review_thread
+             WHERE mr_id = ?1
+             ORDER BY
+               CASE status WHEN 'open' THEN 0 ELSE 1 END,
+               CASE severity WHEN 'blocker' THEN 0 WHEN 'warning' THEN 1 WHEN 'suggestion' THEN 2 ELSE 3 END,
+               created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![mr_id], |row| {
+            let source_str: String = row.get(2)?;
+            let severity_str: String = row.get(3)?;
+            let status_str: String = row.get(4)?;
+            let anchor_raw: String = row.get(8)?;
+            let intent_raw: Option<String> = row.get(9)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                source_str,
+                severity_str,
+                status_str,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                anchor_raw,
+                intent_raw,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, i64>(12)?,
+                row.get::<_, i64>(13)?,
+            ))
+        })?;
+
+        let mut threads = Vec::new();
+        for row in rows {
+            let (
+                id,
+                mr_id,
+                source_str,
+                severity_str,
+                status_str,
+                title,
+                rule_code,
+                bot_key,
+                anchor_raw,
+                intent_raw,
+                suggested_fix_label,
+                applied_commit,
+                created_at_ms,
+                updated_at_ms,
+            ) = row?;
+            let source = ReviewSource::parse(&source_str).ok_or_else(|| {
+                VcsError::Storage(format!("invalid review source '{source_str}'"))
+            })?;
+            let severity = ReviewSeverity::parse(&severity_str).ok_or_else(|| {
+                VcsError::Storage(format!("invalid review severity '{severity_str}'"))
+            })?;
+            let status = ThreadStatus::parse(&status_str).ok_or_else(|| {
+                VcsError::Storage(format!("invalid thread status '{status_str}'"))
+            })?;
+            let anchor: ReviewAnchor = serde_json::from_str(&anchor_raw)?;
+            let suggested_intent = intent_raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            let comments = self.list_comments(&id)?;
+            threads.push(ReviewThreadRecord {
+                id,
+                mr_id,
+                source,
+                severity,
+                status,
+                title,
+                rule_code,
+                bot_key,
+                anchor,
+                suggested_intent,
+                suggested_fix_label,
+                applied_commit,
+                comments,
+                created_at_ms,
+                updated_at_ms,
+            });
+        }
+        Ok(threads)
+    }
+
+    pub fn get_thread(&self, mr_id: &str, thread_id: &str) -> Result<ReviewThreadRecord, VcsError> {
+        self.list_threads(mr_id)?
+            .into_iter()
+            .find(|t| t.id == thread_id)
+            .ok_or_else(|| VcsError::NotFound(format!("review thread '{thread_id}' not found")))
+    }
+
+    fn list_comments(&self, thread_id: &str) -> Result<Vec<ReviewComment>, VcsError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, thread_id, author, actor_type, body, created_at_ms
+             FROM review_comment
+             WHERE thread_id = ?1
+             ORDER BY created_at_ms ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            let actor_raw: String = row.get(3)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                actor_raw,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, tid, author, actor_raw, body, created_at_ms) = row?;
+            let actor_type = ActorType::parse(&actor_raw).unwrap_or(ActorType::Human);
+            out.push(ReviewComment {
+                id,
+                thread_id: tid,
+                author,
+                actor_type,
+                body,
+                created_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread(
+        &mut self,
+        mr_id: &str,
+        source: ReviewSource,
+        severity: ReviewSeverity,
+        title: &str,
+        rule_code: Option<&str>,
+        anchor: &ReviewAnchor,
+        author: &str,
+        actor_type: ActorType,
+        body: &str,
+        suggested_intent: Option<&Value>,
+        suggested_fix_label: Option<&str>,
+    ) -> Result<ReviewThreadRecord, VcsError> {
+        let clean_title = title.trim();
+        let clean_body = body.trim();
+        if clean_title.is_empty() || clean_body.is_empty() {
+            return Err(VcsError::InvalidArgument(
+                "thread title and comment body must not be empty".to_owned(),
+            ));
+        }
+        let ts = now_ms();
+        let thread_id = format!("thread:{}", Uuid::new_v4());
+        let comment_id = format!("cmt:{}", Uuid::new_v4());
+        let anchor_json = serde_json::to_string(anchor)?;
+        let intent_json = suggested_intent.map(serde_json::to_string).transpose()?;
+        let clean_author = normalize_author(author);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO review_thread (
+               id, mr_id, source, severity, status, title, rule_code, bot_key,
+               anchor_json, suggested_intent_json, suggested_fix_label, applied_commit,
+               created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, NULL, ?7, ?8, ?9, NULL, ?10, ?11)",
+            params![
+                thread_id,
+                mr_id,
+                source.as_str(),
+                severity.as_str(),
+                clean_title,
+                rule_code,
+                anchor_json,
+                intent_json,
+                suggested_fix_label,
+                ts,
+                ts
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO review_comment (id, thread_id, author, actor_type, body, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                comment_id,
+                thread_id,
+                clean_author,
+                actor_type.as_str(),
+                clean_body,
+                ts
+            ],
+        )?;
+        tx.commit()?;
+
+        self.get_thread(mr_id, &thread_id)
+    }
+
+    pub fn add_comment(
+        &mut self,
+        mr_id: &str,
+        thread_id: &str,
+        author: &str,
+        actor_type: ActorType,
+        body: &str,
+    ) -> Result<ReviewThreadRecord, VcsError> {
+        let clean_body = body.trim();
+        if clean_body.is_empty() {
+            return Err(VcsError::InvalidArgument(
+                "comment body must not be empty".to_owned(),
+            ));
+        }
+        let _ = self.get_thread(mr_id, thread_id)?;
+        let ts = now_ms();
+        let comment_id = format!("cmt:{}", Uuid::new_v4());
+        let clean_author = normalize_author(author);
+
+        self.conn.execute(
+            "INSERT INTO review_comment (id, thread_id, author, actor_type, body, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                comment_id,
+                thread_id,
+                clean_author,
+                actor_type.as_str(),
+                clean_body,
+                ts
+            ],
+        )?;
+        self.conn.execute(
+            "UPDATE review_thread SET updated_at_ms = ?1 WHERE id = ?2",
+            params![ts, thread_id],
+        )?;
+        self.get_thread(mr_id, thread_id)
+    }
+
+    pub fn set_thread_status(
+        &mut self,
+        mr_id: &str,
+        thread_id: &str,
+        status: ThreadStatus,
+    ) -> Result<ReviewThreadRecord, VcsError> {
+        let ts = now_ms();
+        let affected = self.conn.execute(
+            "UPDATE review_thread SET status = ?1, updated_at_ms = ?2 WHERE id = ?3 AND mr_id = ?4",
+            params![status.as_str(), ts, thread_id, mr_id],
+        )?;
+        if affected == 0 {
+            return Err(VcsError::NotFound(format!(
+                "review thread '{thread_id}' not found"
+            )));
+        }
+        self.get_thread(mr_id, thread_id)
+    }
+
+    pub fn mark_thread_fix_applied(
+        &mut self,
+        mr_id: &str,
+        thread_id: &str,
+        commit_hash: &str,
+        actor: &str,
+    ) -> Result<ReviewThreadRecord, VcsError> {
+        let ts = now_ms();
+        let affected = self.conn.execute(
+            "UPDATE review_thread SET applied_commit = ?1, status = 'resolved', updated_at_ms = ?2
+             WHERE id = ?3 AND mr_id = ?4",
+            params![commit_hash, ts, thread_id, mr_id],
+        )?;
+        if affected == 0 {
+            return Err(VcsError::NotFound(format!(
+                "review thread '{thread_id}' not found"
+            )));
+        }
+        let short = &commit_hash[..commit_hash.len().min(8)];
+        let comment_id = format!("cmt:{}", Uuid::new_v4());
+        self.conn.execute(
+            "INSERT INTO review_comment (id, thread_id, author, actor_type, body, created_at_ms)
+             VALUES (?1, ?2, ?3, 'pipeline', ?4, ?5)",
+            params![
+                comment_id,
+                thread_id,
+                normalize_author(actor),
+                format!("Предложенный фикс применён и закоммичен в ветку (`{short}`)."),
+                ts
+            ],
+        )?;
+        self.get_thread(mr_id, thread_id)
+    }
+
+    pub fn sync_bot_threads(
+        &mut self,
+        mr_id: &str,
+        bot_threads: &[NewBotThread],
+    ) -> Result<(), VcsError> {
+        let ts = now_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing: Vec<(String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, bot_key, status FROM review_thread WHERE mr_id = ?1 AND bot_key IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![mr_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut existing_by_key: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for (id, key, status) in existing {
+            existing_by_key.insert(key, (id, status));
+        }
+
+        let mut active_keys = BTreeSet::new();
+        for spec in bot_threads {
+            active_keys.insert(spec.bot_key.clone());
+            let anchor_json = serde_json::to_string(&spec.anchor)?;
+            let intent_json = spec
+                .suggested_intent
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            if let Some((thread_id, prev_status)) = existing_by_key.get(&spec.bot_key) {
+                tx.execute(
+                    "UPDATE review_thread
+                     SET source = ?1, severity = ?2, status = 'open', title = ?3, rule_code = ?4,
+                         anchor_json = ?5, suggested_intent_json = ?6, suggested_fix_label = ?7,
+                         applied_commit = NULL, updated_at_ms = ?8
+                     WHERE id = ?9",
+                    params![
+                        spec.source.as_str(),
+                        spec.severity.as_str(),
+                        spec.title,
+                        spec.rule_code,
+                        anchor_json,
+                        intent_json,
+                        spec.suggested_fix_label,
+                        ts,
+                        thread_id
+                    ],
+                )?;
+                let first_comment: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT id, body FROM review_comment WHERE thread_id = ?1 ORDER BY created_at_ms ASC, rowid ASC LIMIT 1",
+                        params![thread_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((cid, prev_body)) = first_comment {
+                    if prev_body != spec.body || prev_status == "resolved" {
+                        tx.execute(
+                            "UPDATE review_comment SET body = ?1 WHERE id = ?2",
+                            params![spec.body, cid],
+                        )?;
+                    }
+                }
+            } else {
+                let thread_id = format!("thread:{}", Uuid::new_v4());
+                let comment_id = format!("cmt:{}", Uuid::new_v4());
+                tx.execute(
+                    "INSERT INTO review_thread (
+                       id, mr_id, source, severity, status, title, rule_code, bot_key,
+                       anchor_json, suggested_intent_json, suggested_fix_label, applied_commit,
+                       created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12)",
+                    params![
+                        thread_id,
+                        mr_id,
+                        spec.source.as_str(),
+                        spec.severity.as_str(),
+                        spec.title,
+                        spec.rule_code,
+                        spec.bot_key,
+                        anchor_json,
+                        intent_json,
+                        spec.suggested_fix_label,
+                        ts,
+                        ts
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO review_comment (id, thread_id, author, actor_type, body, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        comment_id,
+                        thread_id,
+                        normalize_author(&spec.author),
+                        spec.actor_type.as_str(),
+                        spec.body,
+                        ts
+                    ],
+                )?;
+            }
+        }
+
+        for (key, (thread_id, prev_status)) in existing_by_key {
+            if !active_keys.contains(&key) && prev_status != "resolved" {
+                tx.execute(
+                    "UPDATE review_thread SET status = 'resolved', updated_at_ms = ?1 WHERE id = ?2",
+                    params![ts, thread_id],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn normalize_author(author: &str) -> String {
+    let trimmed = author.trim();
+    if trimmed.is_empty() {
+        "engineer".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_commit_in_tx(
+    tx: &Transaction<'_>,
+    repo_id: &str,
+    parents: Vec<String>,
+    model: &BimboModel,
+    author: &str,
+    actor_type: ActorType,
+    message: &str,
+    intent_summary: Option<&str>,
+    created_at_ms: i64,
+) -> Result<CommitRecord, VcsError> {
+    let mut tree = BTreeMap::new();
+    let mut insert_blob = tx.prepare_cached(
+        "INSERT OR IGNORE INTO entity_blob (sha256, entity_type, data_json, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (id, entity) in &model.entities {
+        let (blob_hash, json_str) = canonical_entity_hash(entity)?;
+        let type_str = serde_json::to_value(entity.entity_type())?
+            .as_str()
+            .unwrap_or("Entity")
+            .to_owned();
+        insert_blob.execute(params![blob_hash, type_str, json_str, created_at_ms])?;
+        tree.insert(id.clone(), blob_hash);
+    }
+    drop(insert_blob);
+
+    let tree_hash = canonical_tree_hash(&tree, &model.roots, &model.format, &model.version);
+    let clean_author = normalize_author(author);
+
+    let mut attempt = 0u64;
+    let hash = loop {
+        let preimage = json!({
+            "repoId": repo_id,
+            "parents": parents,
+            "treeHash": tree_hash,
+            "author": clean_author,
+            "actorType": actor_type.as_str(),
+            "message": message,
+            "createdAtMs": created_at_ms,
+            "nonce": attempt,
+        });
+        let candidate = sha256_hex(&canonical_json_bytes(&preimage));
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM commit_obj WHERE hash = ?1",
+                params![candidate],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            break candidate;
+        }
+        attempt = attempt.saturating_add(1);
+    };
+
+    let parents_json = serde_json::to_string(&parents)?;
+    let tree_json = serde_json::to_string(&tree)?;
+    let roots_json = serde_json::to_string(&model.roots)?;
+    let entity_count = model.entities.len();
+
+    tx.execute(
+        "INSERT INTO commit_obj (
+           hash, repo_id, parents_json, tree_hash, tree_json, roots_json, format, version,
+           author, actor_type, message, intent_summary, entity_count, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            hash,
+            repo_id,
+            parents_json,
+            tree_hash,
+            tree_json,
+            roots_json,
+            model.format,
+            model.version,
+            clean_author,
+            actor_type.as_str(),
+            message,
+            intent_summary,
+            i64::try_from(entity_count).unwrap_or(0),
+            created_at_ms
+        ],
+    )?;
+
+    Ok(CommitRecord {
+        hash,
+        repo_id: repo_id.to_owned(),
+        parents,
+        tree_hash,
+        tree,
+        roots: model.roots.clone(),
+        format: model.format.clone(),
+        version: model.version.clone(),
+        author: clean_author,
+        actor_type,
+        message: message.to_owned(),
+        intent_summary: intent_summary.map(ToOwned::to_owned),
+        entity_count,
+        created_at_ms,
+    })
+}
+
+fn row_to_commit(row: &rusqlite::Row<'_>) -> rusqlite::Result<CommitRecord> {
+    let parents_raw: String = row.get(2)?;
+    let tree_raw: String = row.get(4)?;
+    let roots_raw: String = row.get(5)?;
+    let actor_raw: String = row.get(9)?;
+    let entity_count_raw: i64 = row.get(12)?;
+
+    let parents: Vec<String> = serde_json::from_str(&parents_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let tree: BTreeMap<EntityId, String> = serde_json::from_str(&tree_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let roots: Vec<EntityId> = serde_json::from_str(&roots_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    Ok(CommitRecord {
+        hash: row.get(0)?,
+        repo_id: row.get(1)?,
+        parents,
+        tree_hash: row.get(3)?,
+        tree,
+        roots,
+        format: row.get(6)?,
+        version: row.get(7)?,
+        author: row.get(8)?,
+        actor_type: ActorType::parse(&actor_raw).unwrap_or(ActorType::Human),
+        message: row.get(10)?,
+        intent_summary: row.get(11)?,
+        entity_count: usize::try_from(entity_count_raw).unwrap_or(0),
+        created_at_ms: row.get(13)?,
+    })
+}
+
+fn row_to_branch(row: &rusqlite::Row<'_>) -> rusqlite::Result<BranchRecord> {
+    let prot: i64 = row.get(4)?;
+    Ok(BranchRecord {
+        repo_id: row.get(0)?,
+        name: row.get(1)?,
+        head_commit: row.get(2)?,
+        workspace_doc_id: row.get(3)?,
+        protected: prot != 0,
+        created_at_ms: row.get(5)?,
+        updated_at_ms: row.get(6)?,
+    })
+}
+
+fn row_to_mr(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeRequestRecord> {
+    let number_raw: i64 = row.get(2)?;
+    let status_raw: String = row.get(9)?;
+    let status = MergeRequestStatus::parse(&status_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            9,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid MR status '{status_raw}'"),
+            )),
+        )
+    })?;
+    Ok(MergeRequestRecord {
+        id: row.get(0)?,
+        repo_id: row.get(1)?,
+        number: u64::try_from(number_raw).unwrap_or(0),
+        title: row.get(3)?,
+        description: row.get(4)?,
+        source_branch: row.get(5)?,
+        target_branch: row.get(6)?,
+        base_commit: row.get(7)?,
+        head_commit: row.get(8)?,
+        status,
+        author: row.get(10)?,
+        merge_commit: row.get(11)?,
+        created_at_ms: row.get(12)?,
+        updated_at_ms: row.get(13)?,
+    })
+}
+
+fn row_to_gate_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<GateRunRecord> {
+    let status_raw: String = row.get(4)?;
+    let gates_raw: String = row.get(5)?;
+    let tep_raw: String = row.get(6)?;
+    let clashes_raw: String = row.get(7)?;
+    let overall_status = GateStatus::parse(&status_raw).unwrap_or(GateStatus::Fail);
+    let gates: Vec<GateResult> = serde_json::from_str(&gates_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let tep_diff: Value = serde_json::from_str(&tep_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let delta_clashes: Value = serde_json::from_str(&clashes_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    Ok(GateRunRecord {
+        id: row.get(0)?,
+        mr_id: row.get(1)?,
+        base_commit: row.get(2)?,
+        head_commit: row.get(3)?,
+        overall_status,
+        gates,
+        tep_diff,
+        delta_clashes,
+        created_at_ms: row.get(8)?,
+    })
+}

@@ -1,0 +1,499 @@
+//! Layer 3: Unified HTTP + WebSocket server combining `bimbo-server`, Factory VCS/MR APIs,
+//! Studio live 3D viewer, and Factory Web UI.
+
+pub mod demo;
+pub mod error;
+pub mod routes;
+pub mod state;
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use axum::response::Redirect;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bimbo_server::{build_router_with_state, ServerState};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+
+pub use demo::{seed_demo_repo, DemoSeedResult};
+pub use error::{ApiErrorBody, FactoryApiError};
+pub use state::FactoryState;
+
+#[derive(Debug, Error)]
+pub enum FactoryServerError {
+    #[error("failed to bind TCP listener on {addr}: {source}")]
+    Bind {
+        addr: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("server I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FactoryServerConfig {
+    pub web_dir: Option<PathBuf>,
+    pub studio_dir: Option<PathBuf>,
+}
+
+async fn factory_api_not_found() -> (StatusCode, Json<ApiErrorBody>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ApiErrorBody {
+            code: "NOT_FOUND".to_owned(),
+            message: "Factory API endpoint not found".to_owned(),
+            errors: Vec::new(),
+            details: None,
+        }),
+    )
+}
+
+pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) -> Router {
+    let bimbo_state = ServerState::with_ws_hub(Arc::clone(&state.engine), state.ws_hub.clone());
+    let bimbo_router = build_router_with_state(bimbo_state);
+
+    let api_router = Router::new()
+        .route("/factory/api/v1/health", get(routes::health))
+        .route("/factory/api/v1/demo/seed", post(routes::seed_demo))
+        .route(
+            "/factory/api/v1/repos",
+            get(routes::list_repos).post(routes::create_repo),
+        )
+        .route("/factory/api/v1/repos/{slug}", get(routes::get_repo))
+        .route(
+            "/factory/api/v1/repos/{slug}/standards",
+            get(routes::get_standards).put(routes::put_standards),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/branches",
+            get(routes::list_branches).post(routes::create_branch),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/branches/reset",
+            post(routes::reset_branch_workspace),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/branches/intent",
+            post(routes::apply_intent_to_branch),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/commits",
+            get(routes::list_commits).post(routes::create_commit),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/commits/{hash}",
+            get(routes::get_commit),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/commits/{hash}/render-plan",
+            get(routes::get_commit_render_plan),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/commits/{hash}/export.ifc",
+            get(routes::export_commit_ifc),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/commits/{hash}/export.glb",
+            get(routes::export_commit_glb),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/commits/{hash}/quantities",
+            get(routes::get_commit_quantities),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/commits/{hash}/storeys/{storey_id}/svg",
+            get(routes::get_commit_storey_svg),
+        )
+        .route("/factory/api/v1/repos/{slug}/diff", get(routes::diff_refs))
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs",
+            get(routes::list_mrs).post(routes::create_mr),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}",
+            get(routes::get_mr),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/check",
+            post(routes::check_mr),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/threads",
+            post(routes::create_mr_thread),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/threads/{thread_id}/comments",
+            post(routes::add_thread_comment),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/threads/{thread_id}/resolve",
+            post(routes::resolve_mr_thread),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/threads/{thread_id}/apply-fix",
+            post(routes::apply_thread_fix),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/apply-all-fixes",
+            post(routes::apply_all_fixes),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/merge",
+            post(routes::merge_mr),
+        )
+        .route("/factory/api", get(factory_api_not_found))
+        .route("/factory/api/{*path}", get(factory_api_not_found))
+        .with_state(state);
+
+    let mut app = api_router.merge(bimbo_router);
+
+    if let Some(studio_dir) = config.studio_dir.filter(|p| p.exists()) {
+        let studio_assets = studio_dir.join("assets");
+        let studio_pres = studio_dir.join("presentation");
+        app = app
+            .route("/studio", get(|| async { Redirect::permanent("/studio/") }))
+            .nest_service(
+                "/studio/",
+                ServeDir::new(&studio_dir).append_index_html_on_directories(true),
+            );
+        if studio_assets.exists() {
+            app = app.nest_service("/assets", ServeDir::new(studio_assets));
+        }
+        if studio_pres.exists() {
+            app = app.nest_service("/presentation", ServeDir::new(studio_pres));
+        }
+    }
+
+    if let Some(web_dir) = config.web_dir.filter(|p| p.exists()) {
+        let index_file = web_dir.join("index.html");
+        let factory_assets = web_dir.join("factory-assets");
+        if factory_assets.exists() {
+            app = app.nest_service("/factory-assets", ServeDir::new(factory_assets));
+        }
+        app = app.fallback_service(
+            ServeDir::new(&web_dir)
+                .append_index_html_on_directories(true)
+                .fallback(ServeFile::new(index_file)),
+        );
+    }
+
+    app.layer(CorsLayer::permissive())
+}
+
+pub async fn serve_with_shutdown<F>(
+    state: FactoryState,
+    addr: SocketAddr,
+    config: FactoryServerConfig,
+    shutdown: F,
+) -> Result<(), FactoryServerError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|source| FactoryServerError::Bind { addr, source })?;
+    let router = build_factory_router(state, config);
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Method, Request, StatusCode};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn send_json(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let req_builder = Request::builder().method(method).uri(uri);
+        let req = match body {
+            Some(val) => req_builder
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                .unwrap(),
+            None => req_builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024).await.unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    async fn send_raw(app: &Router, uri: &str) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024).await.unwrap();
+        (status, bytes.to_vec())
+    }
+
+    #[tokio::test]
+    async fn full_demo_autofix_merge_and_exports_e2e() {
+        let state = FactoryState::in_memory().unwrap();
+        let app = build_factory_router(state.clone(), FactoryServerConfig::default());
+
+        // 1. Seed demo
+        let (st, seed) = send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(seed["repo"]["slug"], "jk-rechnoy");
+
+        // 2. Check MR #1 initially fails Clashes & Standards
+        let (st, mr1) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mr1["latestGateRun"]["overallStatus"], "fail");
+        assert!(!mr1["mergeCheck"]["canMerge"].as_bool().unwrap());
+        assert_eq!(
+            mr1["deltaClashes"]["newClashes"].as_array().unwrap().len(),
+            1
+        );
+
+        // Merge must be blocked while gates fail
+        let (st, blocked) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/merge",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(blocked["code"], "MERGE_BLOCKED_BY_GATES");
+
+        // 3. Apply all AI auto-fixes -> gates turn clean and merge succeeds
+        let (st, fixed_mr1) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/apply-all-fixes",
+            Some(json!({ "actor": "architect-anna" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_ne!(fixed_mr1["latestGateRun"]["overallStatus"], "fail");
+        assert_eq!(
+            fixed_mr1["deltaClashes"]["newClashes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(fixed_mr1["mergeCheck"]["canMerge"].as_bool().unwrap());
+
+        let (st, merged1) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/merge",
+            Some(json!({ "author": "gip-sergey" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(merged1["detail"]["mr"]["status"], "merged");
+        let merge_hash = merged1["mergeCommit"]["hash"].as_str().unwrap().to_owned();
+
+        // 4. Verify live BimEngine workspace for `main` was synced (contains Storey 3)
+        let main_doc = state.engine.get_snapshot("ws:jk-rechnoy:main").unwrap();
+        assert!(main_doc.entities.contains_key("storey:3"));
+
+        // 5. MR #2 must still merge cleanly on top of updated main!
+        let (st, mr2_after) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/2",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(mr2_after["mergeCheck"]["canMerge"].as_bool().unwrap());
+
+        let (st, merged2) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/2/merge",
+            Some(json!({ "author": "gip-sergey" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(merged2["detail"]["mr"]["status"], "merged");
+
+        // 6. Verify IFC 4.3, GLB, SVG, and BimEngine /api/v1/docs endpoints
+        let (st, ifc_bytes) = send_raw(
+            &app,
+            &format!("/factory/api/v1/repos/jk-rechnoy/commits/{merge_hash}/export.ifc"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let ifc_text = String::from_utf8_lossy(&ifc_bytes);
+        assert!(ifc_text.contains("ISO-10303-21"));
+
+        let (st, glb_bytes) = send_raw(
+            &app,
+            &format!("/factory/api/v1/repos/jk-rechnoy/commits/{merge_hash}/export.glb"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(glb_bytes.starts_with(b"glTF"));
+
+        let (st, svg_bytes) = send_raw(
+            &app,
+            &format!("/factory/api/v1/repos/jk-rechnoy/commits/{merge_hash}/storeys/storey:3/svg"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&svg_bytes).contains("<svg"));
+
+        let (st, docs) = send_json(&app, Method::GET, "/api/v1/docs", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(docs
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "ws:jk-rechnoy:main"));
+    }
+
+    #[tokio::test]
+    async fn three_way_conflict_detection_and_resolution_e2e() {
+        let state = FactoryState::in_memory().unwrap();
+        let app = build_factory_router(state.clone(), FactoryServerConfig::default());
+
+        send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
+
+        // Create two branches from main that both modify space:1_living_sw name differently
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches",
+            Some(json!({ "name": "feat/rename-a", "fromRef": "main" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches",
+            Some(json!({ "name": "feat/rename-b", "fromRef": "main" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches/intent",
+            Some(json!({
+                "branch": "feat/rename-a",
+                "commit": true,
+                "message": "rename A",
+                "intent": { "type": "updateSpace", "id": "space:1_living_sw", "name": "Гостиная А" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches/intent",
+            Some(json!({
+                "branch": "feat/rename-b",
+                "commit": true,
+                "message": "rename B",
+                "intent": { "type": "updateSpace", "id": "space:1_living_sw", "name": "Гостиная Б" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, mr_a) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs",
+            Some(json!({
+                "title": "Rename A",
+                "sourceBranch": "feat/rename-a",
+                "targetBranch": "main"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let num_a = mr_a["mr"]["number"].as_u64().unwrap();
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/factory/api/v1/repos/jk-rechnoy/mrs/{num_a}/merge"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, mr_b) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs",
+            Some(json!({
+                "title": "Rename B",
+                "sourceBranch": "feat/rename-b",
+                "targetBranch": "main"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert!(!mr_b["mergeCheck"]["canMerge"].as_bool().unwrap());
+        assert_eq!(
+            mr_b["mergeCheck"]["conflicts"][0]["entityId"],
+            "space:1_living_sw"
+        );
+        let num_b = mr_b["mr"]["number"].as_u64().unwrap();
+
+        let (st, conflict_err) = send_json(
+            &app,
+            Method::POST,
+            &format!("/factory/api/v1/repos/jk-rechnoy/mrs/{num_b}/merge"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(conflict_err["code"], "MERGE_CONFLICTS");
+
+        let (st, resolved_merge) = send_json(
+            &app,
+            Method::POST,
+            &format!("/factory/api/v1/repos/jk-rechnoy/mrs/{num_b}/merge"),
+            Some(json!({
+                "conflictResolutions": { "space:1_living_sw": "takeTheirs" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(resolved_merge["detail"]["mr"]["status"], "merged");
+        let main_doc = state.engine.get_snapshot("ws:jk-rechnoy:main").unwrap();
+        assert_eq!(main_doc.entities["space:1_living_sw"].name(), "Гостиная Б");
+    }
+}

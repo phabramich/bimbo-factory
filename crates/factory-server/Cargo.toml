@@ -1,0 +1,30 @@
+[package]
+name = "factory-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bimbo-schema.workspace = true
+bimbo-engine.workspace = true
+bimbo-intents.workspace = true
+bimbo-render-plan.workspace = true
+bimbo-server.workspace = true
+factory-vcs.workspace = true
+factory-gates.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+tempfile.workspace = true
