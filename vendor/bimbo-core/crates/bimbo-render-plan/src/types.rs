@@ -70,6 +70,7 @@ pub struct InstanceMeshRef {
     pub entity_id: EntityId,
     pub sha256: String,
     pub format: String,
+    /// Column-major asset-to-world matrix, including GLB Y-up to BIM Z-up.
     pub transform: [f64; 16],
     pub mirrored: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

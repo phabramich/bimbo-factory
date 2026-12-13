@@ -773,6 +773,7 @@ To keep JSON documents small and LLM contexts clean:
   - SQLite table `assets(sha256 TEXT PRIMARY KEY, format TEXT NOT NULL, byte_len INTEGER NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL)` (or filesystem blob dir `<db>.assets/<ab>/<sha256>.<ext>`).
 - `bimbo-schema` validates only `Sha256Hex` syntax and `bbox_min <= bbox_max` (pure, zero I/O).
 - `bimbo-engine` optionally verifies asset presence on commit/export (`MISSING_ASSET` diagnostic or flag).
+- GLB assets use metres, glTF Y-up axes and self-contained resources. The shape's local bounds and connectors are BIM Z-up. The column-major `InstanceMeshRef.transform` maps native GLB coordinates directly into the BIM world, including the inverse of the export conversion `(x, y, z) → (x, z, -y)`. Apply this matrix once. STEP/BREP coordinates remain Z-up. Since T18.4, clients that previously corrected GLB axes themselves must remove that correction and regenerate cached render plans. Legacy Z-up data packed directly into GLB must be re-exported as Y-up.
 
 ---
 
