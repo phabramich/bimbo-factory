@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      fflate:
+        specifier: 0.8.4
+        version: 0.8.4
       three:
         specifier: ^0.174.0
         version: 0.174.0

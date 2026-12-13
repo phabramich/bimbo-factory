@@ -636,6 +636,21 @@ mod tests {
             )
             .unwrap();
 
+        // A failure on the second file must roll back the entire package.
+        let files = ["a", "b"].map(|label| {
+            crate::store::BuildFile::new(
+                ArtifactKind::RoomsCsv,
+                label,
+                "rooms.csv",
+                "text/csv",
+                label.as_bytes().to_vec(),
+            )
+        });
+        assert!(store
+            .save_build_artifacts(&repo.id, &c0.hash, Some("main"), None, None, &files, "ci")
+            .is_err());
+        assert_eq!(store.count_build_artifacts_for_repo(&repo.id).unwrap(), 0);
+
         let a1 = store
             .save_build_artifact(
                 &repo.id,

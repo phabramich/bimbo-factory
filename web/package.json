@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "fflate": "0.8.4",
     "three": "^0.174.0"
   },
   "devDependencies": {

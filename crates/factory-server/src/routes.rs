@@ -322,6 +322,9 @@ pub struct RenderQuery {
 #[serde(rename_all = "camelCase")]
 pub struct MrRenderPlanQuery {
     pub side: Option<String>,
+    pub expected_base_commit: Option<String>,
+    pub expected_head_commit: Option<String>,
+    pub expected_mode: Option<String>,
     pub spaces: Option<bool>,
     pub grid: Option<bool>,
     pub openings: Option<bool>,
@@ -379,6 +382,7 @@ pub struct MergeCheckInfo {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MrDetailResponse {
+    pub room_changes: Vec<crate::schedules::RoomChange>,
     pub repo: RepoRecord,
     pub mr: MergeRequestRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -555,6 +559,7 @@ fn build_mr_detail(
     let can_merge = ctx.mr.status == MergeRequestStatus::Open && blocked_reasons.is_empty();
 
     Ok(MrDetailResponse {
+        room_changes: crate::schedules::compare_rooms(&ctx.base_model, &ctx.eval_head_model)?,
         repo,
         mr: ctx.mr,
         latest_gate_run,
@@ -618,6 +623,16 @@ pub async fn create_repo(
         req.message.as_deref(),
     )?;
     state.sync_workspace_to_model(&branch.workspace_doc_id, &model, author)?;
+    state.build_and_store_artifacts(
+        &repo.id,
+        &repo.slug,
+        &commit.hash,
+        Some(&branch.name),
+        None,
+        None,
+        &model,
+        author,
+    )?;
     let branch_view = build_branch_view(&state, &repo.id, branch)?;
     Ok((
         StatusCode::CREATED,
@@ -1283,6 +1298,22 @@ pub async fn get_mr_render_plan(
 ) -> Result<Json<RenderPlan>, FactoryApiError> {
     let repo_id = state.lock_vcs()?.get_repo_by_slug(&slug)?.id;
     let ctx = state.resolve_mr_models(&repo_id, number, false)?;
+    if query
+        .expected_base_commit
+        .is_some_and(|h| h != ctx.mr.base_commit)
+        || query
+            .expected_head_commit
+            .is_some_and(|h| h != ctx.mr.head_commit)
+        || query
+            .expected_mode
+            .is_some_and(|mode| mode != ctx.evaluation_mode)
+    {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "STALE_REVIEW",
+            "За время загрузки 3D модель изменилась. Обновите страницу для сравнения.",
+        ));
+    }
     let model = match query.side.as_deref() {
         Some("base") => &ctx.base_model,
         _ => &ctx.eval_head_model,

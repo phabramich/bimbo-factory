@@ -441,6 +441,10 @@ pub enum ArtifactKind {
     Glb,
     Quantities,
     StoreySvg,
+    RoomsCsv,
+    Model,
+    Asset,
+    Manifest,
 }
 
 impl ArtifactKind {
@@ -450,6 +454,10 @@ impl ArtifactKind {
             Self::Glb => "glb",
             Self::Quantities => "quantities",
             Self::StoreySvg => "storeySvg",
+            Self::RoomsCsv => "roomsCsv",
+            Self::Model => "model",
+            Self::Asset => "asset",
+            Self::Manifest => "manifest",
         }
     }
 
@@ -459,6 +467,10 @@ impl ArtifactKind {
             "glb" => Some(Self::Glb),
             "quantities" => Some(Self::Quantities),
             "storeySvg" => Some(Self::StoreySvg),
+            "roomsCsv" => Some(Self::RoomsCsv),
+            "model" => Some(Self::Model),
+            "asset" => Some(Self::Asset),
+            "manifest" => Some(Self::Manifest),
             _ => None,
         }
     }

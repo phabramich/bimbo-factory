@@ -3,7 +3,7 @@ import {
   studioUrl,
   type Aabb3,
   type BuildArtifactRecord,
-  type CommitDetailResponse,
+  type RoomRow,
   type ConflictChoice,
   type GateResult,
   type GateRunRecord,
@@ -28,7 +28,8 @@ import {
 } from '../components/format';
 import { createPipelineCard } from '../components/pipelineCard';
 import { renderRepoShell } from '../components/repoShell';
-import { DiffViewport, type DiffViewMode, type ViewportPin } from '../viewer/diffViewport';
+import { bindPackages, packageButton } from '../components/delivery';
+import type { DiffViewport, DiffViewMode, ViewportPin } from '../viewer/diffViewport';
 import type { PageContext } from './repos';
 
 export type MrTab = 'overview' | 'pipelines' | 'diff' | 'conflicts' | 'artifacts' | '3d';
@@ -68,6 +69,35 @@ const FUNCTION_LABELS: Record<string, string> = {
   retail: 'Коммерция / ритейл',
   other: 'Прочее',
 };
+
+function roomCell(room: RoomRow | null) {
+  if (!room) return '<span style="color:var(--text-muted)">—</span>';
+  const context = [room.building, room.section, room.storey].filter(Boolean).join(' / ');
+  const zones = room.zones.map(z => [z.unitCode, z.name].filter(Boolean).join(' ')).join(', ');
+  const dimensions = [`Высота ${room.height.toFixed(2)} м`, room.baseOffset ? `смещение ${room.baseOffset} м` : '',
+    room.unheated ? 'без отопления' : '', room.createdPhase && `с фазы «${room.createdPhase}»`,
+    room.demolishedPhase && `демонтаж «${room.demolishedPhase}»`].filter(Boolean).join(' · ');
+  return `<div title="${esc(room.ifcGlobalId)}">
+    <strong>${esc([room.number, room.name].filter(Boolean).join(' · '))}</strong> · ${room.areaM2.toFixed(3)} м²
+    <div>${esc(context)} · ${esc(FUNCTION_LABELS[room.function] ?? room.function)}</div>
+    <div style="font-size:12px;color:var(--text-muted)">${esc([zones, dimensions].filter(Boolean).join(' · '))}</div>
+  </div>`;
+}
+
+function roomReview(changes: MrDetailResponse['roomChanges'], slug: string, mrNumber: number) {
+  if (!changes.length) return '';
+  return `<details class="card" style="margin-bottom:14px;overflow:auto" ${changes.length <= 8 ? 'open' : ''}>
+    <summary style="cursor:pointer;font-weight:700">Изменения по помещениям (${changes.length})</summary>
+    <table class="table"><thead><tr><th>Было</th><th>Стало</th><th>Δ площади</th><th>В модели</th></tr></thead>
+    <tbody>${changes.map(({ id, before, after, outlineChanged }) => {
+      const delta = (after?.areaM2 ?? 0) - (before?.areaM2 ?? 0);
+      const note = !before ? 'Добавлено' : !after ? 'Удалено' : outlineChanged ? 'Новый контур' : 'Изменено';
+      return `<tr><td>${roomCell(before)}</td><td>${roomCell(after)}</td>
+        <td><span class="mono ${deltaClass(delta)}">${fmtDelta(delta, 3)} м²</span><br>${note}</td>
+        <td><a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: id })}" title="${esc(id)}">В 3D</a></td></tr>`;
+    }).join('')}</tbody></table>
+  </details>`;
+}
 
 const TAB_LABELS: Record<MrTab, string> = {
   overview: 'Обзор',
@@ -519,6 +549,7 @@ export async function renderMrPage(
           : ''
       }
 
+      ${roomReview(detail.roomChanges, slug, mrNumber)}
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
           <h3 style="margin:0;font-size:15.5px;">Замечания и обсуждение (${detail.threads.length})</h3>
@@ -829,41 +860,48 @@ export async function renderMrPage(
 
   // ================= TAB 5: ARTIFACTS (NON-3D) =================
   if (currentTab === 'artifacts') {
-    bodyEl.innerHTML = `<div class="card">Загрузка артефактов сборки и планов HEAD (${esc(detail.mr.headCommit.slice(0, 8))})…</div>`;
-    let headCommitInfo: CommitDetailResponse;
+    bodyEl.innerHTML = `<div class="card">Загрузка проверенного комплекта…</div>`;
+    const run = detail.latestGateRun;
     let persistedArtifacts: BuildArtifactRecord[] = [];
     try {
-      [headCommitInfo, persistedArtifacts] = await Promise.all([
-        api.getCommit(slug, detail.mr.headCommit),
-        api.listRepoArtifacts(slug, { mrNumber, limit: 40 }),
-      ]);
+      if (run) persistedArtifacts = await api.listRepoArtifacts(slug, { mrNumber, gateRunId: run.id, limit: 500 });
     } catch (err) {
       if (disposed) return;
-      bodyEl.innerHTML = `<div class="card">Ошибка загрузки артефактов: ${esc(String(err))}</div>`;
+      bodyEl.innerHTML = `<div class="card">Ошибка загрузки артефактов — ${esc(String(err))}</div>`;
       return;
     }
-    if (disposed) return;
-
-    const h = detail.mr.headCommit;
-    const storeys = headCommitInfo.summary.buildings.flatMap((b) => b.storeys);
+    if (disposed || !bodyEl.isConnected) return;
+    const manifest = persistedArtifacts.find(a => a.kind === 'manifest');
+    const info = run?.gates.find(g => g.id === 'schema')?.details as { treeHash?: string; evaluationMode?: string } | undefined;
+    const stale = run && (run.baseCommit !== detail.mr.baseCommit || run.headCommit !== detail.mr.headCommit);
+    const modeNames: Record<string, string> = {
+      mergedResult: 'Результат слияния', resolvedResult: 'Слияние с выбранными решениями',
+      conflictFallback: 'Есть конфликт. Только исходная ветка', historicalMerge: 'Сохранённое слияние',
+      closedSnapshot: 'Снимок закрытого запроса',
+    };
+    const mode = modeNames[info?.evaluationMode ?? ''] ?? 'Сохранённая сборка';
 
     bodyEl.innerHTML = `
       <div class="card" style="margin-bottom:14px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
           <div>
-            <h3 style="margin:0;font-size:15.5px;">Сохранённые артефакты сборки MR !${mrNumber} (${persistedArtifacts.length})</h3>
+            <h3 style="margin:0;font-size:15.5px;">${esc(mode)} · MR !${mrNumber}</h3>
             <p style="margin:3px 0 0;font-size:12.5px;color:var(--text-muted);">
-              Фиксированные IFC / GLB / ТЭП / SVG, сформированные пайплайном и сборками.
+              ${run ? `${gateIcon(run.overallStatus)} ${esc(run.overallStatus.toUpperCase())} · ${fmtDate(run.createdAtMs)} · ${esc(run.baseCommit.slice(0,8))} ← ${esc(run.headCommit.slice(0,8))}` : 'Проверка ещё не запускалась'}
+              ${info?.treeHash ? ` · Дерево <code title="${esc(info.treeHash)}">${esc(info.treeHash.slice(0,12))}</code>` : ''}
+              ${stale ? '<br><strong>Ветки изменились. Обновите проверку перед выдачей.</strong>' : ''}
+              ${run?.overallStatus === 'fail' ? '<br><strong>Проверки не пройдены. Комплект предназначен для разбора замечаний.</strong>' : ''}
             </p>
           </div>
           <div class="actions-row" style="gap:6px;">
             <a class="btn btn-sm" href="#/repos/${encSlug}/artifacts">Весь реестр объекта →</a>
-            <button class="btn btn-sm btn-primary" id="mr-build-artifacts">⚙ Собрать пакет (${esc(detail.mr.sourceBranch)})</button>
+            <button class="btn btn-sm" id="mr-build-artifacts">Проверить и пересобрать</button>
+            ${packageButton(manifest)}
           </div>
         </div>
         ${
           persistedArtifacts.length === 0
-            ? `<div style="color:var(--text-muted);font-size:13px;">Артефакты для этого MR ещё не сохранялись — нажмите «Собрать пакет» или «Перезапустить CI + AI».</div>`
+            ? `<div style="color:var(--text-muted);font-size:13px;">Артефакты этого прогона ещё не сохранены. Обновите страницу или повторите проверку.</div>`
             : `<table class="table">
                  <thead>
                    <tr>
@@ -900,58 +938,13 @@ export async function renderMrPage(
         }
       </div>
 
-      <div class="overview-grid">
-        <div class="card">
-          <h3 style="margin-top:0;font-size:15.5px;">Прямые выгрузки снимка HEAD (${esc(h.slice(0, 8))})</h3>
-          <p style="font-size:13px;color:var(--text-muted);">
-            Экспорт on-the-fly из снимка ветки <span class="mono">${esc(detail.mr.sourceBranch)}</span>.
-          </p>
-          <div class="actions-row" style="gap:8px;margin-top:12px;">
-            <a class="btn btn-primary" href="/factory/api/v1/repos/${encSlug}/commits/${h}/export.ifc">
-              ⬇ Скачать IFC 4.3
-            </a>
-            <a class="btn" href="/factory/api/v1/repos/${encSlug}/commits/${h}/export.glb">
-              ⬇ Скачать GLB
-            </a>
-            <a class="btn" href="/factory/api/v1/repos/${encSlug}/commits/${h}/quantities" target="_blank">
-              📊 ТЭП JSON ↗
-            </a>
-          </div>
-        </div>
-
-        <div class="card">
-          <h3 style="margin-top:0;font-size:15.5px;">2D-планы этажей (SVG)</h3>
-          ${
-            storeys.length === 0
-              ? `<div style="color:var(--text-muted);font-size:13px;">Этажей в модели нет.</div>`
-              : `<div style="display:flex;flex-direction:column;gap:6px;">
-                   ${storeys
-                     .map(
-                       (st) => `
-                     <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--border);">
-                       <div>
-                         <b>${esc(st.name)}</b>
-                         <span class="mono" style="font-size:11.5px;color:var(--text-faint);margin-left:6px;">
-                           z=${st.elevation.toFixed(2)} м, h=${st.height.toFixed(2)} м
-                         </span>
-                       </div>
-                       <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${h}/storeys/${encodeURIComponent(st.id)}/svg" target="_blank">
-                         Открыть SVG ↗
-                       </a>
-                     </div>
-                   `,
-                     )
-                     .join('')}
-                 </div>`
-          }
-        </div>
-      </div>
+      <a class="btn btn-sm" href="${mrHrefBase}/pipelines">Все прогоны и их артефакты →</a>
     `;
-
+    bindPackages(bodyEl, slug, persistedArtifacts, msg => ctx.toast(msg, true));
     bodyEl.querySelector('#mr-build-artifacts')?.addEventListener('click', async () => {
       try {
-        await api.buildRepoArtifacts(slug, { ref: detail.mr.sourceBranch, actor: 'mr-ui' });
-        ctx.toast(`Пакет артефактов для ${detail.mr.sourceBranch} собран`);
+        await api.checkMr(slug, mrNumber);
+        ctx.toast('Проверка завершена, комплект обновлён');
         await renderInner('artifacts');
       } catch (err) {
         ctx.toast(String(err), true);
@@ -969,10 +962,12 @@ export async function renderMrPage(
   if (!plans) {
     try {
       const [basePlan, headPlan] = await Promise.all([
-        api.getMrRenderPlan(slug, mrNumber, 'base'),
-        api.getMrRenderPlan(slug, mrNumber, 'head'),
+        api.getMrRenderPlan(slug, mrNumber, 'base', detail),
+        api.getMrRenderPlan(slug, mrNumber, 'head', detail),
       ]);
       plans = { basePlan, headPlan };
+      if (disposed || !bodyEl.isConnected) return;
+      renderPlanCache.clear();
       renderPlanCache.set(cacheKey, plans);
     } catch (err) {
       if (disposed) return;
@@ -1048,6 +1043,8 @@ export async function renderMrPage(
 
   const stage = bodyEl.querySelector<HTMLElement>('#vp-stage')!;
   const pinLayer = bodyEl.querySelector<HTMLElement>('#vp-pins')!;
+  const { DiffViewport } = await import('../viewer/diffViewport');
+  if (disposed || !stage.isConnected) return;
   const vp = new DiffViewport(stage, pinLayer);
   viewport = vp;
   vp.setSceneData(plans.basePlan, plans.headPlan, detail.diff);

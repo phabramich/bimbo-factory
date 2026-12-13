@@ -148,6 +148,14 @@ export function artifactKindBadge(kind: ArtifactKind): string {
       return `<span class="badge badge-warn">ТЭП JSON</span>`;
     case 'storeySvg':
       return `<span class="badge badge-muted">2D SVG</span>`;
+    case 'model':
+      return '<span class="badge badge-info">BIMbo</span>';
+    case 'asset':
+      return '<span class="badge badge-muted">Ресурс</span>';
+    case 'roomsCsv':
+      return '<span class="badge badge-pass">Экспликация CSV</span>';
+    case 'manifest':
+      return '<span class="badge badge-info">Комплект</span>';
     default:
       return `<span class="badge badge-muted">${esc(kind)}</span>`;
   }

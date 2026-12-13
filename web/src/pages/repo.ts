@@ -25,6 +25,7 @@ import {
   mrStatusBadge,
   renderMiniPipelineStepper,
 } from '../components/format';
+import { bindPackages, packageButton } from '../components/delivery';
 import { createPipelineCard } from '../components/pipelineCard';
 import { renderRepoShell, type ForgeNavSection } from '../components/repoShell';
 import type { PageContext } from './repos';
@@ -891,10 +892,10 @@ export async function renderRepoPage(
   // ================= SECTION: BUILD ARTIFACTS =================
   if (section === 'artifacts') {
     let kindFilter: 'all' | ArtifactKind = 'all';
-    let gateRunFilter = initialQuery?.get('gateRunId')?.trim() || '';
+    const gateRunFilter = initialQuery?.get('gateRunId')?.trim() || '';
     let artifacts: BuildArtifactRecord[] = [];
     try {
-      artifacts = await api.listRepoArtifacts(slug, { limit: 200 });
+      artifacts = await api.listRepoArtifacts(slug, { gateRunId: gateRunFilter || undefined, limit: 500 });
     } catch (err) {
       mainEl.innerHTML = `<div class="card">Ошибка загрузки артефактов: ${esc(String(err))}</div>`;
       return;
@@ -903,9 +904,9 @@ export async function renderRepoPage(
     mainEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Артефакты сборки (IFC 4.3 / GLB / ТЭП / SVG)</h1>
+          <h1 class="page-title">Артефакты сборки</h1>
           <p class="page-subtitle">
-            Контент-адресуемый реестр выходных сборок, автоматически формируемых при проверке MR, merge в main и вручную.
+            Скачайте ZIP со всеми файлами через фильтр «Комплекты». При упаковке браузер проверит SHA-256 каждого файла.
           </p>
         </div>
         <div class="actions-row" style="gap:8px;">
@@ -917,13 +918,17 @@ export async function renderRepoPage(
               )
               .join('')}
           </select>
-          <button class="btn btn-primary" id="art-build-btn">⚙ Собрать артефакты (IFC + GLB + ТЭП + SVG)</button>
+          <button class="btn btn-primary" id="art-build-btn">Собрать комплект</button>
         </div>
       </div>
 
       <div class="filter-bar">
         <div class="actions-row" style="gap:6px;">
           <button class="filter-chip active" data-art-kind="all">Все (${artifacts.length})</button>
+          <button class="filter-chip" data-art-kind="manifest">Комплекты (${artifacts.filter(a => a.kind === 'manifest').length})</button>
+          <button class="filter-chip" data-art-kind="roomsCsv">Экспликация CSV (${artifacts.filter(a => a.kind === 'roomsCsv').length})</button>
+          <button class="filter-chip" data-art-kind="model">BIMbo (${artifacts.filter(a => a.kind === 'model').length})</button>
+          ${artifacts.some(a => a.kind === 'asset') ? '<button class="filter-chip" data-art-kind="asset">Ресурсы</button>' : ''}
           <button class="filter-chip" data-art-kind="ifc43">IFC 4.3 (${artifacts.filter((a) => a.kind === 'ifc43').length})</button>
           <button class="filter-chip" data-art-kind="glb">GLB 3D (${artifacts.filter((a) => a.kind === 'glb').length})</button>
           <button class="filter-chip" data-art-kind="quantities">ТЭП JSON (${artifacts.filter((a) => a.kind === 'quantities').length})</button>
@@ -993,7 +998,8 @@ export async function renderRepoPage(
                 <td style="font-size:12px;color:var(--text-muted);">${fmtDate(a.createdAtMs)}</td>
                 <td>
                   <div class="actions-row" style="gap:6px;">
-                    <a class="btn btn-sm btn-primary" href="${api.artifactDownloadUrl(slug, a.id)}" download="${esc(a.filename)}">
+                    ${packageButton(a)}
+                    <a class="btn btn-sm" href="${api.artifactDownloadUrl(slug, a.id)}" download="${esc(a.filename)}">
                       ⬇ Скачать
                     </a>
                     ${
@@ -1011,6 +1017,7 @@ export async function renderRepoPage(
         </table>
       `;
 
+      bindPackages(wrap, slug, filtered, msg => ctx.toast(msg, true));
       wrap.querySelectorAll<HTMLButtonElement>('[data-copy-sha]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const sha = btn.dataset.copySha ?? '';
@@ -1031,9 +1038,7 @@ export async function renderRepoPage(
     });
 
     mainEl.querySelector('#art-clear-gate')?.addEventListener('click', () => {
-      gateRunFilter = '';
-      mainEl.querySelector('#art-gate-pill')?.remove();
-      drawArtifacts();
+      window.location.hash = `#/repos/${encSlug}/artifacts`;
     });
 
     mainEl.querySelector('#art-build-btn')?.addEventListener('click', async () => {
@@ -1041,7 +1046,8 @@ export async function renderRepoPage(
       try {
         await api.buildRepoArtifacts(slug, { ref, actor: 'architect-ui' });
         ctx.toast(`Собраны артефакты (IFC, GLB, ТЭП, SVG) для ${ref ?? 'main'}`);
-        await renderRepoPage(root, slug, ctx, 'artifacts');
+        if (gateRunFilter) window.location.hash = `#/repos/${encSlug}/artifacts`;
+        else await renderRepoPage(root, slug, ctx, 'artifacts');
       } catch (err) {
         ctx.toast(String(err), true);
       }

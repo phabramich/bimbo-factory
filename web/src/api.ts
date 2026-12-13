@@ -6,7 +6,7 @@ export type ReviewSeverity = 'blocker' | 'warning' | 'suggestion' | 'info';
 export type ThreadStatus = 'open' | 'resolved';
 export type ConflictKind = 'modifyModify' | 'modifyDelete' | 'addAdd';
 export type ConflictChoice = 'takeOurs' | 'takeTheirs' | 'delete';
-export type ArtifactKind = 'ifc43' | 'glb' | 'quantities' | 'storeySvg';
+export type ArtifactKind = 'ifc43' | 'glb' | 'quantities' | 'storeySvg' | 'roomsCsv' | 'manifest' | 'model' | 'asset';
 export type FamilyKind = 'static' | 'parametric';
 export type FamilyParamType = 'number' | 'integer' | 'boolean';
 
@@ -304,7 +304,26 @@ export interface MergeCheckInfo {
   blockedReasons: string[];
 }
 
+export interface RoomRow {
+  id: string;
+  name: string;
+  number?: string;
+  ifcGlobalId: string;
+  function: string;
+  building: string;
+  section: string;
+  storey: string;
+  zones: { name: string; unitCode?: string }[];
+  createdPhase: string;
+  demolishedPhase: string;
+  height: number;
+  baseOffset: number;
+  unheated: boolean;
+  areaM2: number;
+}
+
 export interface MrDetailResponse {
+  roomChanges: { id: string; before: RoomRow | null; after: RoomRow | null; outlineChanged: boolean }[];
   repo: RepoRecord;
   mr: MergeRequestRecord;
   latestGateRun?: GateRunRecord | null;
@@ -641,10 +660,15 @@ export const api = {
       `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/pipelines?limit=${limit}`,
     ),
 
-  getMrRenderPlan: (slug: string, num: number, side: 'base' | 'head') =>
-    fetchJson<RenderPlan>(
-      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/render-plan?side=${side}&spaces=true&grid=true`,
-    ),
+  getMrRenderPlan: (slug: string, num: number, side: 'base' | 'head', review: MrDetailResponse) => {
+    const query = new URLSearchParams({
+      side, spaces: 'true', grid: 'true',
+      expectedBaseCommit: review.mr.baseCommit,
+      expectedHeadCommit: review.mr.headCommit,
+      expectedMode: review.evaluationMode,
+    });
+    return fetchJson<RenderPlan>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/render-plan?${query}`);
+  },
 
   setMrStatus: (slug: string, num: number, status: 'open' | 'closed') =>
     fetchJson<MrDetailResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/status`, {

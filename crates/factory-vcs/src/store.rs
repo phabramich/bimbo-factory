@@ -280,6 +280,42 @@ pub fn workspace_doc_id(repo_slug: &str, branch_name: &str) -> String {
     format!("{prefix}{truncated}-{short_hash}")
 }
 
+/// An in-memory file ready for publication as part of a single build.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildFile {
+    id: String,
+    kind: ArtifactKind,
+    label: String,
+    filename: String,
+    content_type: String,
+    sha256: String,
+    size_bytes: usize,
+    #[serde(skip)]
+    data: Vec<u8>,
+}
+
+impl BuildFile {
+    pub fn new(
+        kind: ArtifactKind,
+        label: impl Into<String>,
+        filename: impl Into<String>,
+        content_type: impl Into<String>,
+        data: Vec<u8>,
+    ) -> Self {
+        Self {
+            id: format!("art:{}", Uuid::new_v4()),
+            kind,
+            label: label.into(),
+            filename: filename.into(),
+            content_type: content_type.into(),
+            sha256: sha256_hex(&data),
+            size_bytes: data.len(),
+            data,
+        }
+    }
+}
+
 pub struct VcsStore {
     conn: Connection,
 }
@@ -1363,10 +1399,32 @@ impl VcsStore {
         data: &[u8],
         created_by: &str,
     ) -> Result<BuildArtifactRecord, VcsError> {
-        let sha256 = sha256_hex(data);
-        let size_bytes = data.len();
-        let size_i64 = i64::try_from(size_bytes)
-            .map_err(|_| VcsError::InvalidArgument("artifact too large".to_owned()))?;
+        let one = BuildFile::new(kind, label, filename, content_type, data.to_vec());
+        self.save_build_artifacts(
+            repo_id,
+            commit_hash,
+            branch_name,
+            mr_number,
+            gate_run_id,
+            &[one],
+            created_by,
+        )?
+        .pop()
+        .ok_or_else(|| VcsError::InvalidArgument("empty build".into()))
+    }
+
+    /// The registry must never expose an incomplete set of project files.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_build_artifacts(
+        &mut self,
+        repo_id: &str,
+        commit_hash: &str,
+        branch_name: Option<&str>,
+        mr_number: Option<u64>,
+        gate_run_id: Option<&str>,
+        files: &[BuildFile],
+        created_by: &str,
+    ) -> Result<Vec<BuildArtifactRecord>, VcsError> {
         let mr_i64 = match mr_number {
             Some(n) => Some(
                 i64::try_from(n)
@@ -1375,56 +1433,77 @@ impl VcsStore {
             None => None,
         };
         let ts = now_ms();
-        let id = format!("art:{}", Uuid::new_v4());
-
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO artifact_blob (sha256, size_bytes, data_blob, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![sha256, size_i64, data, ts],
-        )?;
-        tx.execute(
-            "INSERT INTO build_artifact (
-               id, repo_id, commit_hash, branch_name, mr_number, gate_run_id,
-               kind, label, filename, content_type, sha256, size_bytes, created_by, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
+        let mut records = Vec::with_capacity(files.len());
+        let mut names = BTreeSet::new();
+        for file in files {
+            if !names.insert(&file.filename) {
+                return Err(VcsError::InvalidArgument(format!(
+                    "duplicate artifact filename: {}",
+                    file.filename
+                )));
+            }
+            let BuildFile {
                 id,
-                repo_id,
-                commit_hash,
-                branch_name,
-                mr_i64,
-                gate_run_id,
-                kind.as_str(),
+                kind,
                 label,
                 filename,
                 content_type,
                 sha256,
-                size_i64,
-                created_by,
-                ts,
-            ],
-        )?;
+                data,
+                ..
+            } = file;
+            let size_bytes = data.len();
+            let size_i64 = i64::try_from(size_bytes)
+                .map_err(|_| VcsError::InvalidArgument("artifact too large".to_owned()))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO artifact_blob (sha256, size_bytes, data_blob, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+                params![sha256, size_i64, data, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO build_artifact (
+               id, repo_id, commit_hash, branch_name, mr_number, gate_run_id,
+               kind, label, filename, content_type, sha256, size_bytes, created_by, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    id,
+                    repo_id,
+                    commit_hash,
+                    branch_name,
+                    mr_i64,
+                    gate_run_id,
+                    kind.as_str(),
+                    label,
+                    filename,
+                    content_type,
+                    sha256,
+                    size_i64,
+                    created_by,
+                    ts,
+                ],
+            )?;
+            records.push(BuildArtifactRecord {
+                id: id.clone(),
+                repo_id: repo_id.to_owned(),
+                commit_hash: commit_hash.to_owned(),
+                branch_name: branch_name.map(ToOwned::to_owned),
+                mr_number,
+                gate_run_id: gate_run_id.map(ToOwned::to_owned),
+                kind: *kind,
+                label: label.to_owned(),
+                filename: filename.to_owned(),
+                content_type: content_type.to_owned(),
+                sha256: sha256.clone(),
+                size_bytes,
+                created_by: created_by.to_owned(),
+                created_at_ms: ts,
+            });
+        }
         tx.commit()?;
-
-        Ok(BuildArtifactRecord {
-            id,
-            repo_id: repo_id.to_owned(),
-            commit_hash: commit_hash.to_owned(),
-            branch_name: branch_name.map(ToOwned::to_owned),
-            mr_number,
-            gate_run_id: gate_run_id.map(ToOwned::to_owned),
-            kind,
-            label: label.to_owned(),
-            filename: filename.to_owned(),
-            content_type: content_type.to_owned(),
-            sha256,
-            size_bytes,
-            created_by: created_by.to_owned(),
-            created_at_ms: ts,
-        })
+        Ok(records)
     }
 
     pub fn list_build_artifacts(

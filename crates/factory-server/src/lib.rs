@@ -4,6 +4,7 @@
 pub mod demo;
 pub mod error;
 pub mod routes;
+pub mod schedules;
 pub mod state;
 
 use std::future::Future;
@@ -402,6 +403,23 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(mr2_after["evaluationMode"], "mergedResult");
         assert_eq!(mr2_after["diff"]["summary"]["deleted"], 0);
+        assert_eq!(mr2_after["roomChanges"].as_array().unwrap().len(), 6);
+        assert!(mr2_after["roomChanges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|change| !change["before"].is_null()
+                && !change["after"].is_null()
+                && change["outlineChanged"] == true));
+        let (st, err) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/2/render-plan?side=head&expectedBaseCommit=old",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["code"], "STALE_REVIEW");
         assert_eq!(mr2_after["latestGateRun"]["overallStatus"], "pass");
         assert!(mr2_after["mergeCheck"]["canMerge"].as_bool().unwrap());
 
@@ -429,6 +447,10 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(merged2["detail"]["mr"]["status"], "merged");
+        assert_eq!(
+            merged2["mergeCommit"]["treeHash"],
+            mr2_after["latestGateRun"]["gates"][0]["details"]["treeHash"]
+        );
 
         // 6. Verify IFC 4.3, GLB, SVG, and BimEngine /api/v1/docs endpoints
         let (st, ifc_bytes) = send_raw(
@@ -1174,6 +1196,108 @@ mod tests {
         assert!(mr1_runs.len() >= 2);
         assert_ne!(mr1_runs[0]["overallStatus"], "fail");
         assert_eq!(mr1_runs[1]["overallStatus"], "fail");
+    }
+
+    #[tokio::test]
+    async fn review_package_survives_reopen_and_restores_the_same_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = "/factory/api/v1/repos/jk-rechnoy";
+        let app = build_factory_router(
+            FactoryState::open(dir.path()).unwrap(),
+            FactoryServerConfig::default(),
+        );
+        assert_eq!(
+            send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (_, detail) = send_json(&app, Method::GET, &format!("{root}/mrs/2"), None).await;
+        let room = detail["roomChanges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "space:1_bedroom_se")
+            .unwrap();
+        assert_eq!(room["before"]["areaM2"], 33.75);
+        assert_eq!(room["after"]["areaM2"], 23.5);
+        assert_eq!(room["before"]["ifcGlobalId"], room["after"]["ifcGlobalId"]);
+        let guid = room["after"]["ifcGlobalId"].as_str().unwrap();
+        let run = detail["latestGateRun"]["id"].as_str().unwrap();
+        let (_, current) =
+            send_json(&app, Method::POST, &format!("{root}/mrs/2/check"), None).await;
+        assert_ne!(current["latestGateRun"]["id"], run);
+        drop(app);
+        let app = build_factory_router(
+            FactoryState::open(dir.path()).unwrap(),
+            FactoryServerConfig::default(),
+        );
+        let (_, entries) = send_json(
+            &app,
+            Method::GET,
+            &format!("{root}/artifacts?mrNumber=2&gateRunId={run}"),
+            None,
+        )
+        .await;
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), 8);
+        assert!(entries.iter().all(|item| item["gateRunId"] == run));
+        let id = entries.iter().find(|a| a["kind"] == "manifest").unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let (_, manifest) = send_json(
+            &app,
+            Method::GET,
+            &format!("{root}/artifacts/{id}/download"),
+            None,
+        )
+        .await;
+        assert_eq!(manifest["evaluationMode"], "mergedResult");
+        assert_eq!(manifest["gateRunId"], run);
+        assert_eq!(
+            manifest["treeHash"],
+            detail["latestGateRun"]["gates"][0]["details"]["treeHash"]
+        );
+        let files = manifest["files"].as_array().unwrap();
+        assert_eq!(files.len() + 1, entries.len());
+        let mut model = None;
+        for file in files {
+            let id = file["id"].as_str().unwrap();
+            let (st, data) = send_raw(&app, &format!("{root}/artifacts/{id}/download")).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(file["sha256"], bimbo_engine::sha256_hex(&data));
+            assert_eq!(file["sizeBytes"], data.len());
+            match file["kind"].as_str().unwrap() {
+                "model" => model = Some(serde_json::from_slice::<Value>(&data).unwrap()),
+                "roomsCsv" => {
+                    let text = std::str::from_utf8(&data).unwrap();
+                    assert!(text.starts_with('\u{feff}'));
+                    assert_eq!(text.lines().count(), 11);
+                    assert!(text
+                        .lines()
+                        .any(|line| line.contains(guid) && line.contains(";23,500000;")));
+                }
+                "ifc43" => assert!(String::from_utf8_lossy(&data).contains(guid)),
+                _ => {}
+            }
+        }
+        let (st, restored) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos",
+            Some(json!({"slug":"roundtrip","name":"Рабочая копия","model":model.unwrap()})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(restored["commit"]["treeHash"], manifest["treeHash"]);
+        let (_, issued) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/roundtrip/artifacts?kind=manifest",
+            None,
+        )
+        .await;
+        assert_eq!(issued.as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]

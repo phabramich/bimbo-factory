@@ -142,11 +142,63 @@ impl FactoryState {
         commit_hash: &str,
         branch_name: Option<&str>,
         mr_number: Option<u64>,
-        gate_run_id: Option<&str>,
+        run: Option<&GateRunRecord>,
         model: &BimboModel,
         created_by: &str,
     ) -> Result<Vec<BuildArtifactRecord>, FactoryApiError> {
-        let short_hash = &commit_hash[..commit_hash.len().min(8)];
+        use factory_vcs::store::BuildFile;
+        use serde_json::json;
+        let gate_run_id = run.map(|r| r.id.as_str());
+        let schema = run
+            .and_then(|r| r.gates.iter().find(|g| g.id == "schema"))
+            .map(|g| &g.details);
+        let mode = schema
+            .and_then(|v| v["evaluationMode"].as_str())
+            .unwrap_or("commit");
+        let tree_hash = if let Some(hash) = schema.and_then(|v| v["treeHash"].as_str()) {
+            hash.to_owned()
+        } else {
+            self.lock_vcs()?.get_commit(repo_id, commit_hash)?.tree_hash
+        };
+        let short_hash = &tree_hash[..tree_hash.len().min(12)];
+        let prefix = format!("{repo_slug}-{mode}-{short_hash}");
+        let mut files = Vec::new();
+        let mut warnings = Vec::new();
+        if mode == "conflictFallback" {
+            warnings.push("Конфликт не разрешён. В пакете исходная ветка без слияния.");
+        }
+        let serialization = |e: serde_json::Error| VcsError::Serialization(e.to_string());
+        files.push(BuildFile::new(
+            ArtifactKind::Model,
+            "Исходная модель BIMbo",
+            format!("{prefix}.bimbo.json"),
+            "application/json",
+            serde_json::to_vec(model).map_err(serialization)?,
+        ));
+        files.push(BuildFile::new(
+            ArtifactKind::RoomsCsv,
+            "Экспликация помещений",
+            format!("{prefix}-rooms.csv"),
+            "text/csv; charset=utf-8",
+            crate::schedules::rooms_csv(model)?,
+        ));
+        let mut missing = Vec::new();
+        for sha in bimbo_engine::collect_referenced_asset_sha256s(model) {
+            if let Some(asset) = self.engine.get_asset(&sha)? {
+                files.push(BuildFile::new(
+                    ArtifactKind::Asset,
+                    "Внешний ресурс модели",
+                    format!("asset-{sha}.{}", sanitize_filename_part(&asset.format)),
+                    "application/octet-stream",
+                    asset.data,
+                ));
+            } else {
+                missing.push(sha);
+            }
+        }
+        if !missing.is_empty() {
+            warnings.push("Часть ресурсов модели отсутствует в хранилище.");
+        }
 
         let opts_spaces = RenderPlanOptions {
             include_spaces: true,
@@ -163,7 +215,7 @@ impl FactoryState {
         let plan_glb = build_render_plan(model, &opts_glb);
         let glb_bytes = export_render_plan_to_glb(&plan_glb)?;
 
-        let quantities = compute_quantities(commit_hash, model, None);
+        let quantities = compute_quantities(&tree_hash, model, None);
         let quantities_bytes = serde_json::to_vec_pretty(&quantities)
             .map_err(|e| VcsError::Serialization(e.to_string()))?;
 
@@ -181,75 +233,76 @@ impl FactoryState {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let mut svg_items = Vec::with_capacity(storeys.len());
-        for st in storeys {
-            let svg = render_storey_svg(model, &st.id, &SvgOptions::default())?;
-            svg_items.push((st.id.clone(), st.name.clone(), svg));
+        if !plan_ifc.instances.is_empty() || !plan_glb.instances.is_empty() {
+            warnings
+                .push("Внешняя геометрия не встроена в IFC и GLB. Проверьте ресурсы в комплекте.");
         }
-
-        let mut vcs = self.lock_vcs()?;
-        let mut created = Vec::with_capacity(3 + svg_items.len());
-
-        created.push(vcs.save_build_artifact(
-            repo_id,
-            commit_hash,
-            branch_name,
-            mr_number,
-            gate_run_id,
+        let suffix = if warnings.is_empty() {
+            ""
+        } else {
+            " · см. предупреждения"
+        };
+        files.push(BuildFile::new(
             ArtifactKind::Ifc43,
-            &format!("IFC 4.3 модель ({short_hash})"),
-            &format!("{repo_slug}-{short_hash}.ifc"),
+            format!("IFC 4.3 ({short_hash}){suffix}"),
+            format!("{prefix}.ifc"),
             "application/x-step; charset=utf-8",
-            ifc_text.as_bytes(),
-            created_by,
-        )?);
-
-        created.push(vcs.save_build_artifact(
-            repo_id,
-            commit_hash,
-            branch_name,
-            mr_number,
-            gate_run_id,
+            ifc_text.into_bytes(),
+        ));
+        files.push(BuildFile::new(
             ArtifactKind::Glb,
-            &format!("3D GLB сборка ({short_hash})"),
-            &format!("{repo_slug}-{short_hash}.glb"),
+            format!("3D GLB ({short_hash}){suffix}"),
+            format!("{prefix}.glb"),
             "model/gltf-binary",
-            &glb_bytes,
-            created_by,
-        )?);
-
-        created.push(vcs.save_build_artifact(
-            repo_id,
-            commit_hash,
-            branch_name,
-            mr_number,
-            gate_run_id,
+            glb_bytes,
+        ));
+        files.push(BuildFile::new(
             ArtifactKind::Quantities,
-            &format!("Ведомость объёмов и ТЭП ({short_hash})"),
-            &format!("{repo_slug}-{short_hash}-tep.json"),
+            "Ведомость объёмов и ТЭП",
+            format!("{prefix}-tep.json"),
             "application/json; charset=utf-8",
-            &quantities_bytes,
-            created_by,
-        )?);
-
-        for (sid, sname, svg) in svg_items {
-            let safe_sid = sanitize_filename_part(&sid);
-            created.push(vcs.save_build_artifact(
-                repo_id,
-                commit_hash,
-                branch_name,
-                mr_number,
-                gate_run_id,
+            quantities_bytes,
+        ));
+        for (i, st) in storeys.iter().enumerate() {
+            let svg = render_storey_svg(model, &st.id, &SvgOptions::default())?;
+            let sid = sanitize_filename_part(&st.id);
+            files.push(BuildFile::new(
                 ArtifactKind::StoreySvg,
-                &format!("План 2D SVG — {sname}"),
-                &format!("{repo_slug}-{short_hash}-{safe_sid}.svg"),
+                format!("План этажа — {}", st.name),
+                format!("{prefix}-{:03}-{sid}.svg", i + 1),
                 "image/svg+xml; charset=utf-8",
-                svg.as_bytes(),
-                created_by,
-            )?);
+                svg.into_bytes(),
+            ));
         }
 
-        Ok(created)
+        let manifest = json!({
+            "format": "bimbo-factory-package", "version": 1,
+            "repoSlug": repo_slug, "branch": branch_name, "mrNumber": mr_number,
+            "commitHash": commit_hash, "treeHash": tree_hash, "evaluationMode": mode,
+            "gateRunId": gate_run_id, "overallStatus": run.map(|r| r.overall_status),
+            "baseCommit": run.map(|r| &r.base_commit), "headCommit": run.map(|r| &r.head_commit),
+            "conflictResolutions": schema.and_then(|v| v.get("conflictResolutions")),
+            "standards": schema.and_then(|v| v.get("standards")),
+            "externalInstances": plan_ifc.instances, "missingAssets": missing,
+            "warnings": warnings, "files": files
+        });
+        files.push(BuildFile::new(
+            ArtifactKind::Manifest,
+            format!("Состав комплекта · {short_hash}{suffix}"),
+            format!("{prefix}-manifest.json"),
+            "application/json; charset=utf-8",
+            serde_json::to_vec_pretty(&manifest).map_err(serialization)?,
+        ));
+
+        Ok(self.lock_vcs()?.save_build_artifacts(
+            repo_id,
+            commit_hash,
+            branch_name,
+            mr_number,
+            gate_run_id,
+            &files,
+            created_by,
+        )?)
     }
 
     pub fn sync_all_branch_workspaces(&self) -> Result<(), FactoryApiError> {
@@ -539,6 +592,7 @@ impl FactoryState {
             factory_vcs::canonical_tree_hash(&tree, &model.roots, &model.format, &model.version);
         if let Some(schema) = out.gates.iter_mut().find(|g| g.id == "schema") {
             schema.details["evaluationMode"] = serde_json::json!(ctx.evaluation_mode);
+            schema.details["standards"] = serde_json::json!(standards);
             schema.details["treeHash"] = serde_json::json!(tree_hash);
             schema.details["conflictResolutions"] = serde_json::json!(resolutions);
             if ctx.evaluation_mode == "conflictFallback" {
@@ -587,7 +641,7 @@ impl FactoryState {
             &ctx.eval_head_label,
             Some(&ctx.mr.source_branch),
             Some(ctx.mr.number),
-            Some(&saved_run.id),
+            Some(&saved_run),
             &ctx.eval_head_model,
             "ci-pipeline",
         )?;
