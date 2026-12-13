@@ -212,6 +212,8 @@ pub enum Intent {
         meta: Option<EntityMeta>,
     },
     #[serde(rename_all = "camelCase")]
+    BindSpaceWalls { id: EntityId, enabled: bool },
+    #[serde(rename_all = "camelCase")]
     UpdateSpace {
         id: EntityId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1963,6 +1965,7 @@ impl Intent {
             Self::CreateGridAxis { .. } => "createGridAxis",
             Self::UpdateGridAxis { .. } => "updateGridAxis",
             Self::CreateSpace { .. } => "createSpace",
+            Self::BindSpaceWalls { .. } => "bindSpaceWalls",
             Self::UpdateSpace { .. } => "updateSpace",
             Self::CreateZone { .. } => "createZone",
             Self::UpdateZone { .. } => "updateZone",

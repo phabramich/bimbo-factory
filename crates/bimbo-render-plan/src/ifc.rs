@@ -1072,6 +1072,7 @@ mod tests {
         add(
             &mut model,
             Entity::Space(SpaceEntity {
+                boundary_walls: Vec::new(),
                 id: "sp:1".into(),
                 name: "Room 101".into(),
                 parent: Some("st:1".into()),

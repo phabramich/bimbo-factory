@@ -203,6 +203,33 @@ function bootstrap(): void {
   });
   ui.viewBar.append(schedules.context);
   ui.treeHdr.append(schedules.tabs);
+  async function design(entity?: string) {
+    const doc=state.docId,rev=state.revision;
+    if (!doc) return;
+    const {openDesign}=await import('./design');
+    openDesign({title:doc, revision:rev, entity, initialLevel:state.storeyFilter, phase:state.phaseFilter,
+      request:async query=>{
+        const result=await fetch('/api/v1/docs/'+encodeURIComponent(doc)+'/design',{
+          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(query)
+        });
+        if(!result.ok)throw Error((await result.json()).message??'Снимок недоступен');
+        return result.json();
+      },
+      select:async id=>{
+        if(state.docId!==doc||state.revision!==rev)return;
+        if(state.storeyFilter&&!viewport.hasGeometry(id)){
+          state.storeyFilter='';ui.storeySelect.value='';
+          await refreshActiveDocument();
+        }
+        await selectEntity(id);
+        if(viewport.hasGeometry(id))viewport.focusEntities([id]);
+      }
+    });
+  }
+  const analysis=button('Анализ модели',()=>void design());
+  analysis.classList.add('btn','design-open');
+  ui.treeHdr.after(analysis);
+  ui.clashesHost.before(button('Планы, вертикали и ведомости',()=>void design()));
   ui.treeSec.insertBefore(schedules.controls, ui.treeHost);
   const cuts = sections(ui.sections,ui.sectionButton,viewport,() => updateView());
   for(const [mode,button] of ui.modesByView) button.onclick=()=>{
@@ -664,9 +691,25 @@ function bootstrap(): void {
       }
     }
     ui.inspectorHost.append(header);
+    ui.inspectorHost.append(button('Связи элемента',()=>void design(entity.id)));
     const canChange=editing && sdkHandle?.sdk.getActiveTool()==='select';
     const row=canChange && entity.type!=='Site'?el('div','edit-row'):null;
     if(row)ui.inspectorHost.append(row);
+    if(row && entity.type==='Space'){
+      const bound=Array.isArray(entity.boundaryWalls)&&entity.boundaryWalls.length>0;
+      row.append(button(bound?'Отвязать стены':'Привязать к стенам',async()=>{
+        const sdk=sdkHandle?.sdk;
+        if(!sdk)return;
+        const rev=sdk.revision(),doc=sdk.docId();
+        const intent={type:'bindSpaceWalls',id:entity.id,enabled:!bound};
+        try{
+          const plan=await sdk.plan(intent) as {patch:{baseRevision:number;ops:{entities?:Record<string,{boundaryWalls?:{wallId:string}[]}>}[]}};
+          const walls=plan.patch.ops.flatMap(op=>op.entities?.[entity.id]?.boundaryWalls??[]);
+          if(sdk.docId()!==doc||plan.patch.baseRevision!==rev||sdk.revision()!==rev)throw Error('Модель изменилась');
+          if(await sdk.review(bound?'Снять привязку?':'Привязать границы?',bound?'Текущий контур сохранится.':'Стены · '+walls.map(w=>name(w.wallId)).join(', ')))await sdk.commit(intent);
+        }catch(e){sdk.showStatus(String(e));if(row.isConnected)row.after(el('div','summary-line',String(e)))}
+      }));
+    }
     if (row && !planOpen && viewport.selectable(entity.id)) {
       const actions = el('div', 'selection-actions');
       actions.setAttribute('role', 'group');
@@ -1964,6 +2007,7 @@ function bootstrap(): void {
     }
     add(tx('Floor plan'), 'plan', () => ui.svgModalBtn.click(), '2D SVG');
     add(tx('3D model'), 'model', () => ui.setPlanOpen(false));
+    if(state.docId)add('Анализ модели','plan',()=>void design(),'Планы этажи сравнение ведомости связи design compare');
     add(tx('Project overview'), 'details', () => ui.overview.click(), 'area quantities');
     for (const axis of ['X','Y','Z']) add(tx('Cut ' + axis), 'section', ()=>{
       ui.setPlanOpen(false);
@@ -2096,6 +2140,7 @@ function bootstrap(): void {
   };
 
   sdkHandle = createBimboSdk({
+    hasBoundRooms: () => !!state.phaseFilter || schedules.report.rooms.some(r => r.bound),
     canEdit: () => editing && !viewport.presentationOpen,
     onWrite: (revision, direction) => {
       if (local.revision !== revision - 1) local = { revision, undo: 0, redo: 0 };

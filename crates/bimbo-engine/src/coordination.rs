@@ -46,6 +46,8 @@ pub struct EquipmentPort {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomScheduleRow {
+    #[serde(default)]
+    pub bound: bool,
     pub id: EntityId,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,6 +146,7 @@ pub fn coordination_report(
             })
             .collect();
         rooms.push(RoomScheduleRow {
+            bound: !space.boundary_walls.is_empty(),
             id: space.id.clone(),
             name: space.name.clone(),
             number: space.number.clone(),

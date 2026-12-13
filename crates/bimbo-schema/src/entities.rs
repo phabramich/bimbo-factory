@@ -655,7 +655,17 @@ impl GridAxisEntity {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct BoundaryWall {
+    pub wall_id: EntityId,
+    /// Center denotes the reference axis, left/right a physical face.
+    pub side: WallSide,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct SpaceEntity {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_walls: Vec<BoundaryWall>,
     pub id: EntityId,
     pub name: String,
     pub parent: Option<EntityId>,

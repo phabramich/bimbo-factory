@@ -34,7 +34,18 @@ const MAX_ID_GEN_ATTEMPTS: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct SpaceChange {
+    pub id: EntityId,
+    pub name: String,
+    pub before_m2: f64,
+    pub after_m2: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct CompiledIntent {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub space_changes: Vec<SpaceChange>,
     pub patch: PatchTransaction,
     pub created_ids: Vec<EntityId>,
     pub updated_ids: Vec<EntityId>,
@@ -105,6 +116,41 @@ pub fn compile_intent(
     };
 
     execute_intent(&mut ctx, intent, 0)?;
+    // Solve once after all edits in a batch, before deriving the reversible patch.
+    let mut rooms = Vec::new();
+    let mut space_changes = Vec::new();
+    for entity in ctx.working.entities.values() {
+        let Entity::Space(sp) = entity.as_ref() else {
+            continue;
+        };
+        if sp.boundary_walls.is_empty() {
+            continue;
+        }
+        let Some(Entity::Space(before)) = model.entities.get(&sp.id).map(AsRef::as_ref) else {
+            continue;
+        };
+        if sp.boundary_walls != before.boundary_walls || sp.geometry != before.geometry {
+            continue;
+        }
+        let geometry = bimbo_schema::boundary::resolve(&ctx.working, sp)
+            .map_err(|message| IntentError::InvalidInput { message })?;
+        if geometry != sp.geometry {
+            let mut updated = sp.clone();
+            space_changes.push(SpaceChange {
+                id: sp.id.clone(),
+                name: sp.name.clone(),
+                before_m2: sp.geometry.area(),
+                after_m2: geometry.area(),
+            });
+            updated.geometry = geometry;
+            rooms.push(updated);
+        }
+    }
+    for sp in rooms {
+        ctx.working
+            .entities
+            .insert(sp.id.clone(), Arc::new(Entity::Space(sp)));
+    }
 
     let Some(patch) = diff_models_as_patch(model, &ctx.working, tx_id.into()) else {
         return Err(IntentError::NoChanges);
@@ -136,6 +182,7 @@ pub fn compile_intent(
     let summary = format_summary(created_ids.len(), updated_ids.len(), deleted_ids.len());
 
     Ok(CompiledIntent {
+        space_changes,
         patch,
         created_ids,
         updated_ids,
@@ -1054,6 +1101,7 @@ fn execute_intent(
             let resolved_height = height.unwrap_or(storey.height);
             let new_id = allocate_id(id, "space", &ctx.working, ctx.id_gen)?;
             let entity = Entity::Space(SpaceEntity {
+                boundary_walls: Vec::new(),
                 id: new_id.clone(),
                 name: name.clone(),
                 parent: Some(resolved_storey_id),
@@ -1071,6 +1119,22 @@ fn execute_intent(
             Ok(Some(new_id))
         }
 
+        Intent::BindSpaceWalls { id, enabled } => {
+            let id = resolve_ref(id, &ctx.ref_map)?;
+            let Entity::Space(space) = get_entity_typed(&ctx.working, &id, EntityType::Space)?
+            else {
+                return Err(IntentError::EntityNotFound { id });
+            };
+            let mut sp = space.clone();
+            sp.boundary_walls = if *enabled {
+                bimbo_schema::boundary::bind(&ctx.working, &sp)
+                    .map_err(|message| IntentError::InvalidInput { message })?
+            } else {
+                Vec::new()
+            };
+            ctx.working.entities.insert(id, Arc::new(Entity::Space(sp)));
+            Ok(None)
+        }
         Intent::UpdateSpace {
             id,
             name,
@@ -3340,6 +3404,7 @@ fn execute_intent(
 
             let sid = allocate_id(&None, "space", &ctx.working, ctx.id_gen)?;
             let space = Entity::Space(SpaceEntity {
+                boundary_walls: Vec::new(),
                 id: sid.clone(),
                 name: space_name.clone(),
                 parent: Some(resolved_storey_id),
@@ -3422,6 +3487,7 @@ fn execute_intent(
             for (idx, poly) in detected.into_iter().enumerate() {
                 let sid = allocate_id(&None, "space", &ctx.working, ctx.id_gen)?;
                 let space = Entity::Space(SpaceEntity {
+                    boundary_walls: Vec::new(),
                     id: sid.clone(),
                     name: format!("Room {}", idx + 1),
                     parent: Some(resolved_storey_id.clone()),
@@ -7169,6 +7235,9 @@ fn clone_entity_for_group(
         Entity::Space(mut sp) => {
             sp.id = new_id;
             sp.parent = new_parent;
+            for edge in &mut sp.boundary_walls {
+                edge.wall_id = remap(&edge.wall_id);
+            }
             if !parent_cloned {
                 sp.geometry = xform_region2(&sp.geometry, offset, rot_z);
                 sp.base_offset += offset[2];

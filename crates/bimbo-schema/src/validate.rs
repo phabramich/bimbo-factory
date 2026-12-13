@@ -1165,6 +1165,16 @@ fn validate_entity_fields(
                 }
             }
             validate_region(eid, "geometry", &space.geometry, errors);
+            if !space.boundary_walls.is_empty() {
+                if let Err(message) = crate::boundary::check(index.model(), space) {
+                    errors.push(ValidationError::new(
+                        ValidationErrorCode::InvalidPolygon,
+                        Some(eid),
+                        Some("boundaryWalls"),
+                        message,
+                    ));
+                }
+            }
         }
         Entity::Zone(zone) => {
             if zone.space_ids.is_empty() {

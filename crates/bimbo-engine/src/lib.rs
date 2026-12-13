@@ -3,6 +3,7 @@
 pub mod canonical;
 pub mod clash;
 pub mod coordination;
+pub mod design;
 pub mod engine;
 pub mod error;
 pub mod query;
@@ -731,6 +732,7 @@ mod tests {
                 kind: StoreyKind::Typical,
             }),
             Entity::Space(SpaceEntity {
+                boundary_walls: Vec::new(),
                 id: "space:1".into(),
                 name: "Living".into(),
                 parent: Some("storey:1".into()),
@@ -1031,6 +1033,81 @@ mod tests {
             (compute_quantities("test", &model, None).total_gross_floor_area_m2 - 76.0).abs()
                 < 1e-8
         );
+    }
+
+    #[test]
+    fn design_impacts_snapshots_stacks_and_tolerances() {
+        use crate::design::{analyze, query_document, DesignQuery};
+        use serde_json::json;
+        let engine = BimEngine::in_memory();
+        engine.create_document(Some("d".into()), "Design").unwrap();
+        engine
+            .commit_patch(
+                "d",
+                "seed",
+                replace_tx("seed", 0, full_v02_entities()),
+                CommitMetadata::default(),
+            )
+            .unwrap();
+        let base = engine.get_snapshot("d").unwrap();
+        let Entity::Column(mut column) = base.entities["col:1"].as_ref().clone() else {
+            panic!()
+        };
+        column.id = "col:2".into();
+        column.parent = Some("storey:2".into());
+        column.span = VerticalSpan::Fixed { height: 3. };
+        column.base = [0.02, 0.];
+        let Entity::Opening(mut door) = base.entities["open:1"].as_ref().clone() else {
+            panic!()
+        };
+        door.name = "=SUM(1)".into();
+        let res = engine
+            .commit_patch(
+                "d",
+                "update",
+                replace_tx(
+                    "update",
+                    1,
+                    vec![Entity::Column(column), Entity::Opening(door)],
+                ),
+                CommitMetadata::default(),
+            )
+            .unwrap();
+        assert!(matches!(res, CommitResult::Committed { .. }));
+        let query = |value| -> DesignQuery { serde_json::from_value(value).unwrap() };
+        let test = |value| query_document(&engine, "d", &query(value)).unwrap();
+        let diff = test(
+            json!({"action":"compare","baseRevision":1,"from":"storey:1","to":"storey:1","layer":"openings"}),
+        );
+        assert_eq!(diff["pairs"][0]["status"], "fields");
+        assert_eq!(diff["left"][0]["name"], "Door");
+        let delta = test(json!({"action":"vertical"}));
+        assert_eq!(delta["rows"][0]["deltaMm"], 20.);
+        assert_eq!(
+            test(json!({"action":"vertical","toleranceMm":25}))["rows"],
+            json!([])
+        );
+        assert!(
+            test(json!({"action":"impact","entity":"mat:concrete"}))["after"]["down"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "open:1")
+        );
+        let head = engine.get_snapshot("d").unwrap();
+        let rows = crate::design::schedule_rows(&head, None);
+        assert!(crate::design::schedule_csv(&rows).contains("'=SUM(1)"));
+        assert!(rows
+            .iter()
+            .any(|r| r.group == "materials" && r.quantity > 0.));
+        assert!(analyze(
+            None,
+            &head,
+            &query(json!({"action":"vertical","toleranceMm":-1}))
+        )
+        .is_err());
+        assert!(query_document(&engine, "d", &query(json!({"revision":3}))).is_err());
+        assert_eq!(test(json!({"revision":1}))["revision"], 1);
     }
 
     #[test]
