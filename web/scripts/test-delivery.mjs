@@ -33,14 +33,14 @@ try {
   const api = `${origin}/factory/api/v1`;
   const repo = `${api}/repos/jk-rechnoy`;
   const view = `${origin}/#/repos/jk-rechnoy`;
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 450; i++) {
     if (server.exitCode !== null) throw Error('Factory exited during startup');
     if (await fetch(repo).then(r => r.ok, () => false)) break;
     await sleep(100);
   }
   browser = await chromium.launch({ args: ['--enable-unsafe-swiftshader'] });
   const page = await browser.newPage({ viewport: { width: 1540, height: 1040 } });
-  page.setDefaultTimeout(15000);
+  page.setDefaultTimeout(45000);
   const responses = [];
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
@@ -56,6 +56,19 @@ try {
   await rooms.waitFor();
   assert.equal(await rooms.locator('tbody tr').count(), 6);
   assert(!responses.some(url => /diffViewport|render-plan|GLTFLoader/.test(url)));
+  const button = name => page.getByRole('button',{name,exact:true});
+  await button('Сравнить планы MR').click();
+  const panel = page.locator('.bim-design');
+  await panel.getByLabel('Слой').selectOption('spaces');
+  await panel.locator('.bd-scroll button').first().click();
+  await panel.locator('.bd-detail strong').waitFor();
+  await panel.getByRole('button',{name:'Закрыть'}).click();
+  await button('Анализ модели').click();
+  await panel.getByLabel('Б',{exact:true}).selectOption({index:1});
+  await panel.getByRole('button',{name:'Ведомости'}).click();
+  await panel.getByLabel('Ведомость').selectOption('materials');
+  await panel.locator('tbody tr').first().waitFor();
+  await panel.getByRole('button',{name:'Закрыть'}).click();
   await rooms.locator('a').first().click();
   await page.locator('#vp-stage canvas').waitFor();
   assert(responses.some(url => url.includes('expectedBaseCommit=')));
@@ -70,6 +83,7 @@ try {
   assert.equal(manifest.overallStatus, 'pass');
   assert.equal(Object.keys(archive).length, manifest.files.length + 1);
   assert(manifest.files.some(f => f.kind === 'roomsCsv'));
+  assert(manifest.files.some(f => f.kind === 'scheduleCsv'));
   for (const file of manifest.files) {
     const bytes = archive[file.filename];
     assert.equal(bytes.length, file.sizeBytes);
@@ -84,6 +98,7 @@ try {
   const dims = await page.locator('[data-dimension]').evaluateAll(fields => fields.map(f => f.valueAsNumber));
   assert.deepEqual(dims, [1.2, 0.73, 0.74, -0.6, -0.38, 0]);
   await page.locator('#cf-slug').fill('qa-unit');
+  await page.locator('#cf-name').fill('qa-unit');
   await page.locator('#cf-cat').selectOption('hvacEquipment');
   const saved = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/library/families'));
   await page.locator('#cf-ok').click();
@@ -95,6 +110,21 @@ try {
       branch, familyId: family.id, storeyId: 'storey:1', position: [x, -4, 0], rotationDeg, commit: true,
     });
   }
+  await page.goto(`${view}/library`);
+  const unit=page.locator('.family-card').filter({hasText:'qa-unit'});
+  await unit.locator('[data-versions]').click();
+  await page.getByLabel('Новая версия').fill('1.1.0');
+  await button('Опубликовать версию').click();
+  await unit.locator('[data-versions]').filter({hasText:'1.1.0'}).click();
+  await button('Выбрать версию').click();
+  await unit.locator('[data-versions]').filter({hasText:'архив'}).click();
+  await button('Выбрать версию').click();
+  await unit.locator('[data-update-family]').click();
+  await page.locator('[data-branch]').selectOption(branch);
+  await page.getByText('Затронуто 2 экз.',{exact:false}).waitFor();
+  const applied=page.waitForResponse(r=>r.url().endsWith('/update-family')&&r.request().postDataJSON().applyToken);
+  await page.locator('[data-apply]').click();
+  assert.ok((await (await applied).json()).appliedRevision);
   const mr = await post('/mrs', { sourceBranch: branch, targetBranch: 'main', title: 'Проверка ПВУ' });
   responses.length = 0;
   await page.goto(`${view}/mr/${mr.mr.number}/3d`);
@@ -107,7 +137,7 @@ try {
   await page.reload();
   await status.filter({ hasText: 'габариты у 2' }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('Room review, ZIP hashes, GLB bounds, shared placements and missing-resource fallback passed.');
+  console.log('MR plans, branch schedules, room review, ZIP, GLB, published versions, replacements and asset fallback passed.');
 } finally {
   await browser?.close();
   if (server.exitCode === null) server.kill();

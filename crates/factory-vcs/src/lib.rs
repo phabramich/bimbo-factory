@@ -581,6 +581,48 @@ mod tests {
     }
 
     #[test]
+    fn catalog_archive_is_immutable_and_survives_v2_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("vcs.db");
+        let mut store = VcsStore::open(&db).unwrap();
+        let original = store.create_family(&default_family_records()[1]).unwrap();
+        drop(store);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE family_history; PRAGMA user_version=2;")
+            .unwrap();
+        let mut store = VcsStore::open(&db).unwrap();
+        let mut next = original.clone();
+        next.name = "New kitchen".into();
+        next.version = "2.1.0".into();
+        let saved = store.publish_family(&next, &original.version).unwrap();
+        assert_ne!(
+            evaluate_family(&original, &BTreeMap::new())
+                .unwrap()
+                .type_id,
+            evaluate_family(&saved, &BTreeMap::new()).unwrap().type_id
+        );
+        assert!(store.publish_family(&original, &next.version).is_err());
+        assert!(store.publish_family(&next, &original.version).is_err());
+        let mut invalid = next.clone();
+        invalid.version = "2.2".into();
+        invalid.name.clear();
+        assert!(store.publish_family(&invalid, &next.version).is_err());
+        drop(store);
+        let store = VcsStore::open(&db).unwrap();
+        assert_eq!(
+            store
+                .family_version(&original.slug, Some(&original.version))
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            store.family_versions(&original.id).unwrap(),
+            vec![saved, original]
+        );
+    }
+
+    #[test]
     fn parametric_and_static_family_evaluation_and_validation() {
         let families = default_family_records();
         assert_eq!(families.len(), 2);
@@ -590,7 +632,11 @@ mod tests {
             .find(|f| f.id == "fam:hvac-ahu-compact")
             .unwrap();
         let ahu_eval = evaluate_family(ahu, &BTreeMap::new()).unwrap();
-        assert_eq!(ahu_eval.type_id, "famtype:hvac-ahu-compact");
+        assert!(ahu_eval.type_id.starts_with("famtype:hvac-ahu-compact_"));
+        assert_eq!(
+            evaluate_family(ahu, &BTreeMap::new()).unwrap().type_id,
+            ahu_eval.type_id
+        );
         assert_eq!(ahu_eval.connectors.len(), 2);
         assert!((ahu_eval.bbox.max[0] - ahu_eval.bbox.min[0] - 1.2).abs() < 1e-6);
 
@@ -609,6 +655,13 @@ mod tests {
         let k_custom = evaluate_family(kitchen, &custom).unwrap();
         assert!((k_custom.bbox.max[0] - k_custom.bbox.min[0] - 3.6).abs() < 1e-6);
         assert_ne!(k_custom.type_id, k_default.type_id);
+        custom.insert("widthM".into(), serde_json::json!(3.6012));
+        let near = evaluate_family(kitchen, &custom).unwrap();
+        assert_ne!(near.type_id, k_custom.type_id);
+        assert_eq!(
+            near,
+            evaluate_family(kitchen, &near.resolved_params).unwrap()
+        );
         assert!(k_custom.bbox.max[2] < 1.2);
 
         let mut bad_nan = BTreeMap::new();
@@ -720,7 +773,7 @@ mod tests {
             if fam.id == "fam:hvac-ahu-compact" {
                 fam.asset_sha256 = Some(asset.sha256.clone());
             }
-            store.upsert_family(&fam).unwrap();
+            store.create_family(&fam).unwrap();
         }
         assert_eq!(store.count_families().unwrap(), 2);
         let loaded = store.get_family("param-kitchen-module").unwrap();

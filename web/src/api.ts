@@ -465,6 +465,17 @@ export interface EvaluatedFamily {
   metrics: Record<string, unknown>;
 }
 
+export interface FamilyUpdate {
+  types: {typeId:string;name:string;version:string;count:number}[];
+  token?:string;
+  revision?:number;
+  instances?:{id:string;name:string;storey:string}[];
+  before?:{name:string;bbox?:Aabb3;ports:number};
+  after?:{name:string;bbox?:Aabb3;ports:number};
+  diagnostics?:{message:string}[];
+  appliedRevision?:number;
+}
+
 export interface FamilyPreviewResponse {
   family: FamilyRecord;
   evaluated: EvaluatedFamily;
@@ -847,13 +858,23 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  previewFamily: (id: string, params: Record<string, unknown> = {}) =>
+  familyVersions: (id:string)=>fetchJson<FamilyRecord[]>(`/factory/api/v1/library/families/${encodeURIComponent(id)}/versions`),
+  publishFamily: (id:string, payload:Record<string,unknown>)=>
+    fetchJson<FamilyRecord>(`/factory/api/v1/library/families/${encodeURIComponent(id)}/versions`,{
+      method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
+    }),
+  updateFamily: (slug:string, payload:Record<string,unknown>)=>
+    fetchJson<FamilyUpdate>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/branches/update-family`,{
+      method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)
+    }),
+
+  previewFamily: (id: string, params: Record<string, unknown> = {}, version?:string) =>
     fetchJson<FamilyPreviewResponse>(
       `/factory/api/v1/library/families/${encodeURIComponent(id)}/preview`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ params }),
+        body: JSON.stringify({ params, version }),
       },
     ),
 
@@ -862,6 +883,7 @@ export const api = {
     payload: {
       branch: string;
       familyId: string;
+      version?:string;
       params: Record<string, unknown>;
       storeyId: string;
       position: Point3;

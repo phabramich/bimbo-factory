@@ -409,9 +409,9 @@ fn evaluate_kitchen_parametric(
     let include_sink = resolve_bool_param(sink_def, raw_params)?;
 
     let mut resolved_params = BTreeMap::new();
-    resolved_params.insert("widthM".to_owned(), json!(round3(width)));
-    resolved_params.insert("depthM".to_owned(), json!(round3(depth)));
-    resolved_params.insert("counterHeightM".to_owned(), json!(round3(counter_h)));
+    resolved_params.insert("widthM".to_owned(), json!(width));
+    resolved_params.insert("depthM".to_owned(), json!(depth));
+    resolved_params.insert("counterHeightM".to_owned(), json!(counter_h));
     resolved_params.insert("sections".to_owned(), json!(sections));
     resolved_params.insert("includeUpperCabinets".to_owned(), json!(include_upper));
     resolved_params.insert("includeSinkZone".to_owned(), json!(include_sink));
@@ -542,16 +542,6 @@ fn evaluate_kitchen_parametric(
         max: [half_w, depth, counter_h],
     });
 
-    let type_id = format!(
-        "famtype:{}_w{}_d{}_h{}_s{}_u{}_k{}",
-        family.slug,
-        (width * 100.0).round() as u32,
-        (depth * 100.0).round() as u32,
-        (counter_h * 100.0).round() as u32,
-        sections,
-        u8::from(include_upper),
-        u8::from(include_sink)
-    );
     let type_name = format!(
         "Кухня-линия {:.1}м ({} секц.{})",
         width,
@@ -578,7 +568,7 @@ fn evaluate_kitchen_parametric(
     Ok(EvaluatedFamily {
         family_id: family.id.clone(),
         family_slug: family.slug.clone(),
-        type_id,
+        type_id: String::new(),
         type_name,
         category: family.category,
         hosting: family.hosting,
@@ -593,6 +583,32 @@ fn evaluate_kitchen_parametric(
 }
 
 pub fn evaluate_family(
+    family: &FamilyRecord,
+    raw_params: &BTreeMap<String, Value>,
+) -> Result<EvaluatedFamily, VcsError> {
+    if let Some(key) = raw_params
+        .keys()
+        .find(|key| !family.params_schema.iter().any(|d| &d.key == *key))
+    {
+        return Err(VcsError::InvalidArgument(format!(
+            "Unknown parameter '{key}'"
+        )));
+    }
+    let mut result = evaluate_definition(family, raw_params)?;
+    // Include the complete evaluated geometry. Millimetre variants used to
+    // collide because the human-readable ID rounded dimensions to centimetres.
+    let key = bimbo_engine::fingerprint_value(&json!([
+        family.id,
+        family.version,
+        result.resolved_params,
+        result.shape,
+        result.connectors
+    ]));
+    result.type_id = format!("famtype:{}_{}", family.slug, &key[..24]);
+    Ok(result)
+}
+
+fn evaluate_definition(
     family: &FamilyRecord,
     raw_params: &BTreeMap<String, Value>,
 ) -> Result<EvaluatedFamily, VcsError> {
@@ -651,7 +667,7 @@ pub fn evaluate_family(
     Ok(EvaluatedFamily {
         family_id: family.id.clone(),
         family_slug: family.slug.clone(),
-        type_id: format!("famtype:{}", family.slug),
+        type_id: String::new(),
         type_name: family.name.clone(),
         category: family.category,
         hosting: family.hosting,

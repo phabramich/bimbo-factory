@@ -108,7 +108,14 @@ impl FactoryState {
             if !needs_seed {
                 continue;
             }
-            let saved = self.lock_vcs()?.upsert_family(&fam)?;
+            let saved = {
+                let mut vcs = self.lock_vcs()?;
+                match vcs.get_family(&fam.id) {
+                    Ok(saved) => saved,
+                    Err(VcsError::NotFound(_)) => vcs.create_family(&fam)?,
+                    Err(e) => return Err(e.into()),
+                }
+            };
             if saved.asset_sha256.is_none() {
                 let eval = evaluate_family(&saved, &BTreeMap::new())?;
                 let glb_bytes = build_family_preview_glb(&eval)?;
@@ -126,7 +133,7 @@ impl FactoryState {
                     &glb_bytes,
                     "bim-standards-lib",
                 )?;
-                let _ = self.engine.put_asset("glb", &glb_bytes);
+                self.engine.put_asset("glb", &glb_bytes)?;
                 self.lock_vcs()?
                     .set_family_asset_sha256(&saved.id, &asset.sha256)?;
             }

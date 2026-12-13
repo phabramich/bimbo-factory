@@ -23,7 +23,7 @@ use crate::model::{
     ThreadStatus,
 };
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS repo (
@@ -200,6 +200,12 @@ CREATE TABLE IF NOT EXISTS family_library (
   updated_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_family_slug ON family_library(slug);
+CREATE TABLE IF NOT EXISTS family_history (
+  family_id TEXT NOT NULL REFERENCES family_library(id),
+  version TEXT NOT NULL,
+  record_json TEXT NOT NULL,
+  PRIMARY KEY (family_id, version)
+);
 "#;
 
 pub fn now_ms() -> i64 {
@@ -346,7 +352,7 @@ impl VcsStore {
         )?;
 
         let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if user_version != 0 && user_version != 1 && user_version != SCHEMA_VERSION {
+        if !(0..=SCHEMA_VERSION).contains(&user_version) {
             return Err(VcsError::Storage(format!(
                 "unsupported VCS SQLite schema version: {user_version}"
             )));
@@ -1678,8 +1684,89 @@ impl VcsStore {
 
     // ---------- Family Library ----------
 
-    pub fn upsert_family(&mut self, record: &FamilyRecord) -> Result<FamilyRecord, VcsError> {
-        self.write_family(record, true)
+    /// The current row is also the first published version when opening a v2
+    /// database. Archive it atomically before switching the catalog pointer.
+    pub fn publish_family(
+        &mut self,
+        record: &FamilyRecord,
+        expected: &str,
+    ) -> Result<FamilyRecord, VcsError> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let current = self.get_family(&record.id)?;
+        if current.version != expected {
+            return Err(VcsError::AlreadyExists(format!(
+                "Версия изменилась на {}. Обновите библиотеку.",
+                current.version
+            )));
+        }
+        if current.slug != record.slug
+            || current.kind != record.kind
+            || current.hosting != record.hosting
+            || current.category != record.category
+        {
+            return Err(VcsError::InvalidArgument(
+                "Несовместимый выпуск. Создайте отдельное семейство.".into(),
+            ));
+        }
+        if record.version == current.version
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM family_history WHERE family_id=?1 AND version=?2)",
+                params![current.id, record.version],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(VcsError::AlreadyExists(format!(
+                "Версия {} уже опубликована",
+                record.version
+            )));
+        }
+        tx.execute(
+            "INSERT INTO family_history(family_id,version,record_json) VALUES (?1,?2,?3)",
+            params![
+                current.id,
+                current.version,
+                serde_json::to_string(&current)?
+            ],
+        )?;
+        let saved = self.write_family(record, true)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    pub fn family_version(
+        &self,
+        id: &str,
+        version: Option<&str>,
+    ) -> Result<FamilyRecord, VcsError> {
+        let head = self.get_family(id)?;
+        let Some(v) = version.filter(|v| *v != head.version) else {
+            return Ok(head);
+        };
+        let raw: String = self
+            .conn
+            .query_row(
+                "SELECT record_json FROM family_history WHERE family_id=?1 AND version=?2",
+                params![head.id, v],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| VcsError::NotFound(format!("Не найдено семейство {id}@{v}")))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn family_versions(&self, id: &str) -> Result<Vec<FamilyRecord>, VcsError> {
+        let head = self.get_family(id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT record_json FROM family_history WHERE family_id=?1 ORDER BY rowid DESC",
+        )?;
+        let mut out = vec![head];
+        for row in stmt.query_map([&out[0].id], |row| row.get::<_, String>(0))? {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
     }
 
     pub fn create_family(&mut self, record: &FamilyRecord) -> Result<FamilyRecord, VcsError> {
@@ -1687,11 +1774,20 @@ impl VcsStore {
     }
 
     fn write_family(
-        &mut self,
+        &self,
         record: &FamilyRecord,
         allow_update: bool,
     ) -> Result<FamilyRecord, VcsError> {
         let clean_slug = validate_slug(&record.slug)?;
+        if record.version.is_empty()
+            || record.version.len() > 48
+            || !record
+                .version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+        {
+            return Err(VcsError::InvalidArgument("Версия должна содержать от 1 до 48 знаков. Допустимы латинские буквы, цифры и .-_+".into()));
+        }
         let clean_name = record.name.trim();
         if clean_name.is_empty() || clean_name.chars().count() > 256 {
             return Err(VcsError::InvalidArgument(
@@ -1728,6 +1824,8 @@ impl VcsStore {
                asset_sha256 = COALESCE(excluded.asset_sha256, family_library.asset_sha256),
                params_schema_json = excluded.params_schema_json,
                definition_json = excluded.definition_json,
+               created_by = excluded.created_by,
+               created_at_ms = excluded.created_at_ms,
                updated_at_ms = excluded.updated_at_ms
              WHERE ?17 AND family_library.id = excluded.id AND family_library.slug = excluded.slug",
             params![
@@ -1765,7 +1863,7 @@ impl VcsStore {
     ) -> Result<(), VcsError> {
         let ts = now_ms();
         self.conn.execute(
-            "UPDATE family_library SET asset_sha256 = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            "UPDATE family_library SET asset_sha256 = ?1, updated_at_ms = ?2 WHERE id = ?3 AND asset_sha256 IS NULL",
             params![sha256, ts, family_id],
         )?;
         Ok(())

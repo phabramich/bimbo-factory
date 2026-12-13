@@ -6,6 +6,7 @@ pub mod error;
 pub mod routes;
 pub mod schedules;
 pub mod state;
+mod versions;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -122,6 +123,14 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
         .route(
             "/factory/api/v1/library/families/{id}",
             get(routes::get_family),
+        )
+        .route(
+            "/factory/api/v1/library/families/{id}/versions",
+            get(versions::history).post(versions::publish),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/branches/update-family",
+            post(versions::update),
         )
         .route(
             "/factory/api/v1/library/families/{id}/preview",
@@ -1452,6 +1461,86 @@ mod tests {
             .unwrap();
         assert!(ws_doc.entities.contains_key(&ftype_id));
         assert!(ws_doc.entities.contains_key(&inst_id));
+
+        let base = "/factory/api/v1/library/families/fam:param-kitchen-module";
+        let release = json!({"expectedVersion":"2.0.0","version":"2.1.0","name":"Кухня 3200","description":"Новые размеры","params":{"widthM":3.2}});
+        let (st, latest) = send_json(
+            &app,
+            Method::POST,
+            &format!("{base}/versions"),
+            Some(release.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{latest}");
+        assert_eq!(
+            send_json(
+                &app,
+                Method::POST,
+                &format!("{base}/versions"),
+                Some(release)
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        let (_, old) = send_json(
+            &app,
+            Method::POST,
+            &format!("{base}/preview"),
+            Some(json!({"version":"2.0.0"})),
+        )
+        .await;
+        assert_eq!(old["evaluated"]["metrics"]["widthM"], 2.4);
+        let (_, new) = send_json(
+            &app,
+            Method::POST,
+            &format!("{base}/preview"),
+            Some(json!({"version":"2.1.0"})),
+        )
+        .await;
+        assert_eq!(new["evaluated"]["metrics"]["widthM"], 3.2);
+        assert_ne!(new["family"]["assetSha256"], old["family"]["assetSha256"]);
+        let route = "/factory/api/v1/repos/jk-rechnoy/branches/update-family";
+        let mut query = json!({"branch":"opt/spacious-apartments","familyId":"fam:param-kitchen-module","version":"2.1.0","fromType":ftype_id});
+        let (st, plan) = send_json(&app, Method::POST, route, Some(query.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{plan}");
+        assert_eq!(plan["instances"][0]["id"], inst_id);
+        assert_eq!(
+            state
+                .engine
+                .get_snapshot("ws:jk-rechnoy:opt__spacious-apartments")
+                .unwrap(),
+            ws_doc
+        );
+        query["applyToken"] = plan["token"].clone();
+        let mut wrong = query.clone();
+        wrong["params"] = json!({"widthM":2.2});
+        assert_eq!(
+            send_json(&app, Method::POST, route, Some(wrong)).await.0,
+            StatusCode::CONFLICT
+        );
+        let (st, updated) = send_json(&app, Method::POST, route, Some(query.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{updated}");
+        assert_eq!(updated["appliedRevision"], ws_doc.revision + 1);
+        assert_eq!(
+            send_json(&app, Method::POST, route, Some(query)).await.0,
+            StatusCode::CONFLICT
+        );
+        let updated = state
+            .engine
+            .get_snapshot("ws:jk-rechnoy:opt__spacious-apartments")
+            .unwrap();
+        assert_eq!(updated.entities[&ftype_id], ws_doc.entities[&ftype_id]);
+        let current = json!(updated.entities[&inst_id]);
+        assert_eq!(current["typeId"], new["evaluated"]["typeId"]);
+        assert_eq!(
+            current["placement"],
+            json!(ws_doc.entities[&inst_id])["placement"]
+        );
+        assert_eq!(
+            current["externalRef"]["sourceId"],
+            "fam:param-kitchen-module@2.1.0"
+        );
 
         let (st, commit_ifc) = send_raw(
             &app,

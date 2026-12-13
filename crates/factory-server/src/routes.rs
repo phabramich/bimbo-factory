@@ -179,6 +179,7 @@ pub struct CreateFamilyRequest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewFamilyRequest {
+    pub version: Option<String>,
     #[serde(default)]
     pub params: BTreeMap<String, Value>,
 }
@@ -194,6 +195,7 @@ pub struct FamilyPreviewResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstantiateFamilyRequest {
+    pub version: Option<String>,
     pub branch: String,
     pub family_id: String,
     #[serde(default)]
@@ -2043,6 +2045,29 @@ fn build_family_intent_batch(
     instance_name: &str,
     placement: HostPlacement,
 ) -> Intent {
+    let (mut items, lib_meta) = library_definitions(live_opt, family, eval);
+    items.push(BatchItem {
+        as_ref: None,
+        intent: Box::new(Intent::PlaceFamilyInstance {
+            id: instance_id.map(ToOwned::to_owned),
+            storey_id: storey_id.to_owned(),
+            type_id: eval.type_id.clone(),
+            name: instance_name.to_owned(),
+            placement,
+            mirrored: false,
+            material_override_id: None,
+            scale: None,
+            meta: Some(lib_meta),
+        }),
+    });
+    Intent::Batch { items }
+}
+
+pub(crate) fn library_definitions(
+    live_opt: Option<&BimboModel>,
+    family: &FamilyRecord,
+    eval: &EvaluatedFamily,
+) -> (Vec<BatchItem>, EntityMeta) {
     let mut items = Vec::new();
 
     for mat in &eval.required_materials {
@@ -2092,23 +2117,7 @@ fn build_family_intent_batch(
             }),
         });
     }
-
-    items.push(BatchItem {
-        as_ref: None,
-        intent: Box::new(Intent::PlaceFamilyInstance {
-            id: instance_id.map(ToOwned::to_owned),
-            storey_id: storey_id.to_owned(),
-            type_id: eval.type_id.clone(),
-            name: instance_name.to_owned(),
-            placement,
-            mirrored: false,
-            material_override_id: None,
-            scale: None,
-            meta: Some(lib_meta),
-        }),
-    });
-
-    Intent::Batch { items }
+    (items, lib_meta)
 }
 
 pub async fn list_families(
@@ -2212,7 +2221,9 @@ pub async fn preview_family(
 ) -> Result<Json<FamilyPreviewResponse>, FactoryApiError> {
     state.ensure_default_library_seeded()?;
     let body = req.map(|r| r.0).unwrap_or_default();
-    let family = state.lock_vcs()?.get_family(&id)?;
+    let family = state
+        .lock_vcs()?
+        .family_version(&id, body.version.as_deref())?;
     let evaluated = evaluate_family(&family, &body.params)?;
     let intent_batch = build_family_intent_batch(
         None,
@@ -2253,7 +2264,7 @@ pub async fn instantiate_family_on_branch(
         let vcs = state.lock_vcs()?;
         let repo = vcs.get_repo_by_slug(&slug)?;
         let branch = vcs.get_branch(&repo.id, &req.branch)?;
-        let family = vcs.get_family(&req.family_id)?;
+        let family = vcs.family_version(&req.family_id, req.version.as_deref())?;
         (repo.id, branch, family)
     };
     if branch.protected && req.commit {
@@ -2270,12 +2281,15 @@ pub async fn instantiate_family_on_branch(
 
     if let Some(sha) = &family.asset_sha256 {
         if state.engine.get_asset(sha)?.is_none() {
-            if let Some(blob) = state.lock_vcs()?.get_factory_asset(sha)? {
-                let _ = state.engine.put_asset(&blob.meta.format, &blob.data);
-            }
+            let blob = state
+                .lock_vcs()?
+                .get_factory_asset(sha)?
+                .ok_or_else(|| VcsError::NotFound(format!("Не найден файл семейства {sha}")))?;
+            state.engine.put_asset(&blob.meta.format, &blob.data)?;
         }
     }
 
+    crate::versions::check_target(&live, &family, &evaluated)?;
     let instance_id = format!(
         "inst:lib_{}_{}",
         family.slug.replace('-', "_"),
@@ -2359,7 +2373,7 @@ pub async fn instantiate_family_on_branch(
     }))
 }
 
-fn commit_compiled_to_workspace(
+pub(crate) fn commit_compiled_to_workspace(
     state: &FactoryState,
     workspace_doc_id: &str,
     compiled: &bimbo_intents::CompiledIntent,

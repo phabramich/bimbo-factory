@@ -165,7 +165,7 @@ export async function renderLibraryPage(
   await Promise.all(
     families.map(async (fam) => {
       try {
-        const pv = await api.previewFamily(fam.id, currentParams.get(fam.id) ?? {});
+        const pv = await api.previewFamily(fam.id, currentParams.get(fam.id) ?? {},fam.version);
         previews.set(fam.id, pv);
       } catch {
         // leave empty on preview error
@@ -350,7 +350,7 @@ export async function renderLibraryPage(
         <div class="modal" style="max-width:560px;">
           <h3 style="margin-top:0;">Вставить семейство в модель</h3>
           <div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">
-            <b>${esc(pv.evaluated.typeName)}</b>
+            <b>${esc(pv.evaluated.typeName)} · v${esc(fam.version)}</b>
             <span class="mono" style="margin-left:6px;font-size:11.5px;">(${esc(pv.evaluated.typeId)})</span>
           </div>
           <div style="display:flex;flex-direction:column;gap:10px;" id="ins-form">
@@ -490,7 +490,8 @@ export async function renderLibraryPage(
         const res = await api.instantiateFamily(targetSlug, {
           branch,
           familyId: fam.id,
-          params: currentParams.get(fam.id) ?? {},
+          version:fam.version,
+          params: pv.evaluated.resolvedParams,
           storeyId,
           position: pos,
           rotationDeg,
@@ -525,6 +526,8 @@ export async function renderLibraryPage(
     });
   };
 
+  const chosenVersions = new Map<string,FamilyRecord>();
+  const sequence = new Map<string,number>();
   const renderPage = () => {
     const paramCount = families.filter((f) => f.kind === 'parametric').length;
     const staticCount = families.filter((f) => f.kind === 'static').length;
@@ -581,7 +584,8 @@ export async function renderLibraryPage(
       });
 
       const grid = body.querySelector<HTMLElement>('#families-grid')!;
-      filtered.forEach((fam) => {
+      filtered.forEach((latest) => {
+        const fam=chosenVersions.get(latest.id)??latest;
         const card = document.createElement('div');
         card.className = 'card family-card';
 
@@ -604,7 +608,7 @@ export async function renderLibraryPage(
                   }
                   <span class="badge badge-muted mono">${esc(fam.category)}</span>
                   ${fam.ifcClassHint ? `<span class="badge badge-muted mono">${esc(fam.ifcClassHint)}</span>` : ''}
-                  <span class="badge badge-muted mono">v${esc(fam.version)}</span>
+                  <button class="btn btn-sm" data-versions>Версии · v${esc(fam.version)}${fam.version===latest.version?'':' · архив'}</button>
                 </div>
                 <h3 style="margin:8px 0 4px;font-size:16px;">${esc(fam.name)}</h3>
               </div>
@@ -684,20 +688,47 @@ export async function renderLibraryPage(
                 }
                 <button class="btn btn-sm" data-show-intent>📋 Intent JSON (MCP)</button>
               </div>
+              ${repoSlug?'<button class="btn btn-sm" data-update-family>Заменить тип в ветке</button>':''}
               <button class="btn btn-primary btn-sm" data-insert-family>➕ Вставить в модель</button>
             </div>
           `;
 
+          card.querySelector('[data-versions]')?.addEventListener('click',async()=>{
+            if(!pv)return;
+            try{
+              const {showVersions}=await import('../components/versions');
+              await showVersions(modalEl,fam,pv,assets,ctx,async chosen=>{
+                const next=await api.previewFamily(chosen.id,{},chosen.version);
+                previews.set(chosen.id,next);
+                currentParams.set(chosen.id,{...next.evaluated.resolvedParams});
+                chosenVersions.set(chosen.id,chosen);
+                renderPage();
+              },()=>renderLibraryPage(root,ctx,{repoSlug,initialTab:'families'}));
+            }catch(err){ctx.toast(String(err),true)}
+          });
+          card.querySelector('[data-update-family]')?.addEventListener('click',async()=>{
+            if(!repoSlug||!pv)return;
+            try{
+              const {showUpdate}=await import('../components/versions');
+              await showUpdate(modalEl,repoSlug,pv,ctx);
+            }catch(err){ctx.toast(String(err),true)}
+          });
           let timer: number | null = null;
           const scheduleRefreshPreview = () => {
             if (timer !== null) window.clearTimeout(timer);
+            const ticket=(sequence.get(fam.id)??0)+1;
+            sequence.set(fam.id,ticket);
+            card.querySelectorAll<HTMLButtonElement>('button').forEach(b=>b.disabled=true);
             timer = window.setTimeout(async () => {
               try {
-                const nextPv = await api.previewFamily(fam.id, currentParams.get(fam.id) ?? {});
+                const nextPv = await api.previewFamily(fam.id, currentParams.get(fam.id) ?? {},fam.version);
+                if(ticket!==sequence.get(fam.id)||!card.isConnected)return;
                 previews.set(fam.id, nextPv);
                 drawCard();
               } catch (err) {
-                ctx.toast(String(err), true);
+                if(ticket!==sequence.get(fam.id)||!card.isConnected)return;
+                currentParams.set(fam.id,{...pv?.evaluated.resolvedParams});
+                drawCard();ctx.toast(String(err), true);
               }
             }, 90);
           };
