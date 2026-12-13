@@ -753,6 +753,18 @@ pub async fn trace_mep_system(
     Ok(Json(trace))
 }
 
+pub async fn design(
+    State(state): State<ServerState>,
+    Path(doc_id): Path<String>,
+    Json(query): Json<bimbo_engine::design::DesignQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(bimbo_engine::design::query_document(
+        &state.engine,
+        &doc_id,
+        &query,
+    )?))
+}
+
 pub async fn get_coordination(
     State(state): State<ServerState>,
     Path(doc_id): Path<String>,

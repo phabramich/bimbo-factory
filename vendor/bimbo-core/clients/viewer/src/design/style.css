@@ -1,0 +1,238 @@
+dialog.bim-design {
+  --ink: #192a38;
+  --muted: #586d7b;
+  --line: #dbe4e9;
+  --accent: #006968;
+  color-scheme: light;
+  background: white;
+  color: var(--ink);
+  width: min(1250px, 96vw);
+  height: 92dvh;
+  max-width: 96vw;
+  max-height: 94dvh;
+  margin: auto;
+  padding: 20px;
+  box-sizing: border-box;
+  font:
+    14px/1.4 system-ui,
+    sans-serif;
+  border: 0;
+  border-radius: 14px;
+  box-shadow: 0 12px 70px #11263140;
+}
+dialog.bim-design[open],
+.bim-design .bd-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+.bim-design::backdrop {
+  background: #0b1c2d80;
+  backdrop-filter: blur(3px);
+}
+.bim-design .bd-body {
+  flex: 1;
+  background: white;
+  padding: 0;
+  overflow: auto;
+}
+.bim-design :is(.bd-top, .bd-tabs, .bd-tools, .bd-legend) {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.bim-design .bd-top strong {
+  font-size: 20px;
+}
+.bim-design .bd-top button {
+  margin-left: auto;
+}
+.bim-design :is(small, .bd-top span, label) {
+  font-size: 12px;
+  color: var(--muted);
+}
+.bim-design label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+.bim-design :is(input, select, button) {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  min-height: 31px;
+  color: var(--ink);
+  font: 500 13px/1.35 system-ui;
+  background: #fff;
+  padding: 6px 9px;
+  width: auto;
+  box-shadow: none;
+  height: auto;
+}
+.bim-design input[type='number'] {
+  width: 78px;
+}
+.bim-design select {
+  max-width: 225px;
+}
+.bim-design button {
+  cursor: pointer;
+  white-space: normal;
+}
+.bim-design button:hover,
+.bim-design button.active {
+  background: #e2f5f2;
+  color: #005150;
+}
+.bim-design .bd-tabs {
+  border-bottom: 1px solid var(--line);
+  gap: 0;
+}
+.bim-design .bd-tabs button {
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+  padding: 9px 14px;
+}
+.bim-design .bd-tabs button.active {
+  border-color: var(--accent);
+  background: white;
+  color: var(--accent);
+}
+.bim-design .bd-tools:empty {
+  display: none;
+}
+.bim-design .bd-split {
+  display: grid;
+  grid-template-columns: 1fr minmax(225px, 25%);
+  flex: 1;
+  min-height: 280px;
+  gap: 10px;
+}
+.bim-design .bd-map {
+  position: relative;
+  background: #f4f8fa;
+  border-radius: 10px;
+  overflow: hidden;
+}
+.bim-design .bd-map svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: grab;
+}
+.bim-design .bd-map path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  cursor: pointer;
+}
+.bim-design .bd-map path.closed {
+  fill: currentColor;
+  fill-opacity: 0.09;
+  fill-rule: evenodd;
+  pointer-events: stroke;
+}
+.bim-design .bd-map path.both {
+  color: #7d919e;
+  stroke-width: 1.35;
+}
+.bim-design .bd-map path.old,
+.bim-design .bd-old {
+  color: #bd4147;
+}
+.bim-design .bd-map path.new,
+.bim-design .bd-new {
+  color: #007777;
+}
+.bim-design .bd-map path.picked,
+.bim-design .bd-map path:hover {
+  stroke-width: 4;
+  filter: drop-shadow(0 1px 3px #11263145);
+}
+.bim-design .bd-legend,
+.bim-design .bd-detail {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  background: #fffffff5;
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  max-width: 94%;
+}
+.bim-design .bd-detail {
+  top: auto;
+  bottom: 10px;
+  overflow-wrap: anywhere;
+  box-shadow: 0 3px 14px #1232;
+}
+.bim-design .bd-detail:empty {
+  display: none;
+}
+.bim-design .bd-scroll,
+.bim-design .bd-table {
+  overflow: auto;
+  min-height: 0;
+}
+.bim-design .bd-scroll button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 10px;
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+}
+.bim-design .bd-scroll small {
+  display: block;
+  margin-top: 3px;
+}
+.bim-design table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.bim-design :is(td, th) {
+  border-bottom: 1px solid var(--line);
+  padding: 8px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.bim-design th {
+  position: sticky;
+  top: 0;
+  background: #f1f5f7;
+  z-index: 1;
+}
+.bim-design tbody tr:hover {
+  background: #f6fafb;
+}
+@media (max-width: 750px) {
+  dialog.bim-design[open] {
+    display: block;
+    padding: 12px;
+  }
+  .bim-design .bd-split {
+    display: block;
+  }
+  .bim-design .bd-map {
+    height: 56vh;
+  }
+  .bim-design .bd-scroll {
+    height: 240px;
+  }
+  .bim-design .bd-table {
+    max-height: 60vh;
+  }
+  .bim-design .bd-tools {
+    margin: 8px 0;
+  }
+}

@@ -43,6 +43,7 @@ export interface BimboTool extends BimboToolInfo {
 }
 
 export interface BimboSdkContext {
+  hasBoundRooms?: () => boolean;
   getDocId: () => string | null;
   getRevision: () => number;
   getSelection: () => string | null;
@@ -263,7 +264,21 @@ export function createBimboSdk(ctx: BimboSdkContext): BimboSdkHandle {
       });
     },
 
-    commit: (intent, requestId) => write(0, (id, base) => commitIntent(id, base, intent, requestId)),
+    commit: (intent, requestId) => write(0, async (id, base) => {
+      if (ctx.hasBoundRooms?.()) {
+        const plan = await sdk.plan(intent) as {
+          patch: { baseRevision: number };
+          spaceChanges?: { id: string; name: string; beforeM2: number; afterM2: number }[];
+        };
+        if (plan.patch.baseRevision !== base || id !== ctx.getDocId()) throw Error(tx('Model changed. Select again.'));
+        if (plan.spaceChanges?.length) {
+          const changes = plan.spaceChanges.map(r => `${r.name} (${r.id})  ${r.beforeM2.toFixed(2)} → ${r.afterM2.toFixed(2)} м²`);
+          if (!await sdk.review('Изменятся границы помещений', changes.join(' · '))) throw Error('Изменение отменено');
+        }
+        if (id !== ctx.getDocId() || base !== ctx.getRevision() || !writable()) throw Error(tx('Model changed. Select again.'));
+      }
+      return commitIntent(id, base, intent, requestId);
+    }),
     undo: (requestId) =>
       write(-1, (id, baseRevision) =>
         postJson('/api/v1/docs/' + encodeURIComponent(id) + '/undo', {

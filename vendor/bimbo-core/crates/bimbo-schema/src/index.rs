@@ -14,7 +14,15 @@ use crate::geometry::{
 use crate::model::BimboModel;
 use crate::EPS;
 
+#[derive(Clone, Copy)]
+struct LevelFrame<'a> {
+    building: Option<&'a str>,
+    section: Option<&'a str>,
+    elevation: Option<f64>,
+}
+
 pub struct ModelIndex<'a> {
+    level_frames: BTreeMap<&'a str, LevelFrame<'a>>,
     model: &'a BimboModel,
     children_by_parent: BTreeMap<&'a str, Vec<&'a Entity>>,
     entities_by_type: BTreeMap<EntityType, Vec<&'a Entity>>,
@@ -271,7 +279,8 @@ impl<'a> ModelIndex<'a> {
             }
         }
 
-        Self {
+        let mut index = Self {
+            level_frames: BTreeMap::new(),
             model,
             children_by_parent,
             entities_by_type,
@@ -286,7 +295,23 @@ impl<'a> ModelIndex<'a> {
             cables_by_carrier,
             groups_by_member,
             coverings_by_host,
+        };
+        // One disposable frame per level/shaft avoids repeated parent walks in
+        // every shaft × slab query. Keep indexes without shafts lightweight.
+        if !index.entities_of_type(EntityType::Shaft).is_empty() {
+            for ty in [EntityType::Storey, EntityType::Shaft] {
+                for e in index.entities_of_type(ty).to_vec() {
+                    let id = e.id();
+                    let frame = LevelFrame {
+                        building: index.building_of(id),
+                        section: index.section_of(id),
+                        elevation: index.world_placement_of_storey(id).map(|p| p.position[2]),
+                    };
+                    index.level_frames.insert(id, frame);
+                }
+            }
         }
+        index
     }
 
     pub fn model(&self) -> &'a BimboModel {
@@ -685,6 +710,9 @@ impl<'a> ModelIndex<'a> {
 
     /// World Z elevation of a `Storey` (`Building.z + Section.z + Storey.elevation`).
     pub fn world_z_of_storey(&self, storey_id: &str) -> Option<f64> {
+        if let Some(frame) = self.level_frames.get(storey_id) {
+            return frame.elevation;
+        }
         self.world_placement_of_storey(storey_id)
             .map(|p| p.position[2])
     }
@@ -739,11 +767,13 @@ impl<'a> ModelIndex<'a> {
     }
 
     fn shaft_overlaps(&self, shaft: &ShaftEntity, storey_id: &str, bottom: f64, top: f64) -> bool {
-        if self.building_of(&shaft.id) != self.building_of(storey_id)
-            || self
-                .section_of(&shaft.id)
-                .is_some_and(|s| Some(s) != self.section_of(storey_id))
-        {
+        let (Some(a), Some(b)) = (
+            self.level_frames.get(shaft.id.as_str()),
+            self.level_frames.get(storey_id),
+        ) else {
+            return false;
+        };
+        if a.building != b.building || a.section.is_some() && a.section != b.section {
             return false;
         }
         let (Some(base), Some(end)) = (

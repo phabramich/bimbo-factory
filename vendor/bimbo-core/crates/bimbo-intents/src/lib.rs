@@ -1607,6 +1607,47 @@ mod tests {
         assert_eq!(compiled_room.created_ids.len(), 5); // 4 walls + 1 space
         let m7 = apply_compiled(&m6, &compiled_room);
 
+        let room_id = compiled_room
+            .created_ids
+            .iter()
+            .find(|id| matches!(m7.entities[*id].as_ref(), Entity::Space(_)))
+            .unwrap();
+        let bind = Intent::BindSpaceWalls {
+            id: room_id.clone(),
+            enabled: true,
+        };
+        let bound = apply_compiled(&m7, &compile_intent(&m7, &bind, "bind", &mut gen).unwrap());
+        let Entity::Space(room) = bound.entities[room_id].as_ref() else {
+            panic!()
+        };
+        assert_eq!(room.boundary_walls.len(), 4);
+        let move_wall = |x: f64| -> Intent {
+            serde_json::from_value(serde_json::json!({
+                "type":"updateWall","id":room.boundary_walls[1].wall_id,
+                "curve":{"kind":"line","start":[x,0.],"end":[x,4.]}
+            }))
+            .unwrap()
+        };
+        let moved = compile_intent(&bound, &move_wall(4.), "move", &mut gen).unwrap();
+        assert_eq!(moved.updated_ids.len(), 2);
+        let projected = apply_compiled(&bound, &moved);
+        let Entity::Space(resized) = projected.entities[room_id].as_ref() else {
+            panic!()
+        };
+        assert_eq!(resized.geometry.area(), 16.);
+        assert_eq!(resized.number, room.number);
+        assert!(compile_intent(&bound, &move_wall(8.), "gap", &mut gen).is_err());
+        let manual = compile_intent(&m7, &move_wall(4.), "manual", &mut gen).unwrap();
+        assert_eq!(manual.updated_ids.len(), 1);
+        assert!(validate_model(&{
+            let mut raw = bound.clone();
+            let id = &room.boundary_walls[1].wall_id;
+            raw.entities
+                .insert(id.clone(), projected.entities[id].clone());
+            raw
+        })
+        .is_err());
+
         // 7. DetectSpacesFromWalls on storey:3 (4 walls forming a closed 6x4 box)
         let walls_s3 = Intent::CreateWallChain {
             storey_id: "storey:3".into(),

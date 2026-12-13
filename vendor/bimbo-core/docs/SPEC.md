@@ -853,3 +853,9 @@ To keep JSON documents small and LLM contexts clean:
 | `Space.geometry: Polygon2` | `Region2::Polygon(geometry)` + `number: None` + `unheated: false` |
 | `Building` / `Storey` | add defaults `kind: "other"` / `kind: "typical"` |
 | All entities | empty `EntityMeta` (`mark: None`, `phase: None`, `classification: []`, `externalRef: None`) |
+
+### T19.1 Optional Space constraints (0.5 additive extension)
+
+An absent or empty `Space.boundaryWalls` leaves the explicit region manual. Reading never solves constraints. For a simple polygon without holes, one ordered `{wallId, side}` per outer edge references a straight upright room-bounding wall on the same storey. Center follows the axis, left/right follow the corresponding physical face. Adjacent finite lines must intersect at the stored vertex within EPS. The canonical region stays explicit. A raw transaction must include any necessary region replacements.
+
+`bindSpaceWalls {id, enabled}` accepts exactly one matching host per edge or clears all links. Intent compilation resolves unchanged bound outlines once after a batch, before validation and diff. Missing support, a gap or an invalid loop requires repair or explicit detach. Interior partitions never create, merge or renumber spaces automatically. Older readers can display the region but can drop the constraint on write. Upgrade editors before using this opt-in field.

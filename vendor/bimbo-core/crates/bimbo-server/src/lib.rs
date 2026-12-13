@@ -164,6 +164,7 @@ pub fn build_router_with_viewer(state: ServerState, viewer_dir: Option<PathBuf>)
             get(routes::get_quantities),
         )
         .route("/api/docs/{doc_id}/quantities", get(routes::get_quantities))
+        .route("/api/v1/docs/{doc_id}/design", post(routes::design))
         .route(
             "/api/v1/docs/{doc_id}/coordination",
             get(routes::get_coordination),

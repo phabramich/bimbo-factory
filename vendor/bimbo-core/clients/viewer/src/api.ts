@@ -714,6 +714,7 @@ export class BimboWsClient {
 }
 
 export interface RoomRow {
+  bound?: boolean;
   id: string;
   name: string;
   number?: string;

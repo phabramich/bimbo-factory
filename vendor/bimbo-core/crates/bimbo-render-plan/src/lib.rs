@@ -1199,6 +1199,7 @@ mod tests {
         add_entity(
             &mut model,
             Entity::Space(SpaceEntity {
+                boundary_walls: Vec::new(),
                 id: "space:1".into(),
                 name: "Living".into(),
                 parent: Some("storey:1".into()),
@@ -1358,6 +1359,7 @@ mod tests {
         add_entity(
             &mut model,
             Entity::Space(SpaceEntity {
+                boundary_walls: Vec::new(),
                 id: "space:1".into(),
                 name: "Room <A&B>".into(),
                 parent: Some("storey:1".into()),

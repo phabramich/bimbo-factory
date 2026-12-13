@@ -275,6 +275,12 @@ enum Commands {
         /// MepSystem entity ID
         system_id: String,
     },
+    /// Query design views (levels, compare, rank, vertical, schedules or impact) with JSON
+    Design {
+        doc_id: String,
+        #[arg(default_value = "{}")]
+        query: String,
+    },
     /// List rooms, zones, structural IDs and MEP system schedules
     Coordination {
         doc_id: String,
@@ -1137,6 +1143,16 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             let engine = BimEngine::open_sqlite(&db_path)?;
             let trace = engine.trace_mep_system(&doc_id, &system_id)?;
             write_json_stdout!(&trace, pretty)?;
+            Ok(EXIT_OK)
+        }
+        Commands::Design { doc_id, query } => {
+            let engine = BimEngine::open_sqlite(&db_path)?;
+            let report = bimbo_engine::design::query_document(
+                &engine,
+                &doc_id,
+                &serde_json::from_str(&query)?,
+            )?;
+            write_json_stdout!(&report, pretty)?;
             Ok(EXIT_OK)
         }
         Commands::Coordination { doc_id, phase } => {
