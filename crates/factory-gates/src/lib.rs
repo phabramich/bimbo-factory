@@ -284,6 +284,30 @@ mod tests {
     }
 
     #[test]
+    fn narrow_rotated_corridor_is_flagged_without_distorting_its_outline() {
+        let (base, mut head) = build_base_and_bad_head();
+        let bimbo_schema::Entity::Space(room) =
+            Arc::make_mut(head.entities.get_mut("space:2_corridor").unwrap())
+        else {
+            panic!("missing room")
+        };
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        room.geometry = Region2::polygon(
+            vec![[1., 1.], [5., 5.], [5. - d, 5. + d], [1. - d, 1. + d]],
+            vec![],
+        );
+        let cfg = StandardsConfig::default();
+        let diff = factory_vcs::diff_models(&base, &head, None, "c1".into()).unwrap();
+        let findings = evaluate_standards(&head, &diff, &cfg);
+        let narrow = findings
+            .iter()
+            .find(|f| f.rule_code == "CORRIDOR_TOO_NARROW")
+            .unwrap();
+        assert!(narrow.message.contains("1.00"));
+        assert!(suggest_standard_fix(&head, narrow, &cfg).is_none());
+    }
+
+    #[test]
     fn pipeline_detects_clashes_and_standards_and_autofix_clears_them() {
         let (base, mut head) = build_base_and_bad_head();
         let cfg = StandardsConfig::default();

@@ -877,7 +877,11 @@ impl VcsStore {
         self.get_branch(repo_id, branch_name)
     }
 
-    pub fn delete_branch(&mut self, repo_id: &str, branch_name: &str) -> Result<String, VcsError> {
+    pub fn validate_branch_deletion(
+        &self,
+        repo_id: &str,
+        branch_name: &str,
+    ) -> Result<BranchRecord, VcsError> {
         let branch = self.get_branch(repo_id, branch_name)?;
         if branch.protected {
             return Err(VcsError::ProtectedBranch(format!(
@@ -891,15 +895,24 @@ impl VcsStore {
                 open_mrs.len()
             )));
         }
+        Ok(branch)
+    }
+
+    pub fn delete_branch(&mut self, repo_id: &str, branch_name: &str) -> Result<String, VcsError> {
+        let branch = self.validate_branch_deletion(repo_id, branch_name)?;
         let ts = now_ms();
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "DELETE FROM branch WHERE repo_id = ?1 AND name = ?2",
             params![repo_id, branch_name],
         )?;
-        self.conn.execute(
+        tx.execute(
             "UPDATE repo SET updated_at_ms = ?1 WHERE id = ?2",
             params![ts, repo_id],
         )?;
+        tx.commit()?;
         Ok(branch.workspace_doc_id)
     }
 

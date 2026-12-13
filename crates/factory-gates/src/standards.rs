@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use bimbo_engine::coordination_report;
 use bimbo_intents::{check_model, DiagnosticSeverity};
-use bimbo_schema::{polygon_area, BimboModel, Entity, EntityId, ModelIndex, SpaceFunction};
+use bimbo_schema::{BimboModel, Entity, EntityId, ModelIndex, SpaceFunction};
 use factory_vcs::{resolve_storey_id, ReviewSeverity, SemanticDiff, StandardsConfig};
 use serde::{Deserialize, Serialize};
 
@@ -42,7 +42,9 @@ fn function_key(func: SpaceFunction) -> String {
         .unwrap_or_else(|| "other".to_owned())
 }
 
-fn space_bbox_width_m(poly: &bimbo_schema::Polygon2) -> f64 {
+// A projected extent is an upper bound on clear width. For a rectangle
+// the normal to its long edge gives the exact width at any rotation.
+fn corridor_width_bound_m(poly: &bimbo_schema::Polygon2) -> f64 {
     if poly.outer.is_empty() {
         return 0.0;
     }
@@ -56,7 +58,24 @@ fn space_bbox_width_m(poly: &bimbo_schema::Polygon2) -> f64 {
         min_y = min_y.min(p[1]);
         max_y = max_y.max(p[1]);
     }
-    (max_x - min_x).min(max_y - min_y).max(0.0)
+    let mut width = (max_x - min_x).min(max_y - min_y).max(0.0);
+    let edges = poly.outer.iter().zip(poly.outer.iter().cycle().skip(1));
+    let longest = edges
+        .map(|(a, b)| {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            (dx.hypot(dy), dx, dy, a)
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((length, dx, dy, a)) = longest.filter(|e| e.0 > 1e-9) {
+        let (mut lo, mut hi) = (0.0_f64, 0.0_f64);
+        for p in &poly.outer {
+            let offset = (dx * (p[1] - a[1]) - dy * (p[0] - a[0])) / length;
+            lo = lo.min(offset);
+            hi = hi.max(offset);
+        }
+        width = width.min(hi - lo);
+    }
+    width
 }
 
 pub fn evaluate_standards(
@@ -117,21 +136,20 @@ pub fn evaluate_standards(
                         .parent
                         .as_ref()
                         .is_some_and(|pid| touched.contains(pid));
-                let poly = space.geometry.to_polygon(0.02);
-                let area = polygon_area(&poly);
+                let area = space.geometry.area();
                 let ids = vec![space.id.clone()];
                 let pt = aabb_center(&index, &ids);
                 let storey_id = resolve_storey_id(&index, &space.id);
 
                 if space.function == SpaceFunction::Corridor {
-                    let width = space_bbox_width_m(&poly);
+                    let width = corridor_width_bound_m(&space.geometry.to_polygon(0.002));
                     if width < config.min_corridor_width_m - 1e-4 {
                         findings.push(StandardFinding {
                             rule_code: "CORRIDOR_TOO_NARROW".to_owned(),
                             severity: ReviewSeverity::Blocker,
                             title: format!("Узкий коридор «{}»", space.name),
                             message: format!(
-                                "Ширина коридора '{}' составляет {:.2} м при минимальной норме {:.2} м.",
+                                "Ширина коридора «{}» по контуру не превышает {:.2} м. Корпоративный минимум — {:.2} м.",
                                 space.name, width, config.min_corridor_width_m
                             ),
                             entity_ids: ids.clone(),

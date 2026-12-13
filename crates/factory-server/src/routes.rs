@@ -830,18 +830,29 @@ pub async fn delete_branch(
 ) -> Result<StatusCode, FactoryApiError> {
     let mut vcs = state.lock_vcs()?;
     let repo = vcs.get_repo_by_slug(&slug)?;
-    let branch = vcs.get_branch(&repo.id, &req.branch)?;
+    let branch = vcs.validate_branch_deletion(&repo.id, &req.branch)?;
     let head = vcs.load_model(&repo.id, &branch.head_commit)?;
     let live = state.engine.get_snapshot(&branch.workspace_doc_id)?;
-    if !branch.protected && live.entities != head.entities {
+    if live.entities != head.entities {
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "WORKSPACE_DIRTY",
             "В ветке есть черновик. Сохраните изменения или явно сбросьте их перед удалением.",
         ));
     }
-    let ws_doc_id = vcs.delete_branch(&repo.id, &req.branch)?;
-    state.engine.delete_document(&ws_doc_id)?;
+    // Keep the VCS lock until deletion completes. A clean workspace can be
+    // reconstructed from the branch if publication to the VCS database fails.
+    if !state
+        .engine
+        .delete_document_at_revision(&branch.workspace_doc_id, live.revision)?
+    {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "REVISION_CONFLICT",
+            "В Studio появилась новая правка. Удаление ветки отменено.",
+        ));
+    }
+    vcs.delete_branch(&repo.id, &req.branch)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -52,6 +52,36 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
+// Scaling the XY envelope of an irregular room can erase arcs, distort
+// openings or leave a local pinch point. Offer a manual review instead.
+fn editable_rectangle(region: &Region2) -> Option<&Polygon2> {
+    let Region2::Polygon(poly) = region else {
+        return None;
+    };
+    if poly.outer.len() != 4 || !poly.holes.is_empty() {
+        return None;
+    }
+    poly.outer
+        .iter()
+        .zip(poly.outer.iter().cycle().skip(1))
+        .all(|(a, b)| (a[0] - b[0]).abs() < 1e-8 || (a[1] - b[1]).abs() < 1e-8)
+        .then_some(poly)
+}
+
+fn safe_space_fix(model: &BimboModel, intent: &Intent) -> Option<()> {
+    let Intent::UpdateSpace { id, .. } = intent else {
+        return None;
+    };
+    let next = dry_run_intent(model, intent)?;
+    if bimbo_intents::check_model(&next)
+        .iter()
+        .any(|d| d.code == "OVERLAPPING_SPACES" && d.entity_ids.contains(id))
+    {
+        return None;
+    }
+    Some(())
+}
+
 fn space_bbox(poly: &Polygon2) -> Option<(f64, f64, f64, f64)> {
     if poly.outer.is_empty() {
         return None;
@@ -115,8 +145,8 @@ pub fn suggest_standard_fix(
             let Entity::Space(space) = model.entities.get(&space_id)?.as_ref() else {
                 return None;
             };
-            let poly = space.geometry.to_polygon(0.02);
-            let (min_x, min_y, max_x, max_y) = space_bbox(&poly)?;
+            let poly = editable_rectangle(&space.geometry)?;
+            let (min_x, min_y, max_x, max_y) = space_bbox(poly)?;
             let dx = max_x - min_x;
             let dy = max_y - min_y;
             let target_w = (cfg.min_corridor_width_m + 0.1).max(1.5);
@@ -129,7 +159,7 @@ pub fn suggest_standard_fix(
             };
             let cx = 0.5 * (min_x + max_x);
             let cy = 0.5 * (min_y + max_y);
-            let next_poly = scale_polygon_about(&poly, cx, cy, sx, sy);
+            let next_poly = scale_polygon_about(poly, cx, cy, sx, sy);
             let intent = Intent::UpdateSpace {
                 id: space_id,
                 name: None,
@@ -141,7 +171,7 @@ pub fn suggest_standard_fix(
                 unheated: None,
                 meta: None,
             };
-            dry_run_intent(model, &intent)?;
+            safe_space_fix(model, &intent)?;
             let val = serde_json::to_value(&intent).ok()?;
             Some((val, format!("Расширить коридор до {target_w:.2} м")))
         }
@@ -154,12 +184,12 @@ pub fn suggest_standard_fix(
                 .ok()
                 .and_then(|v| v.as_str().map(ToOwned::to_owned))?;
             let min_area = *cfg.min_area_by_function.get(&func_key)?;
-            let poly = space.geometry.to_polygon(0.02);
-            let cur_area = polygon_area(&poly);
+            let poly = editable_rectangle(&space.geometry)?;
+            let cur_area = space.geometry.area();
             if cur_area <= 1e-4 {
                 return None;
             }
-            let (min_x, min_y, max_x, max_y) = space_bbox(&poly)?;
+            let (min_x, min_y, max_x, max_y) = space_bbox(poly)?;
             let cx = 0.5 * (min_x + max_x);
             let cy = 0.5 * (min_y + max_y);
             let target_area = min_area * 1.08;
@@ -171,7 +201,7 @@ pub fn suggest_standard_fix(
                 (scale_linear, 1.0),
                 (1.0, scale_linear),
             ] {
-                let next_poly = scale_polygon_about(&poly, cx, cy, sx, sy);
+                let next_poly = scale_polygon_about(poly, cx, cy, sx, sy);
                 if polygon_area(&next_poly) < min_area {
                     continue;
                 }
@@ -186,7 +216,7 @@ pub fn suggest_standard_fix(
                     unheated: None,
                     meta: None,
                 };
-                if dry_run_intent(model, &intent).is_some() {
+                if safe_space_fix(model, &intent).is_some() {
                     let val = serde_json::to_value(&intent).ok()?;
                     return Some((
                         val,
