@@ -547,6 +547,67 @@ impl VcsStore {
         message: &str,
         intent_summary: Option<&str>,
     ) -> Result<CommitRecord, VcsError> {
+        self.write_commit(
+            repo_id,
+            parents,
+            model,
+            author,
+            actor_type,
+            message,
+            intent_summary,
+            None,
+        )
+    }
+
+    /// Publish the snapshot and advance the reviewed branch (and MR, if any)
+    /// together. A failed comparison rolls back the commit and its blobs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_to_branch(
+        &mut self,
+        branch: &BranchRecord,
+        merge: Option<&MergeRequestRecord>,
+        model: &BimboModel,
+        author: &str,
+        actor_type: ActorType,
+        message: &str,
+        intent_summary: Option<&str>,
+    ) -> Result<CommitRecord, VcsError> {
+        let mut parents = vec![branch.head_commit.clone()];
+        if let Some(mr) = merge {
+            if mr.repo_id != branch.repo_id
+                || mr.target_branch != branch.name
+                || mr.base_commit != branch.head_commit
+            {
+                return Err(VcsError::MergeBlocked("Изменилась целевая ветка".into()));
+            }
+            parents.push(mr.head_commit.clone());
+        } else if branch.protected {
+            return Err(VcsError::ProtectedBranch(branch.name.clone()));
+        }
+        self.write_commit(
+            &branch.repo_id,
+            parents,
+            model,
+            author,
+            actor_type,
+            message,
+            intent_summary,
+            Some((branch, merge)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_commit(
+        &mut self,
+        repo_id: &str,
+        parents: Vec<String>,
+        model: &BimboModel,
+        author: &str,
+        actor_type: ActorType,
+        message: &str,
+        intent_summary: Option<&str>,
+        publish: Option<(&BranchRecord, Option<&MergeRequestRecord>)>,
+    ) -> Result<CommitRecord, VcsError> {
         if let Err(errors) = validate_model(model) {
             return Err(VcsError::Validation(errors));
         }
@@ -574,12 +635,63 @@ impl VcsStore {
             intent_summary,
             ts,
         )?;
+        if let Some((branch, merge)) = publish {
+            let updated = tx.execute(
+                "UPDATE branch SET head_commit=?1, updated_at_ms=?2
+                 WHERE repo_id=?3 AND name=?4 AND head_commit=?5 AND workspace_doc_id=?6",
+                params![
+                    commit.hash,
+                    ts,
+                    repo_id,
+                    branch.name,
+                    branch.head_commit,
+                    branch.workspace_doc_id
+                ],
+            )?;
+            if updated != 1 {
+                return Err(VcsError::MergeBlocked(
+                    "Ветка уже изменилась, обновите страницу".into(),
+                ));
+            }
+            if let Some(mr) = merge {
+                let updated = tx.execute(
+                    "UPDATE merge_request SET status='merged', merge_commit=?1, updated_at_ms=?2
+                     WHERE repo_id=?3 AND id=?4 AND status='open' AND base_commit=?5 AND head_commit=?6
+                       AND target_branch=?7 AND source_branch=?8
+                       AND EXISTS (SELECT 1 FROM branch WHERE repo_id=?3 AND name=?8 AND head_commit=?6)",
+                    params![commit.hash, ts, repo_id, mr.id, mr.base_commit, mr.head_commit, branch.name, mr.source_branch],
+                )?;
+                if updated != 1 {
+                    return Err(VcsError::MergeBlocked(
+                        "Проверенная версия MR устарела".into(),
+                    ));
+                }
+            }
+        }
         tx.execute(
             "UPDATE repo SET updated_at_ms = ?1 WHERE id = ?2",
             params![ts, repo_id],
         )?;
         tx.commit()?;
         Ok(commit)
+    }
+
+    // History walks must not deserialize the entire entity tree for each ancestor.
+    pub(crate) fn commit_parents(
+        &self,
+        repo_id: &str,
+        hash: &str,
+    ) -> Result<Vec<String>, VcsError> {
+        let json: String = self
+            .conn
+            .query_row(
+                "SELECT parents_json FROM commit_obj WHERE repo_id=?1 AND hash=?2",
+                params![repo_id, hash],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| VcsError::NotFound(format!("commit '{hash}' not found")))?;
+        Ok(serde_json::from_str(&json)?)
     }
 
     pub fn get_commit(&self, repo_id: &str, hash: &str) -> Result<CommitRecord, VcsError> {
@@ -1017,20 +1129,37 @@ impl VcsStore {
                 "use merge endpoint to mark MR as merged".to_owned(),
             ));
         }
-        let current: Option<String> = self
+        let current: Option<(String, String, String)> = self
             .conn
             .query_row(
-                "SELECT status FROM merge_request WHERE repo_id = ?1 AND id = ?2",
+                "SELECT status, source_branch, target_branch FROM merge_request WHERE repo_id = ?1 AND id = ?2",
                 params![repo_id, mr_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
             )
             .optional()?;
-        let cur_raw =
+        let (cur_raw, source, target) =
             current.ok_or_else(|| VcsError::NotFound(format!("MR '{mr_id}' not found")))?;
         if cur_raw == MergeRequestStatus::Merged.as_str() {
             return Err(VcsError::InvalidArgument(
                 "нельзя изменить статус уже слитого MR".to_owned(),
             ));
+        }
+        if status == MergeRequestStatus::Open {
+            self.get_branch(repo_id, &source)?;
+            self.get_branch(repo_id, &target)?;
+            if self
+                .list_open_mrs_for_branch(repo_id, &source)?
+                .iter()
+                .any(|other| {
+                    other.id != mr_id
+                        && other.source_branch == source
+                        && other.target_branch == target
+                })
+            {
+                return Err(VcsError::AlreadyExists(format!(
+                    "Уже есть открытый MR из {source} в {target}"
+                )));
+            }
         }
         let ts = now_ms();
         self.conn.execute(

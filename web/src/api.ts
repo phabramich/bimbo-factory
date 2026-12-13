@@ -313,7 +313,8 @@ export interface MrDetailResponse {
   deltaClashes: DeltaClashReport;
   threads: ReviewThreadRecord[];
   mergeCheck: MergeCheckInfo;
-  sourceWorkspaceDocId: string;
+  sourceWorkspaceDocId: string | null;
+  targetDirty: DirtyStatus;
   sourceDirty: DirtyStatus;
   evaluationMode: string;
 }
@@ -546,18 +547,18 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
 
-  createBranch: (slug: string, payload: { name: string; fromRef: string }) =>
+  createBranch: (slug: string, payload: { name: string; fromRef: string; fromWorkspaceRevision?: number }) =>
     fetchJson<BranchView>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/branches`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
 
-  resetBranch: (slug: string, branch: string) =>
+  resetBranch: (slug: string, branch: string, expectedRevision: number) =>
     fetchJson<BranchView>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/branches/reset`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ branch }),
+      body: JSON.stringify({ branch, expectedRevision }),
     }),
 
   deleteBranch: async (slug: string, branch: string): Promise<void> => {
@@ -602,7 +603,7 @@ export const api = {
       `/factory/api/v1/repos/${encodeURIComponent(slug)}/pipelines?limit=${limit}`,
     ),
 
-  createCommit: (slug: string, payload: { branch: string; message: string; author: string }) =>
+  createCommit: (slug: string, payload: { branch: string; message: string; author: string; expectedRevision?: number }) =>
     fetchJson<CommitRecord>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/commits`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -721,7 +722,7 @@ export const api = {
   mergeMr: (
     slug: string,
     num: number,
-    payload: { author?: string; conflictResolutions?: Record<string, ConflictChoice> },
+    payload: { author?: string; conflictResolutions?: Record<string, ConflictChoice>; expectedHeadCommit: string; expectedBaseCommit: string },
   ) =>
     fetchJson<{ mergeCommit: CommitRecord; detail: MrDetailResponse }>(
       `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/merge`,

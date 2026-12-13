@@ -177,6 +177,49 @@ mod tests {
     }
 
     #[test]
+    fn older_shortcut_is_not_a_merge_base_and_stale_writes_roll_back() {
+        let mut store = VcsStore::open_in_memory().unwrap();
+        let model = base_model();
+        let (repo, _, start) = store
+            .create_repo("dag", "Dag", "", &model, "gip", ActorType::Human, None)
+            .unwrap();
+        let mut push = |label: &str, parents| {
+            store
+                .commit_model(
+                    &repo.id,
+                    parents,
+                    &model,
+                    "gip",
+                    ActorType::Human,
+                    label,
+                    None,
+                )
+                .unwrap()
+                .hash
+        };
+        let common = push("new layout", vec![start.hash.clone()]);
+        let a = push("a", vec![common.clone()]);
+        let b = push("b", vec![a]);
+        let c = push("c", vec![common.clone()]);
+        let d = push("d", vec![c]);
+        let left = push("AR", vec![b, start.hash.clone()]);
+        let right = push("MEP", vec![d, start.hash]);
+        assert_eq!(
+            find_lca(&store, &repo.id, &left, &right).unwrap(),
+            Some(common)
+        );
+
+        let stale = store.create_branch(&repo, "ar", Some("main")).unwrap();
+        store.update_branch_head(&repo.id, "ar", &left).unwrap();
+        let before = store.count_commits_for_repo(&repo.id).unwrap();
+        let result =
+            store.commit_to_branch(&stale, None, &model, "gip", ActorType::Human, "stale", None);
+        assert!(matches!(result, Err(VcsError::MergeBlocked(_))));
+        assert_eq!(store.count_commits_for_repo(&repo.id).unwrap(), before);
+        assert_eq!(store.get_branch(&repo.id, "ar").unwrap().head_commit, left);
+    }
+
+    #[test]
     fn lca_and_three_way_merge_clean_and_conflict() {
         let mut store = VcsStore::open_in_memory().unwrap();
         let base = base_model();
@@ -433,6 +476,16 @@ mod tests {
             .set_mr_status(&repo.id, &mr.id, MergeRequestStatus::Closed)
             .unwrap();
         assert_eq!(closed.status, MergeRequestStatus::Closed);
+        let replacement = store
+            .create_mr(&repo.id, "Second MR", "", "feat/a", "main", "bob")
+            .unwrap();
+        assert!(matches!(
+            store.set_mr_status(&repo.id, &mr.id, MergeRequestStatus::Open),
+            Err(VcsError::AlreadyExists(_))
+        ));
+        store
+            .set_mr_status(&repo.id, &replacement.id, MergeRequestStatus::Closed)
+            .unwrap();
         let reopened = store
             .set_mr_status(&repo.id, &mr.id, MergeRequestStatus::Open)
             .unwrap();

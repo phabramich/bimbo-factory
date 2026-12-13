@@ -153,28 +153,19 @@ export async function renderMrPage(
   const isMerged = detail.mr.status === 'merged';
   const isClosed = detail.mr.status === 'closed';
   const hasConflicts = detail.mergeCheck.conflicts.length > 0;
-  const blockingGateFailed = gates.some((g) => g.blocking && g.status === 'fail');
   const blockingHumanThread = detail.threads.some(
     (t) => t.source === 'human' && t.status === 'open' && t.severity === 'blocker',
   );
-  const allConflictsChosen = detail.mergeCheck.conflicts.every(
-    (c) => conflictChoices[c.entityId] !== undefined,
-  );
-  const mergeReady =
-    detail.mr.status === 'open' &&
-    !blockingGateFailed &&
-    !blockingHumanThread &&
-    (!hasConflicts || allConflictsChosen);
+  const readyToSubmit = () =>
+    detail.mergeCheck.canMerge ||
+    (hasConflicts && detail.mr.status === 'open' && !blockingHumanThread &&
+      !detail.targetDirty.isDirty &&
+      detail.mergeCheck.conflicts.every((c) => conflictChoices[c.entityId] !== undefined));
 
   const updateMergeButtonState = () => {
     const mergeBtn = mainEl.querySelector<HTMLButtonElement>('#btn-merge');
     if (!mergeBtn) return;
-    const ready =
-      detail.mr.status === 'open' &&
-      !blockingGateFailed &&
-      !blockingHumanThread &&
-      detail.mergeCheck.conflicts.every((c) => conflictChoices[c.entityId] !== undefined);
-    mergeBtn.disabled = !ready;
+    mergeBtn.disabled = !readyToSubmit();
   };
 
   mainEl.innerHTML = `
@@ -205,9 +196,9 @@ export async function renderMrPage(
             ? `<button class="btn btn-amber" id="btn-apply-all">⚡ Применить все AI-фиксы (${openFixesCount})</button>`
             : ''
         }
-        <a class="btn" href="${studioUrl(detail.sourceWorkspaceDocId)}" target="_blank" rel="noreferrer">
+        ${detail.sourceWorkspaceDocId ? `<a class="btn" href="${studioUrl(detail.sourceWorkspaceDocId)}" target="_blank" rel="noreferrer">
           Править в 3D Studio ↗
-        </a>
+        </a>` : ''}
         ${
           !isMerged
             ? `<button class="btn" id="btn-toggle-status">${isClosed ? 'Переоткрыть MR' : 'Закрыть MR'}</button>`
@@ -215,8 +206,8 @@ export async function renderMrPage(
         }
         ${
           detail.mr.status === 'open'
-            ? `<button class="btn btn-emerald" id="btn-merge" ${mergeReady ? '' : 'disabled'} title="${esc(detail.mergeCheck.blockedReasons.join(' | '))}">
-                 Merge в ${esc(detail.mr.targetBranch)}
+            ? `<button class="btn btn-emerald" id="btn-merge" ${readyToSubmit() ? '' : 'disabled'} title="${esc(detail.mergeCheck.blockedReasons.join(' | '))}">
+                 ${hasConflicts ? 'Проверить и слить' : 'Merge'} в ${esc(detail.mr.targetBranch)}
                </button>`
             : ''
         }
@@ -234,7 +225,15 @@ export async function renderMrPage(
     }
 
     ${
-      !isMerged && detail.mergeCheck.blockedReasons.length > 0
+      detail.targetDirty.isDirty
+        ? `<div class="card" style="margin-bottom:10px;background:var(--amber-bg);">
+             Черновик в <b>${esc(detail.mr.targetBranch)}</b> · +${detail.targetDirty.added} ~${detail.targetDirty.modified} −${detail.targetDirty.deleted}.
+             <a href="#/repos/${encSlug}/branches">Скопируйте изменения в новую ветку</a> перед сбросом и слиянием.
+           </div>`
+        : ''
+    }
+    ${
+      detail.mr.status === 'open' && detail.mergeCheck.blockedReasons.length > 0
         ? `<div class="card" style="padding:10px 14px;margin-bottom:12px;background:var(--red-bg);border-color:#fecaca;color:#991b1b;font-size:13px;">
              <b>Причины блокировки merge:</b> ${detail.mergeCheck.blockedReasons.map(esc).join(' · ')}
            </div>`
@@ -310,6 +309,8 @@ export async function renderMrPage(
       await api.mergeMr(slug, mrNumber, {
         author: 'gip-lead',
         conflictResolutions: conflictChoices,
+        expectedHeadCommit: detail.mr.headCommit,
+        expectedBaseCommit: detail.mr.baseCommit,
       });
       ctx.toast(`MR !${mrNumber} успешно слит в ${detail.mr.targetBranch}!`);
       await renderInner(currentTab);
@@ -362,7 +363,7 @@ export async function renderMrPage(
           )
           .join('')}
         ${
-          t.status === 'open' && t.suggestedIntent && !isMerged
+          t.status === 'open' && t.suggestedIntent && detail.mr.status === 'open'
             ? `<div style="margin-top:8px;">
                  <button class="btn btn-sm btn-amber" data-fix-thread="${esc(t.id)}">
                    ⚡ ${esc(t.suggestedFixLabel || 'Применить авто-фикс')}

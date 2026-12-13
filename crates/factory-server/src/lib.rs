@@ -584,6 +584,35 @@ mod tests {
         assert_eq!(resolved_merge["detail"]["mr"]["status"], "merged");
         let main_doc = state.engine.get_snapshot("ws:jk-rechnoy:main").unwrap();
         assert_eq!(main_doc.entities["space:1_living_sw"].name(), "Гостиная Б");
+        let run = &resolved_merge["detail"]["latestGateRun"];
+        assert_eq!(
+            run["gates"][0]["details"]["evaluationMode"],
+            "resolvedResult"
+        );
+        assert_eq!(
+            run["gates"][0]["details"]["treeHash"],
+            resolved_merge["mergeCommit"]["treeHash"]
+        );
+        let (st, _) = send_json(
+            &app,
+            Method::DELETE,
+            "/factory/api/v1/repos/jk-rechnoy/branches",
+            Some(json!({"branch":"feat/rename-b"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let url = format!("/factory/api/v1/repos/jk-rechnoy/mrs/{num_b}");
+        let (st, history) = send_json(&app, Method::GET, &url, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(history["evaluationMode"], "historicalMerge");
+        assert_eq!(history["diff"], resolved_merge["detail"]["diff"]);
+        assert!(history["sourceWorkspaceDocId"].is_null());
+        assert_eq!(
+            send_raw(&app, &format!("{url}/render-plan?side=head"))
+                .await
+                .0,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -761,6 +790,147 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::CONFLICT);
         assert_eq!(merge_err["code"], "MERGE_BLOCKED_BY_GATES");
+
+        // The duct branch adds the same column ID away from the duct.
+        // Its own model is clean, but choosing the target column intersects
+        // the new route. Both choices have the same pair of commit hashes.
+        let (st, _) = send_json(&app, Method::POST, "/factory/api/v1/repos/jk-rechnoy/branches/intent",
+            Some(json!({"branch":"feat/new-duct","commit":true,"intent":{
+                "type":"createColumn","id":"col:cross_2","storeyId":"storey:2","typeId":"prof:col_400",
+                "name":"New position","base":[4.0,2.0],"span":{"mode":"fixed","height":2.75}
+            }}))).await;
+        assert_eq!(st, StatusCode::OK);
+        let mr_url = format!("/factory/api/v1/repos/jk-rechnoy/mrs/{duct_num}");
+        let (_, conflicted) = send_json(&app, Method::GET, &mr_url, None).await;
+        assert_eq!(conflicted["evaluationMode"], "conflictFallback");
+        assert!(conflicted["deltaClashes"]["newClashes"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(conflicted["latestGateRun"]["overallStatus"], "fail");
+        let (st, blocked) = send_json(
+            &app,
+            Method::POST,
+            &format!("{mr_url}/merge"),
+            Some(json!({"conflictResolutions":{"col:cross_2":"takeOurs"}})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(blocked["code"], "MERGE_BLOCKED_BY_GATES");
+        let (st, fixed) = send_json(
+            &app,
+            Method::POST,
+            &format!("{mr_url}/merge"),
+            Some(json!({"conflictResolutions":{"col:cross_2":"takeTheirs"}})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{fixed}");
+        assert_eq!(
+            fixed["detail"]["latestGateRun"]["gates"][0]["details"]["treeHash"],
+            fixed["mergeCommit"]["treeHash"]
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_draft_fork_revision_guard_and_history_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = FactoryState::open(dir.path()).unwrap();
+        let app = build_factory_router(state.clone(), FactoryServerConfig::default());
+        send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
+        let base = "/factory/api/v1/repos/jk-rechnoy";
+        let mr = format!("{base}/mrs/2");
+        let branches = format!("{base}/branches");
+        let (_, initial) = send_json(&app, Method::GET, &mr, None).await;
+        let (st, stale) = send_json(
+            &app,
+            Method::POST,
+            &format!("{mr}/merge"),
+            Some(json!({"expectedHeadCommit":"outdated"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(stale["code"], "STALE_REVIEW");
+        let (st, edited) = send_json(&app, Method::POST, &format!("{branches}/intent"), Some(json!({
+            "branch":"main", "intent":{"type":"updateSpace","id":"space:1_living_sw","name":"Рабочий вариант"}
+        }))).await;
+        assert_eq!(st, StatusCode::OK);
+        let rev = edited["revision"].as_u64().unwrap();
+        let (_, review) = send_json(&app, Method::GET, &mr, None).await;
+        assert_eq!(review["targetDirty"]["liveRevision"], rev);
+        assert_eq!(review["mergeCheck"]["canMerge"], false);
+        let (st, blocked) = send_json(&app, Method::POST, &format!("{mr}/merge"), None).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(blocked["code"], "WORKSPACE_DIRTY");
+        let fork = "ar/recovery";
+        let (st, copied) = send_json(
+            &app,
+            Method::POST,
+            &branches,
+            Some(json!({"name":fork,"fromRef":"main","fromWorkspaceRevision":rev})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{copied}");
+        assert_eq!(copied["dirty"]["isDirty"], true);
+        assert_eq!(copied["headCommit"], initial["mr"]["baseCommit"]);
+        let (st, deleted) = send_json(
+            &app,
+            Method::DELETE,
+            &branches,
+            Some(json!({"branch":fork})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(deleted["code"], "WORKSPACE_DIRTY");
+        let reset = format!("{branches}/reset");
+        let (st, err) = send_json(
+            &app,
+            Method::POST,
+            &reset,
+            Some(json!({"branch":"main","expectedRevision":rev-1})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["code"], "REVISION_CONFLICT");
+        assert_eq!(
+            state
+                .engine
+                .get_snapshot("ws:jk-rechnoy:main")
+                .unwrap()
+                .entities["space:1_living_sw"]
+                .name(),
+            "Рабочий вариант"
+        );
+        assert_eq!(
+            send_json(
+                &app,
+                Method::POST,
+                &reset,
+                Some(json!({"branch":"main","expectedRevision":rev}))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_json(&app, Method::POST, &format!("{mr}/merge"), None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        drop(app);
+        drop(state);
+        let state = FactoryState::open(dir.path()).unwrap();
+        let recovered = state
+            .engine
+            .get_snapshot(copied["workspaceDocId"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            recovered.entities["space:1_living_sw"].name(),
+            "Рабочий вариант"
+        );
+        let app = build_factory_router(state, FactoryServerConfig::default());
+        let (_, history) = send_json(&app, Method::GET, &mr, None).await;
+        assert_eq!(history["mr"]["status"], "merged");
     }
 
     #[tokio::test]
@@ -913,6 +1083,22 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::NO_CONTENT);
+        let url = "/factory/api/v1/repos/jk-rechnoy/mrs/1";
+        let (st, history) = send_json(&app, Method::GET, url, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(history["evaluationMode"], "closedSnapshot");
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("{url}/status"),
+            Some(json!({"status":"open"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(
+            send_json(&app, Method::GET, url, None).await.1["mr"]["status"],
+            "closed"
+        );
     }
 
     #[tokio::test]

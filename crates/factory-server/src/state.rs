@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use bimbo_engine::{compute_quantities, BimEngine, CommitMetadata, CommitResult};
+use axum::http::StatusCode;
+use bimbo_engine::{compute_quantities, BimEngine, CommitMetadata, CommitResult, EngineError};
 use bimbo_render_plan::{
     build_render_plan, export_model_to_ifc43, export_render_plan_to_glb, render_storey_svg,
     RenderPlanOptions, SvgOptions,
@@ -16,8 +17,9 @@ use bimbo_server::WsHub;
 use factory_gates::run_mr_pipeline;
 use factory_vcs::{
     default_family_records, diff_models, evaluate_family, find_lca, model_diff_to_patch,
-    three_way_merge, ArtifactKind, BuildArtifactRecord, DirtyStatus, EvaluatedFamily,
-    MergeConflict, MergeOutcome, MergeRequestRecord, MergeRequestStatus, VcsError, VcsStore,
+    three_way_merge, ArtifactKind, BranchRecord, BuildArtifactRecord, ConflictChoice, DirtyStatus,
+    EvaluatedFamily, GateRunRecord, GateStatus, MergeConflict, MergeOutcome, MergeRequestRecord,
+    MergeRequestStatus, StandardsConfig, VcsError, VcsStore,
 };
 use uuid::Uuid;
 
@@ -26,7 +28,7 @@ use crate::error::FactoryApiError;
 #[derive(Clone, Debug)]
 pub struct MrEvalContext {
     pub mr: MergeRequestRecord,
-    pub source_workspace_doc_id: String,
+    pub branches: Option<(BranchRecord, BranchRecord)>,
     pub base_model: BimboModel,
     pub eval_head_model: BimboModel,
     pub eval_head_label: String,
@@ -255,11 +257,11 @@ impl FactoryState {
         for repo in repos {
             let branches = self.lock_vcs()?.list_branches(&repo.id)?;
             for branch in branches {
-                if self.engine.get_snapshot(&branch.workspace_doc_id).is_err() {
-                    let model = self.lock_vcs()?.load_model(&repo.id, &branch.head_commit)?;
-                    self.engine
-                        .import_model(Some(branch.workspace_doc_id.clone()), model)?;
-                }
+                self.ensure_branch_workspace(
+                    &repo.id,
+                    &branch.head_commit,
+                    &branch.workspace_doc_id,
+                )?;
             }
         }
         Ok(())
@@ -273,12 +275,13 @@ impl FactoryState {
     ) -> Result<BimboModel, FactoryApiError> {
         match self.engine.get_snapshot(workspace_doc_id) {
             Ok(model) => Ok(model),
-            Err(_) => {
+            Err(EngineError::DocumentNotFound(_)) => {
                 let model = self.lock_vcs()?.load_model(repo_id, head_commit)?;
                 self.engine
                     .import_model(Some(workspace_doc_id.to_owned()), model.clone())?;
                 Ok(model)
             }
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -313,8 +316,28 @@ impl FactoryState {
         target_model: &BimboModel,
         actor: &str,
     ) -> Result<(), FactoryApiError> {
+        self.sync_workspace_checked(doc_id, target_model, actor, None)
+    }
+
+    pub fn sync_workspace_checked(
+        &self,
+        doc_id: &str,
+        target_model: &BimboModel,
+        actor: &str,
+        expected: Option<u64>,
+    ) -> Result<(), FactoryApiError> {
+        let conflict = || {
+            FactoryApiError::new(
+                StatusCode::CONFLICT,
+                "REVISION_CONFLICT",
+                "Рабочая копия изменилась во время проверки. Обновите страницу.",
+            )
+        };
         match self.engine.get_snapshot(doc_id) {
             Ok(live) => {
+                if expected.is_some_and(|r| r != live.revision) {
+                    return Err(conflict());
+                }
                 let tx_id = format!("sync:{}", Uuid::new_v4());
                 let Some(tx) = model_diff_to_patch(&live, target_model, live.revision, &tx_id)
                 else {
@@ -331,17 +354,29 @@ impl FactoryState {
                         intent_json: None,
                     },
                 )?;
-                if let CommitResult::Committed { change_set, .. } = result {
-                    self.ws_hub
-                        .broadcast_change_set(doc_id, &change_set, touched);
+                match result {
+                    CommitResult::Committed { change_set, .. } => {
+                        self.ws_hub
+                            .broadcast_change_set(doc_id, &change_set, touched);
+                        Ok(())
+                    }
+                    CommitResult::Conflict { .. } => Err(conflict()),
+                    CommitResult::Rejected {
+                        message, errors, ..
+                    } => Err(FactoryApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "PATCH_REJECTED",
+                        message,
+                    )
+                    .with_details(serde_json::json!({ "errors": errors }))),
                 }
-                Ok(())
             }
-            Err(_) => {
+            Err(EngineError::DocumentNotFound(_)) if expected.is_none() => {
                 self.engine
                     .import_model(Some(doc_id.to_owned()), target_model.clone())?;
                 Ok(())
             }
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -354,10 +389,18 @@ impl FactoryState {
         mr_number: u64,
         sync_refs: bool,
     ) -> Result<MrEvalContext, FactoryApiError> {
+        self.resolve_candidate(repo_id, mr_number, sync_refs, &BTreeMap::new())
+    }
+
+    pub(crate) fn resolve_candidate(
+        &self,
+        repo_id: &str,
+        mr_number: u64,
+        sync_refs: bool,
+        resolutions: &BTreeMap<String, ConflictChoice>,
+    ) -> Result<MrEvalContext, FactoryApiError> {
         let mut vcs = self.lock_vcs()?;
         let mut mr = vcs.get_mr_by_number(repo_id, mr_number)?;
-        let src_branch = vcs.get_branch(repo_id, &mr.source_branch)?;
-        let tgt_branch = vcs.get_branch(repo_id, &mr.target_branch)?;
 
         if mr.status != MergeRequestStatus::Open {
             let base_model = vcs.load_model(repo_id, &mr.base_commit)?;
@@ -368,7 +411,7 @@ impl FactoryState {
                 .to_owned();
             let eval_head_model = vcs.load_model(repo_id, &head_hash)?;
             return Ok(MrEvalContext {
-                source_workspace_doc_id: src_branch.workspace_doc_id,
+                branches: None,
                 base_model,
                 eval_head_model,
                 eval_head_label: head_hash,
@@ -384,6 +427,8 @@ impl FactoryState {
             });
         }
 
+        let src_branch = vcs.get_branch(repo_id, &mr.source_branch)?;
+        let tgt_branch = vcs.get_branch(repo_id, &mr.target_branch)?;
         if sync_refs
             && (mr.base_commit != tgt_branch.head_commit
                 || mr.head_commit != src_branch.head_commit)
@@ -396,6 +441,10 @@ impl FactoryState {
             )?;
         }
 
+        // Even a read immediately following a branch update must describe
+        // the actual pair of revisions used to compute this comparison.
+        mr.base_commit.clone_from(&tgt_branch.head_commit);
+        mr.head_commit.clone_from(&src_branch.head_commit);
         let target_model = vcs.load_model(repo_id, &tgt_branch.head_commit)?;
         let source_model = vcs.load_model(repo_id, &src_branch.head_commit)?;
         let lca_commit = find_lca(
@@ -409,23 +458,29 @@ impl FactoryState {
             None => BimboModel::empty_site("site:main", "Site"),
         };
 
-        match three_way_merge(&lca_model, &target_model, &source_model, &BTreeMap::new())? {
+        let branches = Some((src_branch, tgt_branch));
+        match three_way_merge(&lca_model, &target_model, &source_model, resolutions)? {
             MergeOutcome::Clean { model: merged } => Ok(MrEvalContext {
-                source_workspace_doc_id: src_branch.workspace_doc_id,
+                branches,
                 base_model: target_model,
                 eval_head_model: merged,
-                eval_head_label: src_branch.head_commit,
+                eval_head_label: mr.head_commit.clone(),
                 lca_commit,
                 conflicts: Vec::new(),
                 merge_validation_errors: Vec::new(),
-                evaluation_mode: "mergedResult".to_owned(),
+                evaluation_mode: if resolutions.is_empty() {
+                    "mergedResult"
+                } else {
+                    "resolvedResult"
+                }
+                .into(),
                 mr,
             }),
             MergeOutcome::Conflicts { conflicts } => Ok(MrEvalContext {
-                source_workspace_doc_id: src_branch.workspace_doc_id,
+                branches,
                 base_model: lca_model,
                 eval_head_model: source_model,
-                eval_head_label: src_branch.head_commit,
+                eval_head_label: mr.head_commit.clone(),
                 lca_commit,
                 conflicts,
                 merge_validation_errors: Vec::new(),
@@ -433,10 +488,10 @@ impl FactoryState {
                 mr,
             }),
             MergeOutcome::ValidationFailed { errors } => Ok(MrEvalContext {
-                source_workspace_doc_id: src_branch.workspace_doc_id,
+                branches,
                 base_model: lca_model,
                 eval_head_model: source_model,
-                eval_head_label: src_branch.head_commit,
+                eval_head_label: mr.head_commit.clone(),
                 lca_commit,
                 conflicts: Vec::new(),
                 merge_validation_errors: errors,
@@ -453,22 +508,58 @@ impl FactoryState {
     ) -> Result<MergeRequestRecord, FactoryApiError> {
         let ctx = self.resolve_mr_models(repo_id, mr_number, true)?;
         let standards = self.lock_vcs()?.get_standards(repo_id)?;
+        self.run_context_gates(&ctx, &standards, &BTreeMap::new())?;
+        Ok(ctx.mr)
+    }
 
-        let out = run_mr_pipeline(
+    pub(crate) fn run_context_gates(
+        &self,
+        ctx: &MrEvalContext,
+        standards: &StandardsConfig,
+        resolutions: &BTreeMap<String, ConflictChoice>,
+    ) -> Result<GateRunRecord, FactoryApiError> {
+        let repo_id = ctx.mr.repo_id.as_str();
+        let mut out = run_mr_pipeline(
             &ctx.base_model,
             &ctx.eval_head_model,
             Some(ctx.mr.base_commit.clone()),
             ctx.eval_head_label.clone(),
-            &standards,
+            standards,
         )?;
+        let tree = ctx
+            .eval_head_model
+            .entities
+            .iter()
+            .map(|(id, entity)| {
+                factory_vcs::canonical_entity_hash(entity).map(|(hash, _)| (id.clone(), hash))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let model = &ctx.eval_head_model;
+        let tree_hash =
+            factory_vcs::canonical_tree_hash(&tree, &model.roots, &model.format, &model.version);
+        if let Some(schema) = out.gates.iter_mut().find(|g| g.id == "schema") {
+            schema.details["evaluationMode"] = serde_json::json!(ctx.evaluation_mode);
+            schema.details["treeHash"] = serde_json::json!(tree_hash);
+            schema.details["conflictResolutions"] = serde_json::json!(resolutions);
+            if ctx.evaluation_mode == "conflictFallback" {
+                schema.status = GateStatus::Fail;
+                schema.summary = "Нет объединённой модели. Проверен только исходный снимок".into();
+                schema.details["errors"] = serde_json::json!(ctx.merge_validation_errors);
+                schema.details["errorCount"] = serde_json::json!(ctx.merge_validation_errors.len());
+                out.overall_status = GateStatus::Fail;
+            }
+        }
 
         let tep_val = serde_json::to_value(&out.tep_diff)
             .map_err(|e| VcsError::Serialization(e.to_string()))?;
         let clash_val = serde_json::to_value(&out.delta_clashes)
             .map_err(|e| VcsError::Serialization(e.to_string()))?;
 
-        let (repo_slug, gate_run_id) = {
+        let (repo_slug, saved_run) = {
             let mut vcs = self.lock_vcs()?;
+            if ctx.branches.is_some() {
+                require_current_review(&vcs, &ctx.mr, standards)?;
+            }
             let saved_run = vcs.save_gate_run(
                 &ctx.mr.id,
                 &ctx.mr.base_commit,
@@ -478,14 +569,16 @@ impl FactoryState {
                 &tep_val,
                 &clash_val,
             )?;
-            vcs.sync_bot_threads(&ctx.mr.id, &out.bot_threads)?;
+            if ctx.branches.is_some() && resolutions.is_empty() {
+                vcs.sync_bot_threads(&ctx.mr.id, &out.bot_threads)?;
+            }
             let slug = vcs
                 .list_repos()?
                 .into_iter()
                 .find(|r| r.id == repo_id)
                 .map(|r| r.slug)
                 .unwrap_or_else(|| repo_id.to_owned());
-            (slug, saved_run.id)
+            (slug, saved_run)
         };
 
         self.build_and_store_artifacts(
@@ -493,13 +586,13 @@ impl FactoryState {
             &repo_slug,
             &ctx.eval_head_label,
             Some(&ctx.mr.source_branch),
-            Some(mr_number),
-            Some(&gate_run_id),
+            Some(ctx.mr.number),
+            Some(&saved_run.id),
             &ctx.eval_head_model,
             "ci-pipeline",
         )?;
 
-        Ok(ctx.mr)
+        Ok(saved_run)
     }
 
     pub fn refresh_open_mrs_for_branch(
@@ -519,6 +612,27 @@ impl FactoryState {
         }
         Ok(())
     }
+}
+
+pub(crate) fn require_current_review(
+    vcs: &VcsStore,
+    mr: &MergeRequestRecord,
+    standards: &StandardsConfig,
+) -> Result<(), FactoryApiError> {
+    let current = vcs.get_mr_by_number(&mr.repo_id, mr.number)?;
+    if current.id != mr.id
+        || current.status != MergeRequestStatus::Open
+        || vcs.get_branch(&mr.repo_id, &mr.source_branch)?.head_commit != mr.head_commit
+        || vcs.get_branch(&mr.repo_id, &mr.target_branch)?.head_commit != mr.base_commit
+        || &vcs.get_standards(&mr.repo_id)? != standards
+    {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "STALE_REVIEW",
+            "Ветки, статус MR или стандарты изменились во время проверки. Обновите страницу.",
+        ));
+    }
+    Ok(())
 }
 
 fn sanitize_filename_part(s: &str) -> String {

@@ -13,6 +13,7 @@ fn bfs_ancestor_distances(
     store: &VcsStore,
     repo_id: &str,
     start_hash: &str,
+    mut visit: impl FnMut(&str, &[String]),
 ) -> Result<BTreeMap<String, usize>, VcsError> {
     let mut dists = BTreeMap::new();
     let mut queue = VecDeque::new();
@@ -20,8 +21,9 @@ fn bfs_ancestor_distances(
     queue.push_back((start_hash.to_owned(), 0usize));
 
     while let Some((hash, d)) = queue.pop_front() {
-        let commit = store.get_commit(repo_id, &hash)?;
-        for parent in commit.parents {
+        let parents = store.commit_parents(repo_id, &hash)?;
+        visit(&hash, &parents);
+        for parent in parents {
             if !dists.contains_key(&parent) {
                 dists.insert(parent.clone(), d + 1);
                 queue.push_back((parent, d + 1));
@@ -40,11 +42,22 @@ pub fn find_lca(
     if commit_a == commit_b {
         return Ok(Some(commit_a.to_owned()));
     }
-    let dists_a = bfs_ancestor_distances(store, repo_id, commit_a)?;
-    let dists_b = bfs_ancestor_distances(store, repo_id, commit_b)?;
+    let dists_a = bfs_ancestor_distances(store, repo_id, commit_a, |_, _| {})?;
+    // Merge edges can make an old baseline closer than a newer common
+    // ancestor. Every parent of a common ancestor is common too, so excluding
+    // those parents leaves only maximal candidates before tie-breaking.
+    let mut superseded = BTreeSet::new();
+    let dists_b = bfs_ancestor_distances(store, repo_id, commit_b, |hash, parents| {
+        if dists_a.contains_key(hash) {
+            superseded.extend(parents.iter().cloned());
+        }
+    })?;
 
     let mut best: Option<(usize, String)> = None;
     for (hash, da) in &dists_a {
+        if superseded.contains(hash) {
+            continue;
+        }
         if let Some(db) = dists_b.get(hash) {
             let score = da.saturating_add(*db);
             let replace = match &best {

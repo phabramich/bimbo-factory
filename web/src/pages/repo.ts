@@ -85,11 +85,12 @@ export async function renderRepoPage(
     ctx,
   });
 
-  const openBranchModal = () => {
+  const openBranchModal = (draft?: BranchView) => {
     modalEl.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal">
-          <h3 style="margin-top:0;">Создать ветку</h3>
+          <h3 style="margin-top:0;">${draft ? 'Скопировать черновик в новую ветку' : 'Создать ветку'}</h3>
+          ${draft ? `<p>В новой ветке появится копия правок ревизии ${draft.dirty.liveRevision}. Закоммитьте её после проверки. Исходная ветка останется без изменений.</p>` : ''}
           <div style="display:flex;flex-direction:column;gap:10px;">
             <label>
               <div style="font-size:12px;color:var(--text-muted);">Имя ветки</div>
@@ -97,8 +98,8 @@ export async function renderRepoPage(
             </label>
             <label>
               <div style="font-size:12px;color:var(--text-muted);">Базовая ветка / ref</div>
-              <select class="select mono" id="br-from">
-                ${detail.branches.map((b) => `<option value="${esc(b.name)}">${esc(b.name)}</option>`).join('')}
+              <select class="select mono" id="br-from" ${draft ? 'disabled' : ''}>
+                ${detail.branches.map((b) => `<option value="${esc(b.name)}" ${b.name === (draft?.name ?? detail.repo.defaultBranch) ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}
               </select>
             </label>
           </div>
@@ -114,7 +115,7 @@ export async function renderRepoPage(
       const name = (modalEl.querySelector<HTMLInputElement>('#br-name')?.value ?? '').trim();
       const fromRef = modalEl.querySelector<HTMLSelectElement>('#br-from')?.value ?? 'main';
       try {
-        await api.createBranch(slug, { name, fromRef });
+        await api.createBranch(slug, { name, fromRef, fromWorkspaceRevision: draft?.dirty.liveRevision });
         modalEl.innerHTML = '';
         ctx.toast(`Ветка ${name} создана`);
         await renderRepoPage(root, slug, ctx, 'branches');
@@ -151,7 +152,8 @@ export async function renderRepoPage(
       const message = (modalEl.querySelector<HTMLInputElement>('#cm-msg')?.value ?? '').trim();
       const author = (modalEl.querySelector<HTMLInputElement>('#cm-author')?.value ?? 'architect').trim();
       try {
-        await api.createCommit(slug, { branch: branchName, message, author });
+        const expectedRevision = detail.branches.find((b) => b.name === branchName)?.dirty.liveRevision;
+        await api.createCommit(slug, { branch: branchName, message, author, expectedRevision });
         modalEl.innerHTML = '';
         ctx.toast('Коммит создан, открытые MR обновлены');
         await renderRepoPage(root, slug, ctx, 'branches');
@@ -361,7 +363,7 @@ export async function renderRepoPage(
       </div>
     `;
 
-    mainEl.querySelector('#ov-new-branch')?.addEventListener('click', openBranchModal);
+    mainEl.querySelector('#ov-new-branch')?.addEventListener('click', () => openBranchModal());
     mainEl.querySelector('#ov-new-mr')?.addEventListener('click', () => openMrModal());
     return;
   }
@@ -654,15 +656,16 @@ export async function renderRepoPage(
                       Открыть в 3D Studio ↗
                     </a>
                     ${
-                      !b.protected && b.dirty.isDirty
-                        ? `<button class="btn btn-sm btn-emerald" data-commit-branch="${esc(b.name)}">Закоммитить</button>
+                      b.dirty.isDirty
+                        ? `${b.protected ? '' : `<button class="btn btn-sm btn-emerald" data-commit-branch="${esc(b.name)}">Закоммитить</button>`}
+                           <button class="btn btn-sm" data-fork-draft="${esc(b.name)}">Скопировать в ветку</button>
                            <button class="btn btn-sm" data-reset-branch="${esc(b.name)}">Сбросить</button>`
                         : ''
                     }
                     ${
                       !b.protected
                         ? `<button class="btn btn-sm" data-mr-branch="${esc(b.name)}">Открыть MR</button>
-                           <button class="btn btn-sm" style="color:var(--red);" data-delete-branch="${esc(b.name)}">Удалить</button>`
+                           <button class="btn btn-sm" style="color:var(--red);" data-delete-branch="${esc(b.name)}" ${b.dirty.isDirty ? 'disabled' : ''}>Удалить</button>`
                         : ''
                     }
                   </div>
@@ -676,7 +679,13 @@ export async function renderRepoPage(
       </div>
     `;
 
-    mainEl.querySelector('#br-btn-new')?.addEventListener('click', openBranchModal);
+    mainEl.querySelector('#br-btn-new')?.addEventListener('click', () => openBranchModal());
+    mainEl.querySelectorAll<HTMLButtonElement>('[data-fork-draft]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const draft = detail.branches.find((b) => b.name === btn.dataset.forkDraft);
+        if (draft) openBranchModal(draft);
+      });
+    });
 
     mainEl.querySelectorAll<HTMLButtonElement>('[data-copy-ws]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -689,8 +698,10 @@ export async function renderRepoPage(
     mainEl.querySelectorAll<HTMLButtonElement>('[data-reset-branch]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const bname = btn.dataset.resetBranch ?? '';
+        const branch = detail.branches.find((b) => b.name === bname);
+        if (!branch || !window.confirm(`Сбросить черновик «${bname}» до коммита ${branch.headCommit.slice(0, 8)}? Изменения в Studio будут заменены.`)) return;
         try {
-          await api.resetBranch(slug, bname);
+          await api.resetBranch(slug, bname, branch.dirty.liveRevision);
           ctx.toast(`Черновик ветки ${bname} сброшен к HEAD`);
           await renderRepoPage(root, slug, ctx, 'branches');
         } catch (err) {
@@ -710,6 +721,7 @@ export async function renderRepoPage(
     mainEl.querySelectorAll<HTMLButtonElement>('[data-delete-branch]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const bname = btn.dataset.deleteBranch ?? '';
+        if (!window.confirm(`Удалить ветку «${bname}» и её рабочую копию Studio?`)) return;
         try {
           await api.deleteBranch(slug, bname);
           ctx.toast(`Ветка ${bname} удалена`);
