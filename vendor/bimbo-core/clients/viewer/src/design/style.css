@@ -1,24 +1,24 @@
 dialog.bim-design {
-  --ink: #192a38;
-  --muted: #586d7b;
-  --line: #dbe4e9;
-  --accent: #006968;
+  --ink: #222328;
+  --muted: #60636b;
+  --line: #dedfe3;
+  --accent: #80264f;
   color-scheme: light;
   background: white;
   color: var(--ink);
-  width: min(1250px, 96vw);
-  height: 92dvh;
-  max-width: 96vw;
-  max-height: 94dvh;
-  margin: auto;
-  padding: 20px;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 14px 22px;
   box-sizing: border-box;
-  font:
-    14px/1.4 system-ui,
-    sans-serif;
+  font: 14px/1.4 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
   border: 0;
-  border-radius: 14px;
-  box-shadow: 0 12px 70px #11263140;
+}
+body:has(dialog.bim-design[open]) {
+  overflow: hidden;
 }
 dialog.bim-design[open],
 .bim-design .bd-body {
@@ -26,10 +26,6 @@ dialog.bim-design[open],
   flex-direction: column;
   gap: 12px;
   min-height: 0;
-}
-.bim-design::backdrop {
-  background: #0b1c2d80;
-  backdrop-filter: blur(3px);
 }
 .bim-design .bd-body {
   flex: 1;
@@ -44,7 +40,7 @@ dialog.bim-design[open],
   flex-wrap: wrap;
 }
 .bim-design .bd-top strong {
-  font-size: 20px;
+  font-size: 17px;
 }
 .bim-design .bd-top button {
   margin-left: auto;
@@ -61,8 +57,9 @@ dialog.bim-design[open],
 }
 .bim-design :is(input, select, button) {
   border: 1px solid var(--line);
-  border-radius: 7px;
+  border-radius: 4px;
   min-height: 31px;
+  appearance: auto;
   color: var(--ink);
   font: 500 13px/1.35 system-ui;
   background: #fff;
@@ -75,7 +72,7 @@ dialog.bim-design[open],
   width: 78px;
 }
 .bim-design select {
-  max-width: 225px;
+  max-width: min(250px, 65vw);
 }
 .bim-design button {
   cursor: pointer;
@@ -83,8 +80,8 @@ dialog.bim-design[open],
 }
 .bim-design button:hover,
 .bim-design button.active {
-  background: #e2f5f2;
-  color: #005150;
+  background: #f2f2f4;
+  color: var(--ink);
 }
 .bim-design .bd-tabs {
   border-bottom: 1px solid var(--line);
@@ -92,7 +89,7 @@ dialog.bim-design[open],
 }
 .bim-design .bd-tabs button {
   border: 0;
-  border-bottom: 3px solid transparent;
+  border-bottom: 2px solid transparent;
   border-radius: 0;
   padding: 9px 14px;
 }
@@ -106,15 +103,15 @@ dialog.bim-design[open],
 }
 .bim-design .bd-split {
   display: grid;
-  grid-template-columns: 1fr minmax(225px, 25%);
+  grid-template-columns: minmax(0, 1fr) clamp(250px, 24%, 390px);
+  grid-template-rows: minmax(0, 1fr) auto;
   flex: 1;
-  min-height: 280px;
-  gap: 10px;
+  min-height: 340px;
+  border-block: 1px solid var(--line);
 }
 .bim-design .bd-map {
   position: relative;
-  background: #f4f8fa;
-  border-radius: 10px;
+  background: #f6f7f8;
   overflow: hidden;
 }
 .bim-design .bd-map svg {
@@ -155,23 +152,26 @@ dialog.bim-design[open],
   stroke-width: 4;
   filter: drop-shadow(0 1px 3px #11263145);
 }
-.bim-design .bd-legend,
-.bim-design .bd-detail {
-  position: absolute;
-  left: 10px;
-  top: 10px;
-  background: #fffffff5;
-  border-radius: 8px;
-  padding: 7px 10px;
-  font-size: 12px;
-  font-weight: 600;
-  max-width: 94%;
+.bim-design .bd-legend {
+  margin-left: auto;
+  font-size: 13px;
+  font-weight: 500;
 }
 .bim-design .bd-detail {
-  top: auto;
-  bottom: 10px;
+  grid-column: 1;
+  grid-row: 2;
+  overflow: auto;
+  max-height: min(160px, 22dvh);
   overflow-wrap: anywhere;
-  box-shadow: 0 3px 14px #1232;
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+}
+.bim-design .bd-detail .bd-tools {
+  margin-top: 4px;
+  font-size: 13px;
+}
+.bim-design .bd-detail span {
+  flex: 1;
 }
 .bim-design .bd-detail:empty {
   display: none;
@@ -181,13 +181,29 @@ dialog.bim-design[open],
   overflow: auto;
   min-height: 0;
 }
+.bim-design .bd-scroll {
+  position: relative;
+  grid-column: 2;
+  grid-row: 1 / -1;
+  border-left: 1px solid var(--line);
+}
+.bim-design .bd-scroll p {
+  margin: 12px;
+}
 .bim-design .bd-scroll button {
   display: block;
   width: 100%;
   text-align: left;
   padding: 10px;
-  margin-bottom: 6px;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--line);
+  outline-offset: -2px;
   overflow-wrap: anywhere;
+}
+.bim-design .bd-scroll button.active {
+  background: #f8f2f5;
+  box-shadow: inset 3px 0 var(--accent);
 }
 .bim-design .bd-scroll small {
   display: block;
@@ -220,17 +236,42 @@ dialog.bim-design[open],
     display: block;
     padding: 12px;
   }
-  .bim-design .bd-split {
-    display: block;
-  }
   .bim-design .bd-map {
-    height: 56vh;
+    height: 45dvh;
+  }
+  .bim-design .bd-detail {
+    border-bottom: 1px solid var(--line);
+    max-height: 35dvh;
   }
   .bim-design .bd-scroll {
-    height: 240px;
+    height: 230px;
+    border-left: 0;
   }
   .bim-design .bd-table {
     max-height: 60vh;
+  }
+  .bim-design table {
+    min-width: 580px;
+  }
+  .bim-design .bd-split {
+    display: flex;
+    flex-direction: column;
+  }
+  .bim-design .bd-scroll {
+    order: 1;
+  }
+  .bim-design .bd-tabs {
+    overflow: auto;
+    flex-wrap: nowrap;
+    margin-block: 10px;
+  }
+  .bim-design .bd-tabs button {
+    white-space: nowrap;
+  }
+  .bim-design .bd-top span {
+    order: 1;
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
   }
   .bim-design .bd-tools {
     margin: 8px 0;

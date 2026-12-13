@@ -64,6 +64,15 @@ try {
   await panel.getByText(/Δ 20\.66/).waitFor();
   if (process.env.BIMBO_DESIGN_SCREENSHOT)
     await page.screenshot({ path: process.env.BIMBO_DESIGN_SCREENSHOT });
+  const bounds = await panel.evaluate((el) => {
+    const rect = (selector) => el.querySelector(selector).getBoundingClientRect();
+    const map = rect('.bd-map');
+    return rect('.bd-legend').bottom <= map.top && map.bottom <= rect('.bd-detail').top;
+  });
+  assert(bounds, 'Plan legend and selection must leave the drawing unobstructed');
+  await button('Весь план').click();
+  assert.equal(await panel.locator('.bd-scroll .active, .bd-map .picked').count(), 0);
+  await panel.getByText('open:50737-281 → open:50765-222').click();
   await panel.locator('.bd-detail button').first().click();
   await panel.getByText('Возможный вырез', { exact: true }).waitFor();
   await button('Планы').click();

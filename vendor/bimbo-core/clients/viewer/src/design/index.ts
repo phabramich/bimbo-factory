@@ -277,7 +277,11 @@ export function openDesign(o: Options) {
     show(Mode.Compare);
   };
   function controls() {
-    [...tabs.children].forEach((el, i) => el.classList.toggle('active', Object.values(Mode)[i] === mode));
+    [...tabs.children].forEach((el, i) => {
+      const active = Object.values(Mode)[i] === mode;
+      el.classList.toggle('active', active);
+      el.setAttribute('aria-pressed', String(active));
+    });
     filters.replaceChildren();
     const refresh = () => void load(false);
     if (mode === Mode.Compare || mode === Mode.Rank) {
