@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use bimbo_schema::{Aabb3, EntityId, EntityType, ValidationError};
+use bimbo_schema::{
+    Aabb3, ComponentCategory, ConnectorDef, EntityId, EntityType, HostingMode, MaterialCategory,
+    ShapeAsset, ValidationError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -429,4 +432,178 @@ pub enum MergeOutcome {
     Clean { model: bimbo_schema::BimboModel },
     Conflicts { conflicts: Vec<MergeConflict> },
     ValidationFailed { errors: Vec<ValidationError> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArtifactKind {
+    Ifc43,
+    Glb,
+    Quantities,
+    StoreySvg,
+}
+
+impl ArtifactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ifc43 => "ifc43",
+            Self::Glb => "glb",
+            Self::Quantities => "quantities",
+            Self::StoreySvg => "storeySvg",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ifc43" => Some(Self::Ifc43),
+            "glb" => Some(Self::Glb),
+            "quantities" => Some(Self::Quantities),
+            "storeySvg" => Some(Self::StoreySvg),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildArtifactRecord {
+    pub id: String,
+    pub repo_id: String,
+    pub commit_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_run_id: Option<String>,
+    pub kind: ArtifactKind,
+    pub label: String,
+    pub filename: String,
+    pub content_type: String,
+    pub sha256: String,
+    pub size_bytes: usize,
+    pub created_by: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetRecord {
+    pub sha256: String,
+    pub name: String,
+    pub description: String,
+    pub format: String,
+    pub content_type: String,
+    pub size_bytes: usize,
+    pub tags: Vec<String>,
+    pub created_by: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetBlobRecord {
+    pub meta: AssetRecord,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FamilyKind {
+    Static,
+    Parametric,
+}
+
+impl FamilyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Parametric => "parametric",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "static" => Some(Self::Static),
+            "parametric" => Some(Self::Parametric),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FamilyParamType {
+    Number,
+    Integer,
+    Boolean,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FamilyParamDef {
+    pub key: String,
+    pub label: String,
+    pub param_type: FamilyParamType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    pub default_value: Value,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FamilyRecord {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub category: ComponentCategory,
+    pub hosting: HostingMode,
+    pub kind: FamilyKind,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ifc_class_hint: Option<String>,
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_sha256: Option<String>,
+    pub params_schema: Vec<FamilyParamDef>,
+    pub definition: Value,
+    pub created_by: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryMaterialSpec {
+    pub id: EntityId,
+    pub name: String,
+    pub category: MaterialCategory,
+    pub color: String,
+    pub opacity: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvaluatedFamily {
+    pub family_id: String,
+    pub family_slug: String,
+    pub type_id: EntityId,
+    pub type_name: String,
+    pub category: ComponentCategory,
+    pub hosting: HostingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ifc_class_hint: Option<String>,
+    pub shape: ShapeAsset,
+    pub connectors: Vec<ConnectorDef>,
+    pub required_materials: Vec<LibraryMaterialSpec>,
+    pub resolved_params: BTreeMap<String, Value>,
+    pub bbox: Aabb3,
+    pub metrics: BTreeMap<String, Value>,
 }

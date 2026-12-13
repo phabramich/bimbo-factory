@@ -948,3 +948,52 @@ a:hover {
     display: none;
   }
 }
+
+/* ================= Family Library & Asset Store ================= */
+.family-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(490px, 1fr));
+  gap: 16px;
+}
+
+.family-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.family-preview-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.param-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.param-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.param-control input[type='range'] {
+  width: 100%;
+  accent-color: var(--primary);
+}
+
+@media (max-width: 720px) {
+  .family-grid,
+  .param-grid {
+    grid-template-columns: 1fr;
+  }
+}

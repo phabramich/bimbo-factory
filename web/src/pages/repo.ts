@@ -1,7 +1,9 @@
 import {
   api,
   studioUrl,
+  type ArtifactKind,
   type BranchView,
+  type BuildArtifactRecord,
   type CommitRecord,
   type DiffResponse,
   type GateStatus,
@@ -12,8 +14,10 @@ import {
 } from '../api';
 import {
   actorBadge,
+  artifactKindBadge,
   deltaClass,
   esc,
+  fmtBytes,
   fmtDate,
   fmtDelta,
   gateBadge,
@@ -33,6 +37,8 @@ const SECTION_LABELS: Record<RepoSection, string> = {
   pipelines: 'Пайплайны',
   branches: 'Ветки',
   commits: 'Коммиты',
+  artifacts: 'Артефакты сборки',
+  library: 'Библиотека семейств',
   standards: 'Стандарты',
 };
 
@@ -41,6 +47,7 @@ export async function renderRepoPage(
   slug: string,
   ctx: PageContext,
   section: RepoSection = 'overview',
+  initialQuery?: URLSearchParams,
 ): Promise<void> {
   root.innerHTML = `<div class="card">Загрузка объекта ${esc(slug)}…</div>`;
 
@@ -866,6 +873,169 @@ export async function renderRepoPage(
     });
 
     drawCommits();
+    return;
+  }
+
+  // ================= SECTION: BUILD ARTIFACTS =================
+  if (section === 'artifacts') {
+    let kindFilter: 'all' | ArtifactKind = 'all';
+    let gateRunFilter = initialQuery?.get('gateRunId')?.trim() || '';
+    let artifacts: BuildArtifactRecord[] = [];
+    try {
+      artifacts = await api.listRepoArtifacts(slug, { limit: 200 });
+    } catch (err) {
+      mainEl.innerHTML = `<div class="card">Ошибка загрузки артефактов: ${esc(String(err))}</div>`;
+      return;
+    }
+
+    mainEl.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">Артефакты сборки (IFC 4.3 / GLB / ТЭП / SVG)</h1>
+          <p class="page-subtitle">
+            Контент-адресуемый реестр выходных сборок, автоматически формируемых при проверке MR, merge в main и вручную.
+          </p>
+        </div>
+        <div class="actions-row" style="gap:8px;">
+          <select class="select mono" id="art-build-ref" style="min-width:190px;">
+            ${detail.branches
+              .map(
+                (b) =>
+                  `<option value="${esc(b.name)}" ${b.name === detail.repo.defaultBranch ? 'selected' : ''}>${esc(b.name)} (${esc(b.headCommit.slice(0, 8))})</option>`,
+              )
+              .join('')}
+          </select>
+          <button class="btn btn-primary" id="art-build-btn">⚙ Собрать артефакты (IFC + GLB + ТЭП + SVG)</button>
+        </div>
+      </div>
+
+      <div class="filter-bar">
+        <div class="actions-row" style="gap:6px;">
+          <button class="filter-chip active" data-art-kind="all">Все (${artifacts.length})</button>
+          <button class="filter-chip" data-art-kind="ifc43">IFC 4.3 (${artifacts.filter((a) => a.kind === 'ifc43').length})</button>
+          <button class="filter-chip" data-art-kind="glb">GLB 3D (${artifacts.filter((a) => a.kind === 'glb').length})</button>
+          <button class="filter-chip" data-art-kind="quantities">ТЭП JSON (${artifacts.filter((a) => a.kind === 'quantities').length})</button>
+          <button class="filter-chip" data-art-kind="storeySvg">2D SVG (${artifacts.filter((a) => a.kind === 'storeySvg').length})</button>
+        </div>
+        ${
+          gateRunFilter
+            ? `<div class="actions-row" style="gap:6px;" id="art-gate-pill">
+                 <span class="badge badge-info mono">Пайплайн: ${esc(gateRunFilter.slice(0, 14))}</span>
+                 <button class="btn btn-sm" id="art-clear-gate">Сбросить фильтр</button>
+               </div>`
+            : ''
+        }
+      </div>
+
+      <div class="card" style="padding:0;overflow:hidden;" id="artifacts-table-wrap"></div>
+    `;
+
+    const drawArtifacts = () => {
+      const wrap = mainEl.querySelector<HTMLElement>('#artifacts-table-wrap')!;
+      const filtered = artifacts.filter((a) => {
+        if ((kindFilter as string) !== 'all' && a.kind !== kindFilter) return false;
+        if (gateRunFilter && a.gateRunId !== gateRunFilter) return false;
+        return true;
+      });
+      if (filtered.length === 0) {
+        wrap.innerHTML = `<div style="padding:16px;color:var(--text-muted);">Подходящих артефактов сборки не найдено. Нажмите «Собрать артефакты» выше.</div>`;
+        return;
+      }
+
+      wrap.innerHTML = `
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Тип</th>
+              <th>Файл и описание</th>
+              <th>Источник / Коммит</th>
+              <th>Размер</th>
+              <th>SHA-256</th>
+              <th>Дата</th>
+              <th>Действия</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${filtered
+              .map(
+                (a) => `
+              <tr>
+                <td>${artifactKindBadge(a.kind)}</td>
+                <td>
+                  <div style="font-weight:600;">${esc(a.label)}</div>
+                  <div class="mono" style="font-size:11.5px;color:var(--text-faint);">${esc(a.filename)}</div>
+                </td>
+                <td>
+                  <div class="actions-row" style="gap:5px;">
+                    ${a.branchName ? `<span class="badge badge-muted mono">${esc(a.branchName)}</span>` : ''}
+                    ${a.mrNumber ? `<a class="badge badge-info" href="#/repos/${encSlug}/mr/${a.mrNumber}/artifacts">MR !${a.mrNumber}</a>` : ''}
+                  </div>
+                  <div class="mono" style="font-size:11px;color:var(--text-faint);margin-top:2px;">${esc(a.commitHash.slice(0, 8))} · ${esc(a.createdBy)}</div>
+                </td>
+                <td class="mono">${fmtBytes(a.sizeBytes)}</td>
+                <td>
+                  <button class="btn btn-sm mono" data-copy-sha="${esc(a.sha256)}" title="${esc(a.sha256)}">
+                    ${esc(a.sha256.slice(0, 10))}…
+                  </button>
+                </td>
+                <td style="font-size:12px;color:var(--text-muted);">${fmtDate(a.createdAtMs)}</td>
+                <td>
+                  <div class="actions-row" style="gap:6px;">
+                    <a class="btn btn-sm btn-primary" href="${api.artifactDownloadUrl(slug, a.id)}" download="${esc(a.filename)}">
+                      ⬇ Скачать
+                    </a>
+                    ${
+                      a.kind === 'storeySvg' || a.kind === 'quantities'
+                        ? `<a class="btn btn-sm" href="${api.artifactDownloadUrl(slug, a.id)}" target="_blank" rel="noreferrer">↗</a>`
+                        : ''
+                    }
+                  </div>
+                </td>
+              </tr>
+            `,
+              )
+              .join('')}
+          </tbody>
+        </table>
+      `;
+
+      wrap.querySelectorAll<HTMLButtonElement>('[data-copy-sha]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const sha = btn.dataset.copySha ?? '';
+          await navigator.clipboard.writeText(sha);
+          ctx.toast(`SHA-256 скопирован: ${sha}`);
+        });
+      });
+    };
+
+    mainEl.querySelectorAll<HTMLButtonElement>('[data-art-kind]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        kindFilter = btn.dataset.artKind as typeof kindFilter;
+        mainEl.querySelectorAll<HTMLButtonElement>('[data-art-kind]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.artKind === kindFilter);
+        });
+        drawArtifacts();
+      });
+    });
+
+    mainEl.querySelector('#art-clear-gate')?.addEventListener('click', () => {
+      gateRunFilter = '';
+      mainEl.querySelector('#art-gate-pill')?.remove();
+      drawArtifacts();
+    });
+
+    mainEl.querySelector('#art-build-btn')?.addEventListener('click', async () => {
+      const ref = mainEl.querySelector<HTMLSelectElement>('#art-build-ref')?.value;
+      try {
+        await api.buildRepoArtifacts(slug, { ref, actor: 'architect-ui' });
+        ctx.toast(`Собраны артефакты (IFC, GLB, ТЭП, SVG) для ${ref ?? 'main'}`);
+        await renderRepoPage(root, slug, ctx, 'artifacts');
+      } catch (err) {
+        ctx.toast(String(err), true);
+      }
+    });
+
+    drawArtifacts();
     return;
   }
 

@@ -2,13 +2,22 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use bimbo_engine::{BimEngine, CommitMetadata, CommitResult};
-use bimbo_schema::{collect_touched_ids, BimboModel, ValidationError};
+use bimbo_engine::{compute_quantities, BimEngine, CommitMetadata, CommitResult};
+use bimbo_render_plan::{
+    build_render_plan, export_model_to_ifc43, export_render_plan_to_glb, render_storey_svg,
+    RenderPlanOptions, SvgOptions,
+};
+use bimbo_schema::{
+    collect_touched_ids, quat_identity, BimboModel, BuildingEntity, BuildingKind, Entity,
+    EntityMeta, FamilyInstanceEntity, FamilyTypeEntity, HostPlacement, MaterialEntity, Placement2,
+    Placement3, StoreyEntity, StoreyKind, ValidationError,
+};
 use bimbo_server::WsHub;
 use factory_gates::run_mr_pipeline;
 use factory_vcs::{
-    diff_models, find_lca, model_diff_to_patch, three_way_merge, DirtyStatus, MergeConflict,
-    MergeOutcome, MergeRequestRecord, MergeRequestStatus, VcsError, VcsStore,
+    default_family_records, diff_models, evaluate_family, find_lca, model_diff_to_patch,
+    three_way_merge, ArtifactKind, BuildArtifactRecord, DirtyStatus, EvaluatedFamily,
+    MergeConflict, MergeOutcome, MergeRequestRecord, MergeRequestStatus, VcsError, VcsStore,
 };
 use uuid::Uuid;
 
@@ -47,23 +56,198 @@ impl FactoryState {
             ws_hub: WsHub::new(),
         };
         state.sync_all_branch_workspaces()?;
+        state.sync_stored_assets_to_engine()?;
+        state.ensure_default_library_seeded()?;
         Ok(state)
     }
 
     pub fn in_memory() -> Result<Self, FactoryApiError> {
         let vcs = VcsStore::open_in_memory()?;
         let engine = BimEngine::in_memory();
-        Ok(Self {
+        let state = Self {
             vcs: Arc::new(Mutex::new(vcs)),
             engine: Arc::new(engine),
             ws_hub: WsHub::new(),
-        })
+        };
+        state.ensure_default_library_seeded()?;
+        Ok(state)
     }
 
     pub fn lock_vcs(&self) -> Result<MutexGuard<'_, VcsStore>, FactoryApiError> {
         self.vcs
             .lock()
             .map_err(|_| VcsError::Storage("VCS mutex poisoned".to_owned()).into())
+    }
+
+    pub fn sync_stored_assets_to_engine(&self) -> Result<(), FactoryApiError> {
+        let assets = self.lock_vcs()?.list_factory_assets()?;
+        for meta in assets {
+            if matches!(meta.format.as_str(), "glb" | "step" | "brep")
+                && self.engine.get_asset(&meta.sha256)?.is_none()
+            {
+                if let Some(blob) = self.lock_vcs()?.get_factory_asset(&meta.sha256)? {
+                    let _ = self.engine.put_asset(&meta.format, &blob.data);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ensure_default_library_seeded(&self) -> Result<(), FactoryApiError> {
+        for fam in default_family_records() {
+            let needs_seed = {
+                let vcs = self.lock_vcs()?;
+                match vcs.get_family(&fam.id) {
+                    Ok(existing) => existing.asset_sha256.is_none(),
+                    Err(VcsError::NotFound(_)) => true,
+                    Err(err) => return Err(err.into()),
+                }
+            };
+            if !needs_seed {
+                continue;
+            }
+            let saved = self.lock_vcs()?.upsert_family(&fam)?;
+            if saved.asset_sha256.is_none() {
+                let eval = evaluate_family(&saved, &BTreeMap::new())?;
+                let glb_bytes = build_family_preview_glb(&eval)?;
+                let filename = if saved.slug == "hvac-ahu-compact" {
+                    "pvu-800-ahu.glb"
+                } else {
+                    "kitchen-module-default.glb"
+                };
+                let asset = self.lock_vcs()?.put_factory_asset(
+                    filename,
+                    &format!("3D-ассет семейства «{}» (по умолчанию)", saved.name),
+                    "glb",
+                    "model/gltf-binary",
+                    &saved.tags,
+                    &glb_bytes,
+                    "bim-standards-lib",
+                )?;
+                let _ = self.engine.put_asset("glb", &glb_bytes);
+                self.lock_vcs()?
+                    .set_family_asset_sha256(&saved.id, &asset.sha256)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_and_store_artifacts(
+        &self,
+        repo_id: &str,
+        repo_slug: &str,
+        commit_hash: &str,
+        branch_name: Option<&str>,
+        mr_number: Option<u64>,
+        gate_run_id: Option<&str>,
+        model: &BimboModel,
+        created_by: &str,
+    ) -> Result<Vec<BuildArtifactRecord>, FactoryApiError> {
+        let short_hash = &commit_hash[..commit_hash.len().min(8)];
+
+        let opts_spaces = RenderPlanOptions {
+            include_spaces: true,
+            include_grid: false,
+            ..RenderPlanOptions::default()
+        };
+        let plan_ifc = build_render_plan(model, &opts_spaces);
+        let ifc_text = export_model_to_ifc43(model, &plan_ifc)?;
+
+        let opts_glb = RenderPlanOptions {
+            include_grid: false,
+            ..RenderPlanOptions::default()
+        };
+        let plan_glb = build_render_plan(model, &opts_glb);
+        let glb_bytes = export_render_plan_to_glb(&plan_glb)?;
+
+        let quantities = compute_quantities(commit_hash, model, None);
+        let quantities_bytes = serde_json::to_vec_pretty(&quantities)
+            .map_err(|e| VcsError::Serialization(e.to_string()))?;
+
+        let mut storeys: Vec<&StoreyEntity> = model
+            .entities
+            .values()
+            .filter_map(|e| match e.as_ref() {
+                Entity::Storey(st) => Some(st),
+                _ => None,
+            })
+            .collect();
+        storeys.sort_by(|a, b| {
+            a.elevation
+                .total_cmp(&b.elevation)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut svg_items = Vec::with_capacity(storeys.len());
+        for st in storeys {
+            let svg = render_storey_svg(model, &st.id, &SvgOptions::default())?;
+            svg_items.push((st.id.clone(), st.name.clone(), svg));
+        }
+
+        let mut vcs = self.lock_vcs()?;
+        let mut created = Vec::with_capacity(3 + svg_items.len());
+
+        created.push(vcs.save_build_artifact(
+            repo_id,
+            commit_hash,
+            branch_name,
+            mr_number,
+            gate_run_id,
+            ArtifactKind::Ifc43,
+            &format!("IFC 4.3 модель ({short_hash})"),
+            &format!("{repo_slug}-{short_hash}.ifc"),
+            "application/x-step; charset=utf-8",
+            ifc_text.as_bytes(),
+            created_by,
+        )?);
+
+        created.push(vcs.save_build_artifact(
+            repo_id,
+            commit_hash,
+            branch_name,
+            mr_number,
+            gate_run_id,
+            ArtifactKind::Glb,
+            &format!("3D GLB сборка ({short_hash})"),
+            &format!("{repo_slug}-{short_hash}.glb"),
+            "model/gltf-binary",
+            &glb_bytes,
+            created_by,
+        )?);
+
+        created.push(vcs.save_build_artifact(
+            repo_id,
+            commit_hash,
+            branch_name,
+            mr_number,
+            gate_run_id,
+            ArtifactKind::Quantities,
+            &format!("Ведомость объёмов и ТЭП ({short_hash})"),
+            &format!("{repo_slug}-{short_hash}-tep.json"),
+            "application/json; charset=utf-8",
+            &quantities_bytes,
+            created_by,
+        )?);
+
+        for (sid, sname, svg) in svg_items {
+            let safe_sid = sanitize_filename_part(&sid);
+            created.push(vcs.save_build_artifact(
+                repo_id,
+                commit_hash,
+                branch_name,
+                mr_number,
+                gate_run_id,
+                ArtifactKind::StoreySvg,
+                &format!("План 2D SVG — {sname}"),
+                &format!("{repo_slug}-{short_hash}-{safe_sid}.svg"),
+                "image/svg+xml; charset=utf-8",
+                svg.as_bytes(),
+                created_by,
+            )?);
+        }
+
+        Ok(created)
     }
 
     pub fn sync_all_branch_workspaces(&self) -> Result<(), FactoryApiError> {
@@ -283,9 +467,9 @@ impl FactoryState {
         let clash_val = serde_json::to_value(&out.delta_clashes)
             .map_err(|e| VcsError::Serialization(e.to_string()))?;
 
-        {
+        let (repo_slug, gate_run_id) = {
             let mut vcs = self.lock_vcs()?;
-            vcs.save_gate_run(
+            let saved_run = vcs.save_gate_run(
                 &ctx.mr.id,
                 &ctx.mr.base_commit,
                 &ctx.mr.head_commit,
@@ -295,7 +479,25 @@ impl FactoryState {
                 &clash_val,
             )?;
             vcs.sync_bot_threads(&ctx.mr.id, &out.bot_threads)?;
-        }
+            let slug = vcs
+                .list_repos()?
+                .into_iter()
+                .find(|r| r.id == repo_id)
+                .map(|r| r.slug)
+                .unwrap_or_else(|| repo_id.to_owned());
+            (slug, saved_run.id)
+        };
+
+        self.build_and_store_artifacts(
+            repo_id,
+            &repo_slug,
+            &ctx.eval_head_label,
+            Some(&ctx.mr.source_branch),
+            Some(mr_number),
+            Some(&gate_run_id),
+            &ctx.eval_head_model,
+            "ci-pipeline",
+        )?;
 
         Ok(ctx.mr)
     }
@@ -317,4 +519,107 @@ impl FactoryState {
         }
         Ok(())
     }
+}
+
+fn sanitize_filename_part(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "storey".to_owned()
+    } else {
+        out
+    }
+}
+
+pub fn build_family_preview_glb(eval: &EvaluatedFamily) -> Result<Vec<u8>, FactoryApiError> {
+    let mut model = BimboModel::empty_site("site:preview", "Family Preview");
+    model.entities.insert(
+        "bldg:preview".to_owned(),
+        Arc::new(Entity::Building(BuildingEntity {
+            id: "bldg:preview".to_owned(),
+            name: "Preview Building".to_owned(),
+            parent: Some("site:preview".to_owned()),
+            meta: EntityMeta::default(),
+            placement: Placement2::default(),
+            kind: BuildingKind::Other,
+        })),
+    );
+    model.entities.insert(
+        "storey:preview".to_owned(),
+        Arc::new(Entity::Storey(StoreyEntity {
+            id: "storey:preview".to_owned(),
+            name: "Preview Level".to_owned(),
+            parent: Some("bldg:preview".to_owned()),
+            meta: EntityMeta::default(),
+            elevation: 0.0,
+            height: 3.5,
+            kind: StoreyKind::Ground,
+        })),
+    );
+    for mat in &eval.required_materials {
+        model.entities.insert(
+            mat.id.clone(),
+            Arc::new(Entity::Material(MaterialEntity {
+                id: mat.id.clone(),
+                name: mat.name.clone(),
+                parent: Some("site:preview".to_owned()),
+                meta: EntityMeta::default(),
+                category: mat.category,
+                color: mat.color.clone(),
+                opacity: mat.opacity,
+                density_kg_m3: None,
+                thermal_conductivity_wmk: None,
+                fire_class: None,
+                strength_grade: None,
+            })),
+        );
+    }
+    model.entities.insert(
+        eval.type_id.clone(),
+        Arc::new(Entity::FamilyType(FamilyTypeEntity {
+            id: eval.type_id.clone(),
+            name: eval.type_name.clone(),
+            parent: Some("site:preview".to_owned()),
+            meta: EntityMeta::default(),
+            category: eval.category,
+            hosting: eval.hosting,
+            shape: eval.shape.clone(),
+            connectors: eval.connectors.clone(),
+            allow_scale_override: false,
+            ifc_class_hint: eval.ifc_class_hint.clone(),
+        })),
+    );
+    model.entities.insert(
+        "inst:preview".to_owned(),
+        Arc::new(Entity::FamilyInstance(FamilyInstanceEntity {
+            id: "inst:preview".to_owned(),
+            name: eval.type_name.clone(),
+            parent: Some("storey:preview".to_owned()),
+            meta: EntityMeta::default(),
+            type_id: eval.type_id.clone(),
+            placement: HostPlacement::Free {
+                placement: Placement3 {
+                    position: [0.0, 0.0, 0.0],
+                    rotation: quat_identity(),
+                },
+            },
+            mirrored: false,
+            material_override_id: None,
+            scale: None,
+        })),
+    );
+    let plan = build_render_plan(
+        &model,
+        &RenderPlanOptions {
+            include_grid: false,
+            ..RenderPlanOptions::default()
+        },
+    );
+    Ok(export_render_plan_to_glb(&plan)?)
 }

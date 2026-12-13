@@ -8,6 +8,8 @@ export type ForgeNavSection =
   | 'pipelines'
   | 'branches'
   | 'commits'
+  | 'artifacts'
+  | 'library'
   | 'standards';
 
 export interface RepoShellOptions {
@@ -72,6 +74,20 @@ export function renderRepoShell(root: HTMLElement, opts: RepoShellOptions): Repo
       icon: '📜',
       href: `#/repos/${encSlug}/commits`,
       count: detail.totalCommitCount,
+    },
+    {
+      key: 'artifacts',
+      label: 'Артефакты сборки',
+      icon: '📦',
+      href: `#/repos/${encSlug}/artifacts`,
+      count: detail.artifactCount,
+    },
+    {
+      key: 'library',
+      label: 'Библиотека семейств',
+      icon: '📚',
+      href: `#/repos/${encSlug}/library`,
+      count: detail.libraryFamilyCount,
     },
     {
       key: 'standards',

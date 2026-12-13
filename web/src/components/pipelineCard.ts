@@ -343,6 +343,7 @@ export function createPipelineCard(opts: PipelineCardOptions): HTMLElement {
               : ''
           }
           <a class="btn btn-sm" href="#/repos/${encodeURIComponent(slug)}/mr/${mrNumber}">Обзор MR</a>
+          <a class="btn btn-sm" href="#/repos/${encodeURIComponent(slug)}/artifacts?gateRunId=${encodeURIComponent(run.id)}">📦 Артефакты</a>
           <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber)}">🧊 3D Ревью</a>
           <button class="btn btn-sm" data-toggle-details>
             ${expanded ? 'Скрыть отчёт ▲' : 'Отчёт этапов ▼'}

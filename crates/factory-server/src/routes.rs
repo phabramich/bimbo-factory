@@ -1,27 +1,32 @@
 use std::collections::BTreeMap;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bimbo_engine::{compute_quantities, CommitMetadata, CommitResult, QuantityReport};
-use bimbo_intents::{compile_intent, Intent, UuidIdGenerator};
+use bimbo_intents::{compile_intent, BatchItem, Intent, UuidIdGenerator};
 use bimbo_render_plan::{
     build_render_plan, export_model_to_ifc43, export_render_plan_to_glb, render_storey_svg,
     RenderPlan, RenderPlanOptions, SvgOptions,
 };
 use bimbo_schema::{
-    apply_patch, validate_model, BimboModel, EntityId, EntityType, BIMBO_FORMAT, BIMBO_VERSION,
+    apply_patch, quat_from_z_angle, validate_model, BimboModel, ComponentCategory, EntityId,
+    EntityMeta, EntityType, ExternalRef, HostPlacement, HostingMode, MeshFormat, Placement3,
+    ShapeAsset, BIMBO_FORMAT, BIMBO_VERSION,
 };
 use factory_gates::{compute_delta_clashes, compute_tep_diff, DeltaClashReport, TepDiff};
 use factory_vcs::{
-    diff_models, find_lca, three_way_merge, ActorType, BranchRecord, CommitRecord, ConflictChoice,
-    DirtyStatus, GateRunRecord, GateStatus, MergeConflict, MergeOutcome, MergeRequestRecord,
-    MergeRequestStatus, RepoPipelineRun, RepoRecord, RepoSummary, ReviewAnchor, ReviewSeverity,
-    ReviewSource, ReviewThreadRecord, SemanticDiff, StandardsConfig, ThreadStatus, VcsError,
+    diff_models, evaluate_family, find_lca, three_way_merge, ActorType, ArtifactKind, AssetRecord,
+    BranchRecord, BuildArtifactRecord, CommitRecord, ConflictChoice, DirtyStatus, EvaluatedFamily,
+    FamilyKind, FamilyRecord, GateRunRecord, GateStatus, MergeConflict, MergeOutcome,
+    MergeRequestRecord, MergeRequestStatus, RepoPipelineRun, RepoRecord, RepoSummary, ReviewAnchor,
+    ReviewSeverity, ReviewSource, ReviewThreadRecord, SemanticDiff, StandardsConfig, ThreadStatus,
+    VcsError,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::demo::{seed_demo_repo, DemoSeedResult};
@@ -114,8 +119,110 @@ pub struct RepoDetailResponse {
     pub open_mr_count: usize,
     pub pipeline_count: usize,
     pub total_commit_count: usize,
+    pub artifact_count: usize,
+    pub library_family_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_metrics: Option<MainModelMetrics>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactsQuery {
+    pub kind: Option<String>,
+    pub mr_number: Option<u64>,
+    pub gate_run_id: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildArtifactsRequest {
+    #[serde(default, rename = "ref")]
+    pub reference: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadAssetQuery {
+    pub name: Option<String>,
+    pub format: Option<String>,
+    pub description: Option<String>,
+    pub content_type: Option<String>,
+    pub tags: Option<String>,
+    pub created_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFamilyRequest {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub category: ComponentCategory,
+    #[serde(default)]
+    pub hosting: HostingMode,
+    pub asset_sha256: String,
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub ifc_class_hint: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewFamilyRequest {
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FamilyPreviewResponse {
+    pub family: FamilyRecord,
+    pub evaluated: EvaluatedFamily,
+    pub intent_batch: Intent,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstantiateFamilyRequest {
+    pub branch: String,
+    pub family_id: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+    pub storey_id: EntityId,
+    pub position: [f64; 3],
+    #[serde(default)]
+    pub rotation_deg: f64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub commit: bool,
+    #[serde(default)]
+    pub commit_message: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstantiateFamilyResponse {
+    pub branch: BranchView,
+    pub family_type_id: EntityId,
+    pub instance_id: EntityId,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitRecord>,
+    pub evaluated: EvaluatedFamily,
 }
 
 #[derive(Debug, Deserialize)]
@@ -509,6 +616,8 @@ pub async fn get_repo(
         mrs,
         pipeline_count,
         total_commit_count,
+        artifact_count,
+        library_family_count,
         main_head_and_model,
     ) = {
         let vcs = state.lock_vcs()?;
@@ -519,6 +628,8 @@ pub async fn get_repo(
         let mrs = vcs.list_mrs(&repo.id)?;
         let pipeline_count = vcs.count_gate_runs_for_repo(&repo.id)?;
         let total_commit_count = vcs.count_commits_for_repo(&repo.id)?;
+        let artifact_count = vcs.count_build_artifacts_for_repo(&repo.id)?;
+        let library_family_count = vcs.count_families()?;
         let main_head_and_model = match branches.iter().find(|b| b.name == repo.default_branch) {
             Some(default_branch) => {
                 let model = vcs.load_model(&repo.id, &default_branch.head_commit)?;
@@ -534,6 +645,8 @@ pub async fn get_repo(
             mrs,
             pipeline_count,
             total_commit_count,
+            artifact_count,
+            library_family_count,
             main_head_and_model,
         )
     };
@@ -572,6 +685,8 @@ pub async fn get_repo(
         open_mr_count,
         pipeline_count,
         total_commit_count,
+        artifact_count,
+        library_family_count,
         main_metrics,
     }))
 }
@@ -697,50 +812,14 @@ pub async fn apply_intent_to_branch(
     let tx_id = format!("tx:{}", Uuid::new_v4());
     let compiled = compile_intent(&live, &req.intent, &tx_id, &mut id_gen)?;
     let actor = req.actor.as_deref().unwrap_or("mcp-agent");
-    let req_id = format!("req:{}", Uuid::new_v4());
     let intent_json = serde_json::to_value(&req.intent).ok();
-    let commit_res = state.engine.commit_patch(
+    let new_rev = commit_compiled_to_workspace(
+        &state,
         &branch.workspace_doc_id,
-        &req_id,
-        compiled.patch.clone(),
-        CommitMetadata {
-            actor: actor.to_owned(),
-            intent_json,
-        },
+        &compiled,
+        actor,
+        intent_json,
     )?;
-
-    let new_rev = match commit_res {
-        CommitResult::Committed { change_set, .. } => {
-            let rev = change_set.revision;
-            let mut touched = compiled.created_ids.clone();
-            touched.extend(compiled.updated_ids.clone());
-            touched.extend(compiled.deleted_ids.clone());
-            state
-                .ws_hub
-                .broadcast_change_set(&branch.workspace_doc_id, &change_set, touched);
-            rev
-        }
-        CommitResult::Conflict { current_revision } => {
-            return Err(FactoryApiError::new(
-                StatusCode::CONFLICT,
-                "REVISION_CONFLICT",
-                format!("workspace conflict at revision {current_revision}"),
-            ));
-        }
-        CommitResult::Rejected {
-            message, errors, ..
-        } => {
-            return Err(FactoryApiError {
-                status: StatusCode::UNPROCESSABLE_ENTITY,
-                body: crate::error::ApiErrorBody {
-                    code: "PATCH_REJECTED".to_owned(),
-                    message,
-                    errors,
-                    details: None,
-                },
-            });
-        }
-    };
 
     let mut vcs_commit = None;
     let mut updated_branch = branch;
@@ -1555,6 +1634,16 @@ pub async fn merge_mr(
     };
 
     state.sync_workspace_to_model(&tgt_branch.workspace_doc_id, &merged_model, author)?;
+    state.build_and_store_artifacts(
+        &repo_id,
+        &slug,
+        &merge_commit.hash,
+        Some(&tgt_branch.name),
+        Some(number),
+        None,
+        &merged_model,
+        author,
+    )?;
     state.refresh_open_mrs_for_branch(&repo_id, &tgt_branch.name)?;
 
     let detail = build_mr_detail(&state, &slug, number)?;
@@ -1562,4 +1651,592 @@ pub async fn merge_mr(
         merge_commit,
         detail,
     }))
+}
+
+// ---------- Build Artifacts Routes ----------
+
+pub async fn list_repo_artifacts(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Query(query): Query<ArtifactsQuery>,
+) -> Result<Json<Vec<BuildArtifactRecord>>, FactoryApiError> {
+    let kind = match query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(ArtifactKind::parse(raw).ok_or_else(|| {
+            FactoryApiError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_ARTIFACT_KIND",
+                format!("unknown artifact kind '{raw}'"),
+            )
+        })?),
+        None => None,
+    };
+    let gate_run_id = query
+        .gate_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = query.limit.unwrap_or(100);
+    let vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    Ok(Json(vcs.list_build_artifacts(
+        &repo.id,
+        kind,
+        query.mr_number,
+        gate_run_id,
+        limit,
+    )?))
+}
+
+pub async fn build_repo_artifacts(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    req: Option<Json<BuildArtifactsRequest>>,
+) -> Result<(StatusCode, Json<Vec<BuildArtifactRecord>>), FactoryApiError> {
+    let body = req.map(|r| r.0).unwrap_or_default();
+    let actor = body.actor.as_deref().unwrap_or("manual-build");
+
+    let (repo_id, branch_name, commit_hash, model) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let reference = body
+            .reference
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&repo.default_branch)
+            .to_owned();
+        let branch_opt = vcs.get_branch(&repo.id, &reference).ok().map(|b| b.name);
+        let commit_hash = vcs.resolve_ref(&repo.id, &reference)?;
+        let model = vcs.load_model(&repo.id, &commit_hash)?;
+        (repo.id, branch_opt, commit_hash, model)
+    };
+
+    let created = state.build_and_store_artifacts(
+        &repo_id,
+        &slug,
+        &commit_hash,
+        branch_name.as_deref(),
+        None,
+        None,
+        &model,
+        actor,
+    )?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn download_repo_artifact(
+    State(state): State<FactoryState>,
+    Path((slug, artifact_id)): Path<(String, String)>,
+) -> Result<Response, FactoryApiError> {
+    let (meta, data) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        vcs.get_build_artifact_download(&repo.id, &artifact_id)?
+    };
+    let disp = format!(
+        "attachment; filename=\"{}\"",
+        meta.filename.replace('"', "_")
+    );
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, meta.content_type),
+            (header::CONTENT_DISPOSITION, disp),
+            (header::ETAG, format!("\"{}\"", meta.sha256)),
+        ],
+        data,
+    )
+        .into_response())
+}
+
+// ---------- Global Asset Store Routes ----------
+
+fn default_content_type_for_format(fmt: &str) -> &'static str {
+    match fmt {
+        "glb" => "model/gltf-binary",
+        "step" | "ifc" => "application/x-step; charset=utf-8",
+        "svg" => "image/svg+xml; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+pub async fn list_assets(
+    State(state): State<FactoryState>,
+) -> Result<Json<Vec<AssetRecord>>, FactoryApiError> {
+    state.ensure_default_library_seeded()?;
+    let vcs = state.lock_vcs()?;
+    Ok(Json(vcs.list_factory_assets()?))
+}
+
+pub async fn upload_asset(
+    State(state): State<FactoryState>,
+    Query(query): Query<UploadAssetQuery>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<AssetRecord>), FactoryApiError> {
+    if body.is_empty() {
+        return Err(FactoryApiError::new(
+            StatusCode::BAD_REQUEST,
+            "EMPTY_ASSET",
+            "Файл ассета пуст",
+        ));
+    }
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("glb")
+        .trim()
+        .to_ascii_lowercase();
+    let name = query
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("asset.{format}"));
+    let description = query.description.as_deref().unwrap_or("");
+    let content_type = query
+        .content_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_content_type_for_format(&format));
+    let created_by = query.created_by.as_deref().unwrap_or("designer");
+    let tags: Vec<String> = query
+        .tags
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    if matches!(format.as_str(), "glb" | "step" | "brep") {
+        // Sync directly with BimEngine asset store so Live Studio / FamilyType MeshRef can resolve it immediately.
+        state.engine.put_asset(&format, &body)?;
+    }
+
+    let asset = state.lock_vcs()?.put_factory_asset(
+        &name,
+        description,
+        &format,
+        content_type,
+        &tags,
+        &body,
+        created_by,
+    )?;
+    Ok((StatusCode::CREATED, Json(asset)))
+}
+
+pub async fn download_asset(
+    State(state): State<FactoryState>,
+    Path(sha256): Path<String>,
+) -> Result<Response, FactoryApiError> {
+    let blob = state
+        .lock_vcs()?
+        .get_factory_asset(&sha256)?
+        .ok_or_else(|| {
+            FactoryApiError::new(
+                StatusCode::NOT_FOUND,
+                "ASSET_NOT_FOUND",
+                format!("asset '{sha256}' not found"),
+            )
+        })?;
+    let disp = format!(
+        "attachment; filename=\"{}\"",
+        blob.meta.name.replace('"', "_")
+    );
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, blob.meta.content_type),
+            (header::CONTENT_DISPOSITION, disp),
+            (header::ETAG, format!("\"{}\"", blob.meta.sha256)),
+        ],
+        blob.data,
+    )
+        .into_response())
+}
+
+// ---------- Global Family Library & Instantiation Routes ----------
+
+fn build_family_intent_batch(
+    live_opt: Option<&BimboModel>,
+    family: &FamilyRecord,
+    eval: &EvaluatedFamily,
+    storey_id: &str,
+    instance_id: Option<&str>,
+    instance_name: &str,
+    placement: HostPlacement,
+) -> Intent {
+    let mut items = Vec::new();
+
+    for mat in &eval.required_materials {
+        let already = live_opt.is_some_and(|m| m.entities.contains_key(&mat.id));
+        if !already {
+            items.push(BatchItem {
+                as_ref: None,
+                intent: Box::new(Intent::CreateMaterial {
+                    id: Some(mat.id.clone()),
+                    name: mat.name.clone(),
+                    category: mat.category,
+                    color: mat.color.clone(),
+                    opacity: mat.opacity,
+                    density_kg_m3: None,
+                    thermal_conductivity_wmk: None,
+                    fire_class: None,
+                    strength_grade: None,
+                    meta: None,
+                }),
+            });
+        }
+    }
+
+    let lib_meta = EntityMeta {
+        external_ref: Some(ExternalRef {
+            ifc_guid: None,
+            source_system: Some("bimbo-factory-library".to_owned()),
+            source_id: Some(format!("{}@{}", family.id, family.version)),
+        }),
+        ..EntityMeta::default()
+    };
+
+    let has_type = live_opt.is_some_and(|m| m.entities.contains_key(&eval.type_id));
+    if !has_type {
+        items.push(BatchItem {
+            as_ref: None,
+            intent: Box::new(Intent::CreateFamilyType {
+                id: Some(eval.type_id.clone()),
+                name: eval.type_name.clone(),
+                category: eval.category,
+                hosting: eval.hosting,
+                shape: eval.shape.clone(),
+                connectors: eval.connectors.clone(),
+                allow_scale_override: false,
+                ifc_class_hint: eval.ifc_class_hint.clone(),
+                meta: Some(lib_meta.clone()),
+            }),
+        });
+    }
+
+    items.push(BatchItem {
+        as_ref: None,
+        intent: Box::new(Intent::PlaceFamilyInstance {
+            id: instance_id.map(ToOwned::to_owned),
+            storey_id: storey_id.to_owned(),
+            type_id: eval.type_id.clone(),
+            name: instance_name.to_owned(),
+            placement,
+            mirrored: false,
+            material_override_id: None,
+            scale: None,
+            meta: Some(lib_meta),
+        }),
+    });
+
+    Intent::Batch { items }
+}
+
+pub async fn list_families(
+    State(state): State<FactoryState>,
+) -> Result<Json<Vec<FamilyRecord>>, FactoryApiError> {
+    state.ensure_default_library_seeded()?;
+    let vcs = state.lock_vcs()?;
+    Ok(Json(vcs.list_families()?))
+}
+
+pub async fn get_family(
+    State(state): State<FactoryState>,
+    Path(id): Path<String>,
+) -> Result<Json<FamilyRecord>, FactoryApiError> {
+    state.ensure_default_library_seeded()?;
+    let vcs = state.lock_vcs()?;
+    Ok(Json(vcs.get_family(&id)?))
+}
+
+pub async fn create_family(
+    State(state): State<FactoryState>,
+    Json(req): Json<CreateFamilyRequest>,
+) -> Result<(StatusCode, Json<FamilyRecord>), FactoryApiError> {
+    if !req.bbox_min.iter().all(|v| v.is_finite())
+        || !req.bbox_max.iter().all(|v| v.is_finite())
+        || (0..3).any(|i| req.bbox_min[i] >= req.bbox_max[i])
+    {
+        return Err(FactoryApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_BBOX",
+            "bboxMin and bboxMax must be finite and satisfy bboxMin[i] < bboxMax[i]",
+        ));
+    }
+
+    let asset = state
+        .lock_vcs()?
+        .get_factory_asset(&req.asset_sha256)?
+        .ok_or_else(|| {
+            FactoryApiError::new(
+                StatusCode::NOT_FOUND,
+                "ASSET_NOT_FOUND",
+                format!("asset '{}' not found in factory store", req.asset_sha256),
+            )
+        })?;
+    if asset.meta.format != "glb" {
+        return Err(FactoryApiError::new(
+            StatusCode::BAD_REQUEST,
+            "UNSUPPORTED_FAMILY_ASSET",
+            "new library families from uploaded assets currently require format 'glb'",
+        ));
+    }
+
+    let clean_slug = factory_vcs::validate_slug(&req.slug)?;
+    let shape = ShapeAsset::MeshRef {
+        sha256: asset.meta.sha256.clone(),
+        format: MeshFormat::Glb,
+        bbox_min: req.bbox_min,
+        bbox_max: req.bbox_max,
+    };
+    let record = FamilyRecord {
+        id: format!("fam:{clean_slug}"),
+        slug: clean_slug,
+        name: req.name,
+        description: req.description,
+        category: req.category,
+        hosting: req.hosting,
+        kind: FamilyKind::Static,
+        version: req
+            .version
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("1.0.0")
+            .to_owned(),
+        ifc_class_hint: req.ifc_class_hint,
+        tags: req.tags,
+        asset_sha256: Some(asset.meta.sha256),
+        params_schema: Vec::new(),
+        definition: json!({
+            "shape": shape,
+            "connectors": [],
+            "requiredMaterials": [],
+        }),
+        created_by: req
+            .created_by
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("designer")
+            .to_owned(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+
+    let saved = state.lock_vcs()?.upsert_family(&record)?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+pub async fn preview_family(
+    State(state): State<FactoryState>,
+    Path(id): Path<String>,
+    req: Option<Json<PreviewFamilyRequest>>,
+) -> Result<Json<FamilyPreviewResponse>, FactoryApiError> {
+    state.ensure_default_library_seeded()?;
+    let body = req.map(|r| r.0).unwrap_or_default();
+    let family = state.lock_vcs()?.get_family(&id)?;
+    let evaluated = evaluate_family(&family, &body.params)?;
+    let intent_batch = build_family_intent_batch(
+        None,
+        &family,
+        &evaluated,
+        "storey:1",
+        None,
+        &evaluated.type_name,
+        HostPlacement::Free {
+            placement: Placement3 {
+                position: [4.0, 2.0, 0.0],
+                rotation: quat_from_z_angle(0.0),
+            },
+        },
+    );
+    Ok(Json(FamilyPreviewResponse {
+        family,
+        evaluated,
+        intent_batch,
+    }))
+}
+
+pub async fn instantiate_family_on_branch(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Json(req): Json<InstantiateFamilyRequest>,
+) -> Result<Json<InstantiateFamilyResponse>, FactoryApiError> {
+    if !req.position.iter().all(|v| v.is_finite()) || !req.rotation_deg.is_finite() {
+        return Err(FactoryApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_PLACEMENT",
+            "position and rotationDeg must be finite numbers",
+        ));
+    }
+
+    state.ensure_default_library_seeded()?;
+    let (repo_id, branch, family) = {
+        let vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let branch = vcs.get_branch(&repo.id, &req.branch)?;
+        let family = vcs.get_family(&req.family_id)?;
+        (repo.id, branch, family)
+    };
+    if branch.protected && req.commit {
+        return Err(VcsError::ProtectedBranch(format!(
+            "прямой коммит в защищённую ветку '{}' запрещён — создайте Merge Request",
+            branch.name
+        ))
+        .into());
+    }
+
+    let evaluated = evaluate_family(&family, &req.params)?;
+    let live =
+        state.ensure_branch_workspace(&repo_id, &branch.head_commit, &branch.workspace_doc_id)?;
+
+    if let Some(sha) = &family.asset_sha256 {
+        if state.engine.get_asset(sha)?.is_none() {
+            if let Some(blob) = state.lock_vcs()?.get_factory_asset(sha)? {
+                let _ = state.engine.put_asset(&blob.meta.format, &blob.data);
+            }
+        }
+    }
+
+    let instance_id = format!(
+        "inst:lib_{}_{}",
+        family.slug.replace('-', "_"),
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    let instance_name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&evaluated.type_name)
+        .to_owned();
+    let rot_rad = req.rotation_deg.to_radians();
+    let placement = HostPlacement::Free {
+        placement: Placement3 {
+            position: req.position,
+            rotation: quat_from_z_angle(rot_rad),
+        },
+    };
+    let batch_intent = build_family_intent_batch(
+        Some(&live),
+        &family,
+        &evaluated,
+        &req.storey_id,
+        Some(&instance_id),
+        &instance_name,
+        placement,
+    );
+
+    let mut id_gen = UuidIdGenerator::new();
+    let tx_id = format!("tx:{}", Uuid::new_v4());
+    let compiled = compile_intent(&live, &batch_intent, &tx_id, &mut id_gen)?;
+    let actor = req.actor.as_deref().unwrap_or("library-ui");
+    let intent_json = serde_json::to_value(&batch_intent).ok();
+    let revision = commit_compiled_to_workspace(
+        &state,
+        &branch.workspace_doc_id,
+        &compiled,
+        actor,
+        intent_json,
+    )?;
+
+    let mut updated_branch = branch.clone();
+    let mut committed = None;
+    if req.commit {
+        let updated_model = state.engine.get_snapshot(&branch.workspace_doc_id)?;
+        let msg = req
+            .commit_message
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "feat(library): вставлено семейство «{}» ({})",
+                    instance_name, family.slug
+                )
+            });
+        let commit_rec = state.lock_vcs()?.commit_model(
+            &repo_id,
+            vec![branch.head_commit.clone()],
+            &updated_model,
+            actor,
+            ActorType::Human,
+            &msg,
+            Some(&format!("Instantiate family {}", family.id)),
+        )?;
+        updated_branch =
+            state
+                .lock_vcs()?
+                .update_branch_head(&repo_id, &branch.name, &commit_rec.hash)?;
+        state.refresh_open_mrs_for_branch(&repo_id, &branch.name)?;
+        committed = Some(commit_rec);
+    }
+
+    let branch_view = build_branch_view(&state, &repo_id, updated_branch)?;
+    Ok(Json(InstantiateFamilyResponse {
+        branch: branch_view,
+        family_type_id: evaluated.type_id.clone(),
+        instance_id,
+        revision,
+        commit: committed,
+        evaluated,
+    }))
+}
+
+fn commit_compiled_to_workspace(
+    state: &FactoryState,
+    workspace_doc_id: &str,
+    compiled: &bimbo_intents::CompiledIntent,
+    actor: &str,
+    intent_json: Option<Value>,
+) -> Result<u64, FactoryApiError> {
+    let req_id = format!("req:{}", Uuid::new_v4());
+    let commit_res = state.engine.commit_patch(
+        workspace_doc_id,
+        &req_id,
+        compiled.patch.clone(),
+        CommitMetadata {
+            actor: actor.to_owned(),
+            intent_json,
+        },
+    )?;
+
+    match commit_res {
+        CommitResult::Committed { change_set, .. } => {
+            let rev = change_set.revision;
+            let mut touched = compiled.created_ids.clone();
+            touched.extend(compiled.updated_ids.clone());
+            touched.extend(compiled.deleted_ids.clone());
+            state
+                .ws_hub
+                .broadcast_change_set(workspace_doc_id, &change_set, touched);
+            Ok(rev)
+        }
+        CommitResult::Conflict { current_revision } => Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "REVISION_CONFLICT",
+            format!("workspace conflict at revision {current_revision}"),
+        )),
+        CommitResult::Rejected {
+            message, errors, ..
+        } => Err(FactoryApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            body: crate::error::ApiErrorBody {
+                code: "PATCH_REJECTED".to_owned(),
+                message,
+                errors,
+                details: None,
+            },
+        }),
+    }
 }

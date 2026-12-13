@@ -1,4 +1,4 @@
-import type { GateStageSummary, GateStatus, Point3, ReviewSeverity } from '../api';
+import type { ArtifactKind, GateStageSummary, GateStatus, Point3, ReviewSeverity } from '../api';
 
 export function esc(s: string): string {
   return s
@@ -129,4 +129,26 @@ export function buildMr3dLink(
   if (opts.point) qs.set('point', opts.point.map((n) => n.toFixed(3)).join(','));
   const s = qs.toString();
   return s ? `${base}?${s}` : base;
+}
+
+export function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 Б';
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} МБ`;
+}
+
+export function artifactKindBadge(kind: ArtifactKind): string {
+  switch (kind) {
+    case 'ifc43':
+      return `<span class="badge badge-info">IFC 4.3</span>`;
+    case 'glb':
+      return `<span class="badge badge-pass">GLB 3D</span>`;
+    case 'quantities':
+      return `<span class="badge badge-warn">ТЭП JSON</span>`;
+    case 'storeySvg':
+      return `<span class="badge badge-muted">2D SVG</span>`;
+    default:
+      return `<span class="badge badge-muted">${esc(kind)}</span>`;
+  }
 }

@@ -6,6 +6,9 @@ export type ReviewSeverity = 'blocker' | 'warning' | 'suggestion' | 'info';
 export type ThreadStatus = 'open' | 'resolved';
 export type ConflictKind = 'modifyModify' | 'modifyDelete' | 'addAdd';
 export type ConflictChoice = 'takeOurs' | 'takeTheirs' | 'delete';
+export type ArtifactKind = 'ifc43' | 'glb' | 'quantities' | 'storeySvg';
+export type FamilyKind = 'static' | 'parametric';
+export type FamilyParamType = 'number' | 'integer' | 'boolean';
 
 export type Point3 = [number, number, number];
 
@@ -323,7 +326,137 @@ export interface RepoDetailResponse {
   openMrCount: number;
   pipelineCount: number;
   totalCommitCount: number;
+  artifactCount: number;
+  libraryFamilyCount: number;
   mainMetrics?: MainModelMetrics | null;
+}
+
+export interface BuildArtifactRecord {
+  id: string;
+  repoId: string;
+  commitHash: string;
+  branchName?: string | null;
+  mrNumber?: number | null;
+  gateRunId?: string | null;
+  kind: ArtifactKind;
+  label: string;
+  filename: string;
+  contentType: string;
+  sha256: string;
+  sizeBytes: number;
+  createdBy: string;
+  createdAtMs: number;
+}
+
+export interface AssetRecord {
+  sha256: string;
+  name: string;
+  description: string;
+  format: string;
+  contentType: string;
+  sizeBytes: number;
+  tags: string[];
+  createdBy: string;
+  createdAtMs: number;
+}
+
+export interface FamilyParamDef {
+  key: string;
+  label: string;
+  paramType: FamilyParamType;
+  unit?: string | null;
+  min?: number | null;
+  max?: number | null;
+  step?: number | null;
+  defaultValue: unknown;
+  description: string;
+}
+
+export interface SolidPrim {
+  kind: 'box' | 'cylinder' | 'sphere' | 'extrude';
+  min?: Point3;
+  max?: Point3;
+  base?: Point3;
+  radius?: number;
+  height?: number;
+  axis?: Point3;
+  center?: Point3;
+  materialId?: string | null;
+}
+
+export interface ShapeAsset {
+  kind: 'primitives' | 'meshRef' | 'brepRef';
+  items?: SolidPrim[];
+  sha256?: string;
+  format?: string;
+  bboxMin?: Point3;
+  bboxMax?: Point3;
+}
+
+export interface ConnectorDef {
+  id: string;
+  position: Point3;
+  direction: Point3;
+  domain: string;
+  flow: string;
+}
+
+export interface LibraryMaterialSpec {
+  id: string;
+  name: string;
+  category: string;
+  color: string;
+  opacity: number;
+}
+
+export interface FamilyRecord {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  category: string;
+  hosting: string;
+  kind: FamilyKind;
+  version: string;
+  ifcClassHint?: string | null;
+  tags: string[];
+  assetSha256?: string | null;
+  paramsSchema: FamilyParamDef[];
+  definition: unknown;
+  createdBy: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface EvaluatedFamily {
+  familyId: string;
+  familySlug: string;
+  typeId: string;
+  typeName: string;
+  category: string;
+  hosting: string;
+  ifcClassHint?: string | null;
+  shape: ShapeAsset;
+  connectors: ConnectorDef[];
+  requiredMaterials: LibraryMaterialSpec[];
+  resolvedParams: Record<string, unknown>;
+  bbox: Aabb3;
+  metrics: Record<string, unknown>;
+}
+
+export interface FamilyPreviewResponse {
+  family: FamilyRecord;
+  evaluated: EvaluatedFamily;
+  intentBatch: unknown;
+}
+
+export interface InstantiateFamilyResponse {
+  branch: BranchView;
+  familyTypeId: string;
+  instanceId: string;
+  revision: number;
+  commit?: CommitRecord | null;
+  evaluated: EvaluatedFamily;
 }
 
 export interface RenderMesh {
@@ -592,6 +725,114 @@ export const api = {
   ) =>
     fetchJson<{ mergeCommit: CommitRecord; detail: MrDetailResponse }>(
       `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/merge`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  listRepoArtifacts: (
+    slug: string,
+    opts?: { kind?: ArtifactKind; mrNumber?: number; gateRunId?: string; limit?: number },
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.kind) qs.set('kind', opts.kind);
+    if (opts?.mrNumber !== undefined) qs.set('mrNumber', String(opts.mrNumber));
+    if (opts?.gateRunId) qs.set('gateRunId', opts.gateRunId);
+    if (opts?.limit !== undefined) qs.set('limit', String(opts.limit));
+    const qStr = qs.toString();
+    return fetchJson<BuildArtifactRecord[]>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/artifacts${qStr ? `?${qStr}` : ''}`,
+    );
+  },
+
+  buildRepoArtifacts: (slug: string, payload: { ref?: string; actor?: string }) =>
+    fetchJson<BuildArtifactRecord[]>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/artifacts/build`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  artifactDownloadUrl: (slug: string, artifactId: string) =>
+    `/factory/api/v1/repos/${encodeURIComponent(slug)}/artifacts/${encodeURIComponent(artifactId)}/download`,
+
+  listAssets: () => fetchJson<AssetRecord[]>('/factory/api/v1/assets'),
+
+  uploadAsset: (
+    params: { name: string; format: string; description?: string; tags?: string; createdBy?: string },
+    file: Blob,
+  ) => {
+    const qs = new URLSearchParams({
+      name: params.name,
+      format: params.format,
+    });
+    if (params.description) qs.set('description', params.description);
+    if (params.tags) qs.set('tags', params.tags);
+    if (params.createdBy) qs.set('createdBy', params.createdBy);
+    return fetchJson<AssetRecord>(`/factory/api/v1/assets?${qs.toString()}`, {
+      method: 'POST',
+      body: file,
+    });
+  },
+
+  assetDownloadUrl: (sha256: string) =>
+    `/factory/api/v1/assets/${encodeURIComponent(sha256)}/download`,
+
+  listFamilies: () => fetchJson<FamilyRecord[]>('/factory/api/v1/library/families'),
+
+  getFamily: (id: string) =>
+    fetchJson<FamilyRecord>(`/factory/api/v1/library/families/${encodeURIComponent(id)}`),
+
+  createFamily: (payload: {
+    slug: string;
+    name: string;
+    description: string;
+    category: string;
+    hosting?: string;
+    assetSha256: string;
+    bboxMin: Point3;
+    bboxMax: Point3;
+    version?: string;
+    ifcClassHint?: string;
+    tags?: string[];
+  }) =>
+    fetchJson<FamilyRecord>('/factory/api/v1/library/families', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  previewFamily: (id: string, params: Record<string, unknown> = {}) =>
+    fetchJson<FamilyPreviewResponse>(
+      `/factory/api/v1/library/families/${encodeURIComponent(id)}/preview`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ params }),
+      },
+    ),
+
+  instantiateFamily: (
+    slug: string,
+    payload: {
+      branch: string;
+      familyId: string;
+      params: Record<string, unknown>;
+      storeyId: string;
+      position: Point3;
+      rotationDeg?: number;
+      name?: string;
+      actor?: string;
+      commit?: boolean;
+      commitMessage?: string;
+    },
+  ) =>
+    fetchJson<InstantiateFamilyResponse>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/branches/instantiate-family`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

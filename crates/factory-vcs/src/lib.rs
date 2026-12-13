@@ -2,6 +2,7 @@
 
 pub mod diff;
 pub mod error;
+pub mod library;
 pub mod merge;
 pub mod model;
 pub mod store;
@@ -12,10 +13,13 @@ pub use diff::{
     FieldChange, SemanticDiff,
 };
 pub use error::VcsError;
+pub use library::{default_family_records, evaluate_family};
 pub use merge::{find_lca, three_way_merge};
 pub use model::{
-    ActorType, BranchRecord, CommitRecord, ConflictChoice, ConflictKind, DirtyStatus, GateResult,
-    GateRunRecord, GateStatus, MergeConflict, MergeOutcome, MergeRequestRecord, MergeRequestStatus,
+    ActorType, ArtifactKind, AssetBlobRecord, AssetRecord, BranchRecord, BuildArtifactRecord,
+    CommitRecord, ConflictChoice, ConflictKind, DirtyStatus, EvaluatedFamily, FamilyKind,
+    FamilyParamDef, FamilyParamType, FamilyRecord, GateResult, GateRunRecord, GateStatus,
+    LibraryMaterialSpec, MergeConflict, MergeOutcome, MergeRequestRecord, MergeRequestStatus,
     NewBotThread, RepoPipelineRun, RepoRecord, RepoSummary, ReviewAnchor, ReviewComment,
     ReviewSeverity, ReviewSource, ReviewThreadRecord, StandardsConfig, ThreadStatus,
 };
@@ -521,5 +525,137 @@ mod tests {
 
         assert_eq!(store.count_gate_runs_for_repo(&repo.id).unwrap(), 2);
         assert_eq!(store.count_commits_for_repo(&repo.id).unwrap(), 1);
+    }
+
+    #[test]
+    fn parametric_and_static_family_evaluation_and_validation() {
+        let families = default_family_records();
+        assert_eq!(families.len(), 2);
+
+        let ahu = families
+            .iter()
+            .find(|f| f.id == "fam:hvac-ahu-compact")
+            .unwrap();
+        let ahu_eval = evaluate_family(ahu, &BTreeMap::new()).unwrap();
+        assert_eq!(ahu_eval.type_id, "famtype:hvac-ahu-compact");
+        assert_eq!(ahu_eval.connectors.len(), 2);
+        assert!((ahu_eval.bbox.max[0] - ahu_eval.bbox.min[0] - 1.2).abs() < 1e-6);
+
+        let kitchen = families
+            .iter()
+            .find(|f| f.id == "fam:param-kitchen-module")
+            .unwrap();
+        let k_default = evaluate_family(kitchen, &BTreeMap::new()).unwrap();
+        assert!((k_default.bbox.max[0] - k_default.bbox.min[0] - 2.4).abs() < 1e-6);
+        assert_eq!(k_default.connectors.len(), 2);
+
+        let mut custom = BTreeMap::new();
+        custom.insert("widthM".to_owned(), serde_json::json!(3.6));
+        custom.insert("sections".to_owned(), serde_json::json!(6));
+        custom.insert("includeUpperCabinets".to_owned(), serde_json::json!(false));
+        let k_custom = evaluate_family(kitchen, &custom).unwrap();
+        assert!((k_custom.bbox.max[0] - k_custom.bbox.min[0] - 3.6).abs() < 1e-6);
+        assert_ne!(k_custom.type_id, k_default.type_id);
+        assert!(k_custom.bbox.max[2] < 1.2);
+
+        let mut bad_nan = BTreeMap::new();
+        bad_nan.insert("widthM".to_owned(), serde_json::json!("not-a-number"));
+        assert!(evaluate_family(kitchen, &bad_nan).is_err());
+
+        let mut out_of_range = BTreeMap::new();
+        out_of_range.insert("widthM".to_owned(), serde_json::json!(12.0));
+        assert!(evaluate_family(kitchen, &out_of_range).is_err());
+    }
+
+    #[test]
+    fn artifacts_assets_and_family_store_roundtrip() {
+        let mut store = VcsStore::open_in_memory().unwrap();
+        let m0 = base_model();
+        let (repo, _b, c0) = store
+            .create_repo(
+                "artifacts-repo",
+                "Artifacts",
+                "",
+                &m0,
+                "alice",
+                ActorType::Human,
+                None,
+            )
+            .unwrap();
+
+        let a1 = store
+            .save_build_artifact(
+                &repo.id,
+                &c0.hash,
+                Some("main"),
+                None,
+                None,
+                ArtifactKind::Ifc43,
+                "IFC 4.3",
+                "demo.ifc",
+                "application/x-step",
+                b"ISO-10303-21;END-ISO-10303-21;",
+                "ci",
+            )
+            .unwrap();
+        let a2 = store
+            .save_build_artifact(
+                &repo.id,
+                &c0.hash,
+                Some("feat/x"),
+                Some(1),
+                Some("gate:1"),
+                ArtifactKind::Glb,
+                "GLB",
+                "demo.glb",
+                "model/gltf-binary",
+                b"glTF\x02\x00\x00\x00",
+                "ci",
+            )
+            .unwrap();
+
+        assert_eq!(store.count_build_artifacts_for_repo(&repo.id).unwrap(), 2);
+        assert_eq!(
+            store
+                .list_build_artifacts(&repo.id, Some(ArtifactKind::Ifc43), None, None, 20)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_build_artifacts(&repo.id, None, Some(1), Some("gate:1"), 20)
+                .unwrap()
+                .len(),
+            1
+        );
+        let (meta, bytes) = store.get_build_artifact_download(&repo.id, &a1.id).unwrap();
+        assert_eq!(meta.filename, "demo.ifc");
+        assert!(bytes.starts_with(b"ISO-10303-21"));
+        let _ = a2;
+
+        let asset = store
+            .put_factory_asset(
+                "test.glb",
+                "Sample GLB",
+                "glb",
+                "model/gltf-binary",
+                &["mep".to_owned()],
+                b"glTF\x02\x00\x00\x00",
+                "alice",
+            )
+            .unwrap();
+        assert_eq!(store.list_factory_assets().unwrap().len(), 1);
+        assert!(store.get_factory_asset(&asset.sha256).unwrap().is_some());
+
+        for mut fam in default_family_records() {
+            if fam.id == "fam:hvac-ahu-compact" {
+                fam.asset_sha256 = Some(asset.sha256.clone());
+            }
+            store.upsert_family(&fam).unwrap();
+        }
+        assert_eq!(store.count_families().unwrap(), 2);
+        let loaded = store.get_family("param-kitchen-module").unwrap();
+        assert_eq!(loaded.kind, FamilyKind::Parametric);
     }
 }

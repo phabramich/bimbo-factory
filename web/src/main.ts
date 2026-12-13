@@ -3,6 +3,7 @@ import type { Point3 } from './api';
 import { renderReposPage, type PageContext } from './pages/repos';
 import { renderRepoPage, type RepoSection } from './pages/repo';
 import { renderMrPage, type MrFocusTarget, type MrTab } from './pages/mr';
+import { renderLibraryPage } from './pages/library';
 
 const app = document.querySelector<HTMLElement>('#app')!;
 app.innerHTML = `
@@ -15,6 +16,7 @@ app.innerHTML = `
       <nav class="breadcrumbs" id="breadcrumbs"></nav>
     </div>
     <div class="actions-row">
+      <a class="btn btn-sm" href="#/library">📚 Библиотека семейств и ассетов</a>
       <a class="btn btn-sm" href="/studio/?lang=ru" target="_blank" rel="noreferrer">BIMbo 3D Studio ↗</a>
     </div>
   </header>
@@ -36,6 +38,8 @@ const REPO_SECTIONS = new Set<RepoSection>([
   'pipelines',
   'branches',
   'commits',
+  'artifacts',
+  'library',
   'standards',
 ]);
 
@@ -139,13 +143,34 @@ async function route(): Promise<void> {
     return;
   }
 
+  const libGlobalMatch = path.match(/^\/library(?:\/(families|assets))?$/);
+  if (libGlobalMatch) {
+    pageRoot.classList.remove('container-forge');
+    const initialTab = libGlobalMatch[1] === 'assets' ? 'assets' : 'families';
+    await renderLibraryPage(pageRoot, ctx, { initialTab });
+    return;
+  }
+
+  const repoLibMatch = path.match(/^\/repos\/([^/]+)\/library(?:\/(families|assets))?$/);
+  if (repoLibMatch) {
+    pageRoot.classList.add('container-forge');
+    const slug = decodeURIComponent(repoLibMatch[1]);
+    const initialTab = repoLibMatch[2] === 'assets' ? 'assets' : 'families';
+    await renderLibraryPage(pageRoot, ctx, { repoSlug: slug, initialTab });
+    return;
+  }
+
   const repoMatch = path.match(/^\/repos\/([^/]+)(?:\/([^/]+))?$/);
   if (repoMatch) {
     pageRoot.classList.add('container-forge');
     const slug = decodeURIComponent(repoMatch[1]);
     const secRaw = (repoMatch[2] ?? 'overview') as RepoSection;
     const section: RepoSection = REPO_SECTIONS.has(secRaw) ? secRaw : 'overview';
-    await renderRepoPage(pageRoot, slug, ctx, section);
+    if (section === 'library') {
+      await renderLibraryPage(pageRoot, ctx, { repoSlug: slug });
+      return;
+    }
+    await renderRepoPage(pageRoot, slug, ctx, section, query);
     return;
   }
 

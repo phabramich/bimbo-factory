@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bimbo_engine::{canonical_json_bytes, sha256_hex};
-use bimbo_schema::{validate_entity_id, validate_model, BimboModel, Entity, EntityId};
+use bimbo_schema::{
+    validate_entity_id, validate_model, BimboModel, ComponentCategory, Entity, EntityId,
+    HostingMode,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -13,13 +16,14 @@ use uuid::Uuid;
 use crate::diff::{canonical_entity_hash, canonical_tree_hash};
 use crate::error::VcsError;
 use crate::model::{
-    ActorType, BranchRecord, CommitRecord, GateResult, GateRunRecord, GateStatus,
+    ActorType, ArtifactKind, AssetBlobRecord, AssetRecord, BranchRecord, BuildArtifactRecord,
+    CommitRecord, FamilyKind, FamilyParamDef, FamilyRecord, GateResult, GateRunRecord, GateStatus,
     MergeRequestRecord, MergeRequestStatus, NewBotThread, RepoPipelineRun, RepoRecord, RepoSummary,
     ReviewAnchor, ReviewComment, ReviewSeverity, ReviewSource, ReviewThreadRecord, StandardsConfig,
     ThreadStatus,
 };
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS repo (
@@ -133,6 +137,69 @@ CREATE TABLE IF NOT EXISTS review_comment (
   created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_comment_thread ON review_comment(thread_id, created_at_ms ASC);
+
+CREATE TABLE IF NOT EXISTS artifact_blob (
+  sha256 TEXT PRIMARY KEY,
+  size_bytes INTEGER NOT NULL,
+  data_blob BLOB NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS build_artifact (
+  id TEXT PRIMARY KEY,
+  repo_id TEXT NOT NULL REFERENCES repo(id) ON DELETE CASCADE,
+  commit_hash TEXT NOT NULL,
+  branch_name TEXT,
+  mr_number INTEGER,
+  gate_run_id TEXT,
+  kind TEXT NOT NULL,
+  label TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  sha256 TEXT NOT NULL REFERENCES artifact_blob(sha256),
+  size_bytes INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_artifact_repo_created
+  ON build_artifact(repo_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_artifact_gate
+  ON build_artifact(gate_run_id, kind);
+
+CREATE TABLE IF NOT EXISTS factory_asset (
+  sha256 TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  format TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  tags_json TEXT NOT NULL,
+  data_blob BLOB NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_factory_asset_created
+  ON factory_asset(created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS family_library (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL,
+  category_json TEXT NOT NULL,
+  hosting_json TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  version TEXT NOT NULL,
+  ifc_class_hint TEXT,
+  tags_json TEXT NOT NULL,
+  asset_sha256 TEXT,
+  params_schema_json TEXT NOT NULL,
+  definition_json TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_family_slug ON family_library(slug);
 "#;
 
 pub fn now_ms() -> i64 {
@@ -243,14 +310,14 @@ impl VcsStore {
         )?;
 
         let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if user_version != 0 && user_version != SCHEMA_VERSION {
+        if user_version != 0 && user_version != 1 && user_version != SCHEMA_VERSION {
             return Err(VcsError::Storage(format!(
                 "unsupported VCS SQLite schema version: {user_version}"
             )));
         }
 
         conn.execute_batch(SCHEMA_SQL)?;
-        if user_version == 0 {
+        if user_version < SCHEMA_VERSION {
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         }
 
@@ -1137,6 +1204,373 @@ impl VcsStore {
         Ok(usize::try_from(cnt).unwrap_or(0))
     }
 
+    // ---------- Build Artifacts ----------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_build_artifact(
+        &mut self,
+        repo_id: &str,
+        commit_hash: &str,
+        branch_name: Option<&str>,
+        mr_number: Option<u64>,
+        gate_run_id: Option<&str>,
+        kind: ArtifactKind,
+        label: &str,
+        filename: &str,
+        content_type: &str,
+        data: &[u8],
+        created_by: &str,
+    ) -> Result<BuildArtifactRecord, VcsError> {
+        let sha256 = sha256_hex(data);
+        let size_bytes = data.len();
+        let size_i64 = i64::try_from(size_bytes)
+            .map_err(|_| VcsError::InvalidArgument("artifact too large".to_owned()))?;
+        let mr_i64 = match mr_number {
+            Some(n) => Some(
+                i64::try_from(n)
+                    .map_err(|_| VcsError::InvalidArgument("MR number out of range".to_owned()))?,
+            ),
+            None => None,
+        };
+        let ts = now_ms();
+        let id = format!("art:{}", Uuid::new_v4());
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO artifact_blob (sha256, size_bytes, data_blob, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![sha256, size_i64, data, ts],
+        )?;
+        tx.execute(
+            "INSERT INTO build_artifact (
+               id, repo_id, commit_hash, branch_name, mr_number, gate_run_id,
+               kind, label, filename, content_type, sha256, size_bytes, created_by, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                id,
+                repo_id,
+                commit_hash,
+                branch_name,
+                mr_i64,
+                gate_run_id,
+                kind.as_str(),
+                label,
+                filename,
+                content_type,
+                sha256,
+                size_i64,
+                created_by,
+                ts,
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(BuildArtifactRecord {
+            id,
+            repo_id: repo_id.to_owned(),
+            commit_hash: commit_hash.to_owned(),
+            branch_name: branch_name.map(ToOwned::to_owned),
+            mr_number,
+            gate_run_id: gate_run_id.map(ToOwned::to_owned),
+            kind,
+            label: label.to_owned(),
+            filename: filename.to_owned(),
+            content_type: content_type.to_owned(),
+            sha256,
+            size_bytes,
+            created_by: created_by.to_owned(),
+            created_at_ms: ts,
+        })
+    }
+
+    pub fn list_build_artifacts(
+        &self,
+        repo_id: &str,
+        kind: Option<ArtifactKind>,
+        mr_number: Option<u64>,
+        gate_run_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BuildArtifactRecord>, VcsError> {
+        let lim = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
+        let kind_str = kind.map(ArtifactKind::as_str);
+        let mr_i64 = mr_number.and_then(|n| i64::try_from(n).ok());
+        let mut stmt = self.conn.prepare(
+            "SELECT id, repo_id, commit_hash, branch_name, mr_number, gate_run_id,
+                    kind, label, filename, content_type, sha256, size_bytes, created_by, created_at_ms
+             FROM build_artifact
+             WHERE repo_id = ?1
+               AND (?2 IS NULL OR kind = ?2)
+               AND (?3 IS NULL OR mr_number = ?3)
+               AND (?4 IS NULL OR gate_run_id = ?4)
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![repo_id, kind_str, mr_i64, gate_run_id, lim],
+            row_to_build_artifact,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_build_artifacts_for_repo(&self, repo_id: &str) -> Result<usize, VcsError> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM build_artifact WHERE repo_id = ?1",
+            params![repo_id],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(cnt).unwrap_or(0))
+    }
+
+    pub fn get_build_artifact_download(
+        &self,
+        repo_id: &str,
+        artifact_id: &str,
+    ) -> Result<(BuildArtifactRecord, Vec<u8>), VcsError> {
+        let rec: Option<BuildArtifactRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, repo_id, commit_hash, branch_name, mr_number, gate_run_id,
+                        kind, label, filename, content_type, sha256, size_bytes, created_by, created_at_ms
+                 FROM build_artifact
+                 WHERE repo_id = ?1 AND id = ?2",
+                params![repo_id, artifact_id],
+                row_to_build_artifact,
+            )
+            .optional()?;
+        let meta = rec.ok_or_else(|| {
+            VcsError::NotFound(format!("build artifact '{artifact_id}' not found"))
+        })?;
+        let data: Vec<u8> = self.conn.query_row(
+            "SELECT data_blob FROM artifact_blob WHERE sha256 = ?1",
+            params![meta.sha256],
+            |row| row.get(0),
+        )?;
+        Ok((meta, data))
+    }
+
+    // ---------- Global Asset Store ----------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_factory_asset(
+        &mut self,
+        name: &str,
+        description: &str,
+        format: &str,
+        content_type: &str,
+        tags: &[String],
+        data: &[u8],
+        created_by: &str,
+    ) -> Result<AssetRecord, VcsError> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() || clean_name.chars().count() > 200 {
+            return Err(VcsError::InvalidArgument(
+                "asset name must be 1..=200 characters".to_owned(),
+            ));
+        }
+        let clean_fmt = format.trim().to_ascii_lowercase();
+        if clean_fmt.is_empty() || clean_fmt.len() > 24 {
+            return Err(VcsError::InvalidArgument(
+                "asset format must be 1..=24 characters".to_owned(),
+            ));
+        }
+        if data.is_empty() {
+            return Err(VcsError::InvalidArgument(
+                "asset payload must not be empty".to_owned(),
+            ));
+        }
+        let sha256 = sha256_hex(data);
+        let size_bytes = data.len();
+        let size_i64 = i64::try_from(size_bytes)
+            .map_err(|_| VcsError::InvalidArgument("asset too large".to_owned()))?;
+        let ts = now_ms();
+        let tags_json = serde_json::to_string(tags)?;
+
+        self.conn.execute(
+            "INSERT INTO factory_asset (
+               sha256, name, description, format, content_type, size_bytes,
+               tags_json, data_blob, created_by, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(sha256) DO UPDATE SET
+               name = excluded.name,
+               description = CASE
+                 WHEN excluded.description != '' THEN excluded.description
+                 ELSE factory_asset.description
+               END",
+            params![
+                sha256,
+                clean_name,
+                description.trim(),
+                clean_fmt,
+                content_type.trim(),
+                size_i64,
+                tags_json,
+                data,
+                created_by.trim(),
+                ts,
+            ],
+        )?;
+
+        self.get_factory_asset(&sha256)?
+            .map(|blob| blob.meta)
+            .ok_or_else(|| VcsError::Storage("failed to read inserted asset".to_owned()))
+    }
+
+    pub fn list_factory_assets(&self) -> Result<Vec<AssetRecord>, VcsError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sha256, name, description, format, content_type, size_bytes,
+                    tags_json, created_by, created_at_ms
+             FROM factory_asset
+             ORDER BY created_at_ms DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_asset_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_factory_asset(&self, sha256: &str) -> Result<Option<AssetBlobRecord>, VcsError> {
+        let row: Option<(AssetRecord, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT sha256, name, description, format, content_type, size_bytes,
+                        tags_json, created_by, created_at_ms, data_blob
+                 FROM factory_asset
+                 WHERE sha256 = ?1",
+                params![sha256.trim().to_ascii_lowercase()],
+                |row| {
+                    let meta = row_to_asset_record(row)?;
+                    let data: Vec<u8> = row.get(9)?;
+                    Ok((meta, data))
+                },
+            )
+            .optional()?;
+        Ok(row.map(|(meta, data)| AssetBlobRecord { meta, data }))
+    }
+
+    // ---------- Family Library ----------
+
+    pub fn upsert_family(&mut self, record: &FamilyRecord) -> Result<FamilyRecord, VcsError> {
+        let clean_slug = validate_slug(&record.slug)?;
+        let clean_name = record.name.trim();
+        if clean_name.is_empty() || clean_name.chars().count() > 256 {
+            return Err(VcsError::InvalidArgument(
+                "family name must be 1..=256 characters".to_owned(),
+            ));
+        }
+        let ts = now_ms();
+        let created_at = if record.created_at_ms > 0 {
+            record.created_at_ms
+        } else {
+            ts
+        };
+        let cat_json = serde_json::to_string(&record.category)?;
+        let host_json = serde_json::to_string(&record.hosting)?;
+        let tags_json = serde_json::to_string(&record.tags)?;
+        let schema_json = serde_json::to_string(&record.params_schema)?;
+        let def_json = serde_json::to_string(&record.definition)?;
+
+        self.conn.execute(
+            "INSERT INTO family_library (
+               id, slug, name, description, category_json, hosting_json, kind, version,
+               ifc_class_hint, tags_json, asset_sha256, params_schema_json, definition_json,
+               created_by, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               category_json = excluded.category_json,
+               hosting_json = excluded.hosting_json,
+               kind = excluded.kind,
+               version = excluded.version,
+               ifc_class_hint = excluded.ifc_class_hint,
+               tags_json = excluded.tags_json,
+               asset_sha256 = COALESCE(excluded.asset_sha256, family_library.asset_sha256),
+               params_schema_json = excluded.params_schema_json,
+               definition_json = excluded.definition_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                record.id,
+                clean_slug,
+                clean_name,
+                record.description.trim(),
+                cat_json,
+                host_json,
+                record.kind.as_str(),
+                record.version.trim(),
+                record.ifc_class_hint,
+                tags_json,
+                record.asset_sha256,
+                schema_json,
+                def_json,
+                record.created_by.trim(),
+                created_at,
+                ts,
+            ],
+        )?;
+        self.get_family(&record.id)
+    }
+
+    pub fn set_family_asset_sha256(
+        &mut self,
+        family_id: &str,
+        sha256: &str,
+    ) -> Result<(), VcsError> {
+        let ts = now_ms();
+        self.conn.execute(
+            "UPDATE family_library SET asset_sha256 = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![sha256, ts, family_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_families(&self) -> Result<Vec<FamilyRecord>, VcsError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, slug, name, description, category_json, hosting_json, kind, version,
+                    ifc_class_hint, tags_json, asset_sha256, params_schema_json, definition_json,
+                    created_by, created_at_ms, updated_at_ms
+             FROM family_library
+             ORDER BY created_at_ms ASC, slug ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_family_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_families(&self) -> Result<usize, VcsError> {
+        let cnt: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM family_library", [], |row| row.get(0))?;
+        Ok(usize::try_from(cnt).unwrap_or(0))
+    }
+
+    pub fn get_family(&self, id_or_slug: &str) -> Result<FamilyRecord, VcsError> {
+        let key = id_or_slug.trim();
+        let rec: Option<FamilyRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, slug, name, description, category_json, hosting_json, kind, version,
+                        ifc_class_hint, tags_json, asset_sha256, params_schema_json, definition_json,
+                        created_by, created_at_ms, updated_at_ms
+                 FROM family_library
+                 WHERE id = ?1 OR slug = ?1",
+                params![key],
+                row_to_family_record,
+            )
+            .optional()?;
+        rec.ok_or_else(|| VcsError::NotFound(format!("family '{key}' not found")))
+    }
+
     pub fn list_threads(&self, mr_id: &str) -> Result<Vec<ReviewThreadRecord>, VcsError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, mr_id, source, severity, status, title, rule_code, bot_key,
@@ -1786,5 +2220,110 @@ fn row_to_gate_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<GateRunRecord> {
         tep_diff,
         delta_clashes,
         created_at_ms: row.get(8)?,
+    })
+}
+
+fn row_to_build_artifact(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildArtifactRecord> {
+    let mr_raw: Option<i64> = row.get(4)?;
+    let kind_raw: String = row.get(6)?;
+    let kind = ArtifactKind::parse(&kind_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid artifact kind '{kind_raw}'"),
+            )),
+        )
+    })?;
+    let size_raw: i64 = row.get(11)?;
+    Ok(BuildArtifactRecord {
+        id: row.get(0)?,
+        repo_id: row.get(1)?,
+        commit_hash: row.get(2)?,
+        branch_name: row.get(3)?,
+        mr_number: mr_raw.and_then(|n| u64::try_from(n).ok()),
+        gate_run_id: row.get(5)?,
+        kind,
+        label: row.get(7)?,
+        filename: row.get(8)?,
+        content_type: row.get(9)?,
+        sha256: row.get(10)?,
+        size_bytes: usize::try_from(size_raw).unwrap_or(0),
+        created_by: row.get(12)?,
+        created_at_ms: row.get(13)?,
+    })
+}
+
+fn row_to_asset_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRecord> {
+    let size_raw: i64 = row.get(5)?;
+    let tags_raw: String = row.get(6)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(AssetRecord {
+        sha256: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        format: row.get(3)?,
+        content_type: row.get(4)?,
+        size_bytes: usize::try_from(size_raw).unwrap_or(0),
+        tags,
+        created_by: row.get(7)?,
+        created_at_ms: row.get(8)?,
+    })
+}
+
+fn row_to_family_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<FamilyRecord> {
+    let cat_raw: String = row.get(4)?;
+    let host_raw: String = row.get(5)?;
+    let kind_raw: String = row.get(6)?;
+    let tags_raw: String = row.get(9)?;
+    let schema_raw: String = row.get(11)?;
+    let def_raw: String = row.get(12)?;
+
+    let category: ComponentCategory = serde_json::from_str(&cat_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let hosting: HostingMode = serde_json::from_str(&host_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let kind = FamilyKind::parse(&kind_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            6,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid family kind '{kind_raw}'"),
+            )),
+        )
+    })?;
+    let tags: Vec<String> = serde_json::from_str(&tags_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let params_schema: Vec<FamilyParamDef> = serde_json::from_str(&schema_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let definition: Value = serde_json::from_str(&def_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(12, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    Ok(FamilyRecord {
+        id: row.get(0)?,
+        slug: row.get(1)?,
+        name: row.get(2)?,
+        description: row.get(3)?,
+        category,
+        hosting,
+        kind,
+        version: row.get(7)?,
+        ifc_class_hint: row.get(8)?,
+        tags,
+        asset_sha256: row.get(10)?,
+        params_schema,
+        definition,
+        created_by: row.get(13)?,
+        created_at_ms: row.get(14)?,
+        updated_at_ms: row.get(15)?,
     })
 }

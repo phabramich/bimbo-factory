@@ -11,10 +11,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::response::Redirect;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use bimbo_engine::MAX_ASSET_BYTES;
 use bimbo_server::{build_router_with_state, ServerState};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -84,6 +86,44 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
         .route(
             "/factory/api/v1/repos/{slug}/branches/intent",
             post(routes::apply_intent_to_branch),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/branches/instantiate-family",
+            post(routes::instantiate_family_on_branch),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/artifacts",
+            get(routes::list_repo_artifacts),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/artifacts/build",
+            post(routes::build_repo_artifacts),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/artifacts/{artifact_id}/download",
+            get(routes::download_repo_artifact),
+        )
+        .route(
+            "/factory/api/v1/assets",
+            get(routes::list_assets)
+                .post(routes::upload_asset)
+                .layer(DefaultBodyLimit::max(MAX_ASSET_BYTES)),
+        )
+        .route(
+            "/factory/api/v1/assets/{sha256}/download",
+            get(routes::download_asset),
+        )
+        .route(
+            "/factory/api/v1/library/families",
+            get(routes::list_families).post(routes::create_family),
+        )
+        .route(
+            "/factory/api/v1/library/families/{id}",
+            get(routes::get_family),
+        )
+        .route(
+            "/factory/api/v1/library/families/{id}/preview",
+            post(routes::preview_family),
         )
         .route(
             "/factory/api/v1/repos/{slug}/commits",
@@ -948,5 +988,136 @@ mod tests {
         assert!(mr1_runs.len() >= 2);
         assert_ne!(mr1_runs[0]["overallStatus"], "fail");
         assert_eq!(mr1_runs[1]["overallStatus"], "fail");
+    }
+
+    #[tokio::test]
+    async fn artifacts_assets_and_parametric_family_e2e() {
+        let state = FactoryState::in_memory().unwrap();
+        let app = build_factory_router(state.clone(), FactoryServerConfig::default());
+
+        let (st, _) = send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 1. Persisted build artifacts exist for main & MRs
+        let (st, artifacts) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/artifacts",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let art_arr = artifacts.as_array().unwrap();
+        assert!(art_arr.len() >= 6);
+        assert!(art_arr.iter().any(|a| a["kind"] == "ifc43"));
+        assert!(art_arr.iter().any(|a| a["kind"] == "glb"));
+        assert!(art_arr.iter().any(|a| a["kind"] == "quantities"));
+        assert!(art_arr.iter().any(|a| a["kind"] == "storeySvg"));
+
+        let ifc_id = art_arr.iter().find(|a| a["kind"] == "ifc43").unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, ifc_bytes) = send_raw(
+            &app,
+            &format!("/factory/api/v1/repos/jk-rechnoy/artifacts/{ifc_id}/download"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&ifc_bytes).contains("ISO-10303-21"));
+
+        // 2. Global Asset Store has >= 2 GLB assets served by both Factory and bimbo-server
+        let (st, assets) = send_json(&app, Method::GET, "/factory/api/v1/assets", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let asset_arr = assets.as_array().unwrap();
+        assert!(asset_arr.len() >= 2);
+        let glb_sha = asset_arr[0]["sha256"].as_str().unwrap().to_owned();
+
+        let (st, asset_dl) =
+            send_raw(&app, &format!("/factory/api/v1/assets/{glb_sha}/download")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(asset_dl.starts_with(b"glTF"));
+
+        let (st, bimbo_asset_dl) = send_raw(&app, &format!("/api/v1/assets/{glb_sha}")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(bimbo_asset_dl.starts_with(b"glTF"));
+
+        // 3. Family library lists static AHU + parametric kitchen
+        let (st, fams) =
+            send_json(&app, Method::GET, "/factory/api/v1/library/families", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let fam_arr = fams.as_array().unwrap();
+        assert_eq!(fam_arr.len(), 2);
+        assert!(fam_arr.iter().any(|f| f["kind"] == "static"));
+        assert!(fam_arr.iter().any(|f| f["kind"] == "parametric"));
+
+        // 4. Parametric preview with custom parameters
+        let (st, preview) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/library/families/fam:param-kitchen-module/preview",
+            Some(json!({
+                "params": {
+                    "widthM": 3.6,
+                    "sections": 6,
+                    "includeUpperCabinets": false
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let bbox_w = preview["evaluated"]["bbox"]["max"][0].as_f64().unwrap()
+            - preview["evaluated"]["bbox"]["min"][0].as_f64().unwrap();
+        assert!((bbox_w - 3.6).abs() < 1e-6);
+        assert!(preview["intentBatch"]["items"].as_array().unwrap().len() >= 2);
+
+        // 5. Instantiate parametric kitchen into opt/spacious-apartments and commit
+        let (st, inst_res) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches/instantiate-family",
+            Some(json!({
+                "branch": "opt/spacious-apartments",
+                "familyId": "fam:param-kitchen-module",
+                "params": { "widthM": 3.0, "sections": 5, "includeUpperCabinets": true },
+                "storeyId": "storey:1",
+                "position": [6.0, 2.0, 0.0],
+                "rotationDeg": 0.0,
+                "name": "Кухня КВ-101",
+                "actor": "architect-anna",
+                "commit": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let ftype_id = inst_res["familyTypeId"].as_str().unwrap().to_owned();
+        let inst_id = inst_res["instanceId"].as_str().unwrap().to_owned();
+        let new_commit_hash = inst_res["commit"]["hash"].as_str().unwrap().to_owned();
+
+        let ws_doc = state
+            .engine
+            .get_snapshot("ws:jk-rechnoy:opt__spacious-apartments")
+            .unwrap();
+        assert!(ws_doc.entities.contains_key(&ftype_id));
+        assert!(ws_doc.entities.contains_key(&inst_id));
+
+        let (st, commit_ifc) = send_raw(
+            &app,
+            &format!("/factory/api/v1/repos/jk-rechnoy/commits/{new_commit_hash}/export.ifc"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&commit_ifc).contains("IFCFURNITURE"));
+
+        // 6. On-demand build artifacts on updated branch
+        let (st, built) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/artifacts/build",
+            Some(json!({ "ref": "opt/spacious-apartments", "actor": "architect-anna" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert!(built.as_array().unwrap().len() >= 4);
     }
 }

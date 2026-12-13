@@ -985,6 +985,8 @@ pub fn seed_demo_repo(
     state: &FactoryState,
     reset: bool,
 ) -> Result<DemoSeedResult, FactoryApiError> {
+    state.ensure_default_library_seeded()?;
+
     let existing = {
         let vcs = state.lock_vcs()?;
         vcs.get_repo_by_slug("jk-rechnoy").ok()
@@ -1031,6 +1033,16 @@ pub fn seed_demo_repo(
         .lock_vcs()?
         .put_standards(&repo.id, &StandardsConfig::default())?;
     state.sync_workspace_to_model(&main_branch.workspace_doc_id, &main_model, "architect-core")?;
+    state.build_and_store_artifacts(
+        &repo.id,
+        &repo.slug,
+        &main_commit.hash,
+        Some(&main_branch.name),
+        None,
+        None,
+        &main_model,
+        "demo-seed",
+    )?;
 
     // Branch 1: feat/level3-and-mep (has deliberate standards + MEP clash blockers -> auto-fixable!)
     let b1 = state

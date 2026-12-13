@@ -2,6 +2,7 @@ import {
   api,
   studioUrl,
   type Aabb3,
+  type BuildArtifactRecord,
   type CommitDetailResponse,
   type ConflictChoice,
   type GateResult,
@@ -14,9 +15,12 @@ import {
   type ReviewThreadRecord,
 } from '../api';
 import {
+  artifactKindBadge,
   buildMr3dLink,
   deltaClass,
   esc,
+  fmtBytes,
+  fmtDate,
   fmtDelta,
   gateIcon,
   severityBadge,
@@ -824,10 +828,14 @@ export async function renderMrPage(
 
   // ================= TAB 5: ARTIFACTS (NON-3D) =================
   if (currentTab === 'artifacts') {
-    bodyEl.innerHTML = `<div class="card">Загрузка перечня артефактов HEAD (${esc(detail.mr.headCommit.slice(0, 8))})…</div>`;
+    bodyEl.innerHTML = `<div class="card">Загрузка артефактов сборки и планов HEAD (${esc(detail.mr.headCommit.slice(0, 8))})…</div>`;
     let headCommitInfo: CommitDetailResponse;
+    let persistedArtifacts: BuildArtifactRecord[] = [];
     try {
-      headCommitInfo = await api.getCommit(slug, detail.mr.headCommit);
+      [headCommitInfo, persistedArtifacts] = await Promise.all([
+        api.getCommit(slug, detail.mr.headCommit),
+        api.listRepoArtifacts(slug, { mrNumber, limit: 40 }),
+      ]);
     } catch (err) {
       if (disposed) return;
       bodyEl.innerHTML = `<div class="card">Ошибка загрузки артефактов: ${esc(String(err))}</div>`;
@@ -839,11 +847,63 @@ export async function renderMrPage(
     const storeys = headCommitInfo.summary.buildings.flatMap((b) => b.storeys);
 
     bodyEl.innerHTML = `
+      <div class="card" style="margin-bottom:14px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+          <div>
+            <h3 style="margin:0;font-size:15.5px;">Сохранённые артефакты сборки MR !${mrNumber} (${persistedArtifacts.length})</h3>
+            <p style="margin:3px 0 0;font-size:12.5px;color:var(--text-muted);">
+              Фиксированные IFC / GLB / ТЭП / SVG, сформированные пайплайном и сборками.
+            </p>
+          </div>
+          <div class="actions-row" style="gap:6px;">
+            <a class="btn btn-sm" href="#/repos/${encSlug}/artifacts">Весь реестр объекта →</a>
+            <button class="btn btn-sm btn-primary" id="mr-build-artifacts">⚙ Собрать пакет (${esc(detail.mr.sourceBranch)})</button>
+          </div>
+        </div>
+        ${
+          persistedArtifacts.length === 0
+            ? `<div style="color:var(--text-muted);font-size:13px;">Артефакты для этого MR ещё не сохранялись — нажмите «Собрать пакет» или «Перезапустить CI + AI».</div>`
+            : `<table class="table">
+                 <thead>
+                   <tr>
+                     <th>Тип</th>
+                     <th>Файл</th>
+                     <th>Размер</th>
+                     <th>SHA-256</th>
+                     <th>Дата</th>
+                     <th>Скачать</th>
+                   </tr>
+                 </thead>
+                 <tbody>
+                   ${persistedArtifacts
+                     .map(
+                       (a) => `
+                     <tr>
+                       <td>${artifactKindBadge(a.kind)}</td>
+                       <td>
+                         <div style="font-weight:600;">${esc(a.label)}</div>
+                         <div class="mono" style="font-size:11px;color:var(--text-faint);">${esc(a.filename)}</div>
+                       </td>
+                       <td class="mono">${fmtBytes(a.sizeBytes)}</td>
+                       <td class="mono" title="${esc(a.sha256)}">${esc(a.sha256.slice(0, 12))}…</td>
+                       <td style="font-size:12px;color:var(--text-muted);">${fmtDate(a.createdAtMs)}</td>
+                       <td>
+                         <a class="btn btn-sm btn-primary" href="${api.artifactDownloadUrl(slug, a.id)}" download="${esc(a.filename)}">⬇ Скачать</a>
+                       </td>
+                     </tr>
+                   `,
+                     )
+                     .join('')}
+                 </tbody>
+               </table>`
+        }
+      </div>
+
       <div class="overview-grid">
         <div class="card">
-          <h3 style="margin-top:0;font-size:15.5px;">Выгрузки 3D-модели и данных (${esc(h.slice(0, 8))})</h3>
+          <h3 style="margin-top:0;font-size:15.5px;">Прямые выгрузки снимка HEAD (${esc(h.slice(0, 8))})</h3>
           <p style="font-size:13px;color:var(--text-muted);">
-            Экспорт сгенерирован детерминированно из снимка ветки <span class="mono">${esc(detail.mr.sourceBranch)}</span>.
+            Экспорт on-the-fly из снимка ветки <span class="mono">${esc(detail.mr.sourceBranch)}</span>.
           </p>
           <div class="actions-row" style="gap:8px;margin-top:12px;">
             <a class="btn btn-primary" href="/factory/api/v1/repos/${encSlug}/commits/${h}/export.ifc">
@@ -886,6 +946,16 @@ export async function renderMrPage(
         </div>
       </div>
     `;
+
+    bodyEl.querySelector('#mr-build-artifacts')?.addEventListener('click', async () => {
+      try {
+        await api.buildRepoArtifacts(slug, { ref: detail.mr.sourceBranch, actor: 'mr-ui' });
+        ctx.toast(`Пакет артефактов для ${detail.mr.sourceBranch} собран`);
+        await renderInner('artifacts');
+      } catch (err) {
+        ctx.toast(String(err), true);
+      }
+    });
 
     return;
   }
