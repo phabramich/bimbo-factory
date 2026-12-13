@@ -167,21 +167,7 @@ pub fn check_model(model: &BimboModel) -> Vec<Diagnostic> {
                 })
                 .collect();
 
-            for i in 0..spaces.len() {
-                for j in (i + 1)..spaces.len() {
-                    if spaces_overlap(spaces[i], spaces[j]) {
-                        diagnostics.push(Diagnostic::new(
-                            DiagnosticSeverity::Warning,
-                            "OVERLAPPING_SPACES",
-                            vec![spaces[i].id.clone(), spaces[j].id.clone()],
-                            format!(
-                                "spaces '{}' and '{}' overlap on storey '{}'",
-                                spaces[i].name, spaces[j].name, storey.name
-                            ),
-                        ));
-                    }
-                }
-            }
+            check_storey_spaces(&index, &storey.name, &spaces, &mut diagnostics);
         }
     }
 
@@ -941,10 +927,89 @@ fn polygons_overlap(a: &Polygon2, b: &Polygon2) -> bool {
     false
 }
 
-fn spaces_overlap(a: &SpaceEntity, b: &SpaceEntity) -> bool {
-    let poly_a = a.geometry.to_polygon(0.02);
-    let poly_b = b.geometry.to_polygon(0.02);
-    polygons_overlap(&poly_a, &poly_b)
+fn check_storey_spaces(
+    index: &ModelIndex<'_>,
+    storey: &str,
+    spaces: &[&SpaceEntity],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let order = |id: &str| match index.get(id) {
+        Some(Entity::Phase(p)) => Some(u64::from(p.order)),
+        _ => None,
+    };
+    let lifetime = |space: &SpaceEntity| {
+        let span = space.meta.phase.as_ref();
+        let start = span.and_then(|s| order(&s.created_phase_id)).unwrap_or(0);
+        let end = span
+            .and_then(|s| s.demolished_phase_id.as_deref())
+            .and_then(order)
+            .unwrap_or(u64::MAX);
+        start..end
+    };
+    let coexist = |a: &SpaceEntity, b: &SpaceEntity| {
+        let (a, b) = (lifetime(a), lifetime(b));
+        a.start < b.end && b.start < a.end
+    };
+    let mut numbers: BTreeMap<String, Vec<&SpaceEntity>> = BTreeMap::new();
+    let mut footprints = Vec::new();
+    for &room in spaces {
+        if let Some(number) = room
+            .number
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let previous = numbers.entry(number.to_lowercase()).or_default();
+            for other in previous.iter().filter(|other| coexist(room, other)) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "DUPLICATE_SPACE_NUMBER",
+                    vec![other.id.clone(), room.id.clone()],
+                    format!(
+                        "Room number '{number}' is used by '{}' and '{}' on storey '{storey}'",
+                        other.name, room.name
+                    ),
+                ));
+            }
+            previous.push(room);
+        }
+        if let Some(bounds) = room.geometry.aabb2() {
+            footprints.push((room, bounds, room.geometry.to_polygon(0.002)));
+        }
+    }
+
+    // Sample curves once and sweep along X before clipping. Unlike a vertex
+    // or centroid test, the area test handles aligned edges and inner rings.
+    footprints.sort_by(|a, b| a.1.min[0].total_cmp(&b.1.min[0]));
+    for (i, (a, bounds, poly)) in footprints.iter().enumerate() {
+        for (b, other, cut) in &footprints[i + 1..] {
+            if other.min[0] >= bounds.max[0] - EPS {
+                break;
+            }
+            if other.min[1] >= bounds.max[1] - EPS
+                || bounds.min[1] >= other.max[1] - EPS
+                || a.base_offset >= b.base_offset + b.height - EPS
+                || b.base_offset >= a.base_offset + a.height - EPS
+                || !coexist(a, b)
+            {
+                continue;
+            }
+            let overlap = bimbo_schema::polygon_area(poly)
+                - bimbo_schema::polygon_difference_area(poly, std::slice::from_ref(cut));
+            if overlap > bimbo_schema::MIN_POLYGON_AREA {
+                let (a, b) = if a.id < b.id { (a, b) } else { (b, a) };
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    "OVERLAPPING_SPACES",
+                    vec![a.id.clone(), b.id.clone()],
+                    format!(
+                        "Spaces '{}' and '{}' overlap by {overlap:.4} m² on storey '{storey}'",
+                        a.name, b.name
+                    ),
+                ));
+            }
+        }
+    }
 }
 
 fn transform_point3_local(p: Point3, pl: &Placement2) -> Point3 {

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use bimbo_schema::{
-    BimboModel, Entity, EntityId, EntityType, HostPlacement, MemberRole, MepSegmentKind,
-    ModelIndex, OpeningKind,
+    BimboModel, ComponentCategory, Entity, EntityId, EntityType, HostPlacement, MemberRole,
+    MepSegmentKind, ModelIndex, OpeningKind, OpeningPlacement, SpaceEntity,
 };
 
 use crate::types::{RenderError, RenderMesh, RenderPlan, RenderPlanError};
@@ -12,7 +12,9 @@ const IFC_B64_CHARS: &[u8; 64] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
 
 fn is_valid_ifc_guid(s: &str) -> bool {
-    s.len() == 22 && s.as_bytes().iter().all(|b| IFC_B64_CHARS.contains(b))
+    s.len() == 22
+        && matches!(s.as_bytes()[0], b'0'..=b'3')
+        && s.as_bytes().iter().all(|b| IFC_B64_CHARS.contains(b))
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -147,16 +149,25 @@ impl StepWriter {
 }
 
 fn sanitize_ifc_class_hint(hint: Option<&str>) -> Option<String> {
-    let raw = hint?.trim();
-    if raw.len() >= 4
-        && raw.is_ascii()
-        && raw.chars().all(|c| c.is_ascii_alphanumeric())
-        && raw.to_ascii_uppercase().starts_with("IFC")
-    {
-        Some(raw.to_ascii_uppercase())
-    } else {
-        None
-    }
+    // A class name alone does not determine the STEP argument list. Only
+    // accept concrete products supported by emit_physical_element below.
+    let class = hint?.trim().to_ascii_uppercase();
+    const SUPPORTED: &str = "
+        IFCFURNITURE IFCSYSTEMFURNITUREELEMENT IFCBUILDINGELEMENTPROXY IFCDOOR IFCWINDOW
+        IFCAIRTERMINAL IFCAIRTERMINALBOX IFCAIRTOAIRHEATRECOVERY IFCUNITARYEQUIPMENT
+        IFCVALVE IFCPUMP IFCDAMPER IFCFAN IFCBOILER IFCCHILLER IFCFLOWMETER IFCFLOWFITTING
+        IFCCOIL IFCCOMPRESSOR IFCCONDENSER IFCHEATEXCHANGER IFCFILTER IFCSPACEHEATER
+        IFCDUCTFITTING IFCPIPEFITTING IFCCABLECARRIERFITTING IFCCABLEFITTING IFCTANK
+        IFCFIRESUPPRESSIONTERMINAL IFCSANITARYTERMINAL IFCWASTETERMINAL IFCINTERCEPTOR
+        IFCELECTRICDISTRIBUTIONBOARD IFCDISTRIBUTIONBOARD IFCELECTRICAPPLIANCE
+        IFCLIGHTFIXTURE IFCLAMP IFCOUTLET IFCSWITCHINGDEVICE IFCJUNCTIONBOX
+        IFCSENSOR IFCACTUATOR IFCCONTROLLER IFCALARM IFCCOMMUNICATIONSAPPLIANCE
+        IFCDISCRETEACCESSORY IFCFASTENER IFCPLATE IFCCOLUMN IFCBEAM IFCMEMBER
+        IFCSHADINGDEVICE IFCTRANSPORTELEMENT IFCGEOGRAPHICELEMENT";
+    SUPPORTED
+        .split_ascii_whitespace()
+        .any(|c| c == class)
+        .then_some(class)
 }
 
 fn build_tessellation_shape(
@@ -208,7 +219,8 @@ fn build_tessellation_shape(
             fmt_real(p[2])
         );
     }
-    pt_buf.push_str("))");
+    // IFC4X3 adds the optional TagList, which still needs a STEP placeholder.
+    pt_buf.push_str("),$)");
     let pt_list_id = w.emit(&pt_buf);
 
     let mut face_ids = Vec::with_capacity(all_faces.len());
@@ -259,11 +271,12 @@ fn ifc_class_for_entity(index: &ModelIndex<'_>, entity: &Entity) -> String {
         Entity::MepSegment(seg) => match seg.kind {
             MepSegmentKind::Pipe => "IFCPIPESEGMENT".to_owned(),
             MepSegmentKind::Duct => "IFCDUCTSEGMENT".to_owned(),
-            MepSegmentKind::CableTray
-            | MepSegmentKind::Conduit
-            | MepSegmentKind::Cable
-            | MepSegmentKind::Wire
-            | MepSegmentKind::Busbar => "IFCCABLECARRIERSEGMENT".to_owned(),
+            MepSegmentKind::CableTray | MepSegmentKind::Conduit => {
+                "IFCCABLECARRIERSEGMENT".to_owned()
+            }
+            MepSegmentKind::Cable | MepSegmentKind::Wire | MepSegmentKind::Busbar => {
+                "IFCCABLESEGMENT".to_owned()
+            }
         },
         Entity::MepNode(_) => "IFCFLOWFITTING".to_owned(),
         Entity::Terrain(_) => "IFCGEOGRAPHICELEMENT".to_owned(),
@@ -272,6 +285,27 @@ fn ifc_class_for_entity(index: &ModelIndex<'_>, entity: &Entity) -> String {
                 if let Some(cls) = sanitize_ifc_class_hint(ft.ifc_class_hint.as_deref()) {
                     return cls;
                 }
+                return match ft.category {
+                    ComponentCategory::Furniture | ComponentCategory::Casework => "IFCFURNITURE",
+                    ComponentCategory::Sanitary => "IFCSANITARYTERMINAL",
+                    ComponentCategory::Drain => "IFCWASTETERMINAL",
+                    ComponentCategory::HvacTerminal => "IFCAIRTERMINAL",
+                    ComponentCategory::PipeFitting => "IFCPIPEFITTING",
+                    ComponentCategory::DuctFitting => "IFCDUCTFITTING",
+                    ComponentCategory::Valve => "IFCVALVE",
+                    ComponentCategory::Damper => "IFCDAMPER",
+                    ComponentCategory::ElectricalPanel => "IFCELECTRICDISTRIBUTIONBOARD",
+                    ComponentCategory::Outlet => "IFCOUTLET",
+                    ComponentCategory::Switch => "IFCSWITCHINGDEVICE",
+                    ComponentCategory::Lighting => "IFCLIGHTFIXTURE",
+                    ComponentCategory::Sensor => "IFCSENSOR",
+                    ComponentCategory::Actuator => "IFCACTUATOR",
+                    ComponentCategory::Sprinkler => "IFCFIRESUPPRESSIONTERMINAL",
+                    ComponentCategory::DoorAssembly => "IFCDOOR",
+                    ComponentCategory::WindowAssembly => "IFCWINDOW",
+                    _ => "IFCBUILDINGELEMENTPROXY",
+                }
+                .to_owned();
             }
             "IFCBUILDINGELEMENTPROXY".to_owned()
         }
@@ -322,37 +356,134 @@ fn emit_physical_element(
     let tag = escape_step_string(entity.id());
     let shape_ref = shape_id.map_or_else(|| "$".to_owned(), |id| format!("#{id}"));
 
+    let common =
+        format!("{guid},#{owner_id},{name},$,{obj_type},#{placement_id},{shape_ref},{tag}");
     match entity {
-        Entity::Opening(op) if matches!(op.kind, OpeningKind::Door | OpeningKind::Gate) => {
+        _ if class_name == "IFCFLOWFITTING" => w.emit(&format!("{class_name}({common})")),
+        _ if class_name == "IFCDOOR" || class_name == "IFCWINDOW" => {
+            let mut kind = if class_name == "IFCDOOR" {
+                "DOOR"
+            } else {
+                "WINDOW"
+            };
+            let mut dimensions = "$,$".to_owned();
+            if let Entity::Opening(op) = entity {
+                if let OpeningPlacement::Wall { height, width, .. } = op.placement {
+                    dimensions = format!("{},{}", fmt_real(height), fmt_real(width));
+                }
+                kind = match op.kind {
+                    OpeningKind::Gate => "GATE",
+                    OpeningKind::Skylight => "SKYLIGHT",
+                    _ => kind,
+                };
+            }
             w.emit(&format!(
-                "{class_name}({guid},#{owner_id},{name},$,{obj_type},#{placement_id},{shape_ref},{tag},$,$,.DOOR.,.NOTDEFINED.,$)"
-            ))
-        }
-        Entity::Opening(op)
-            if matches!(op.kind, OpeningKind::Window | OpeningKind::Skylight) =>
-        {
-            w.emit(&format!(
-                "{class_name}({guid},#{owner_id},{name},$,{obj_type},#{placement_id},{shape_ref},{tag},$,$,.WINDOW.,.NOTDEFINED.,$)"
+                "{class_name}({common},{dimensions},.{kind}.,.NOTDEFINED.,$)"
             ))
         }
         Entity::Reinforcement(reb) => {
             let diam = fmt_real(reb.diameter);
             w.emit(&format!(
-                "{class_name}({guid},#{owner_id},{name},$,{obj_type},#{placement_id},{shape_ref},{tag},$,{diam},$,$,.NOTDEFINED.,$)"
+                "{class_name}({common},$,{diam},$,$,.NOTDEFINED.,$)"
             ))
         }
-        _ => w.emit(&format!(
-            "{class_name}({guid},#{owner_id},{name},$,{obj_type},#{placement_id},{shape_ref},{tag},$)"
-        )),
+        _ => w.emit(&format!("{class_name}({common},$)")),
     }
 }
 
-/// Export a [`BimboModel`] + [`RenderPlan`] into an ISO-10303-21 `IFC4X3_ADD2` STEP string.
+fn emit_spatial_placement(
+    w: &mut StepWriter,
+    parent: usize,
+    frame: bimbo_schema::Placement2,
+) -> usize {
+    let [x, y, z] = frame.position.map(fmt_real);
+    let (sin, cos) = frame.rotation_z.sin_cos();
+    let origin = w.emit(&format!("IFCCARTESIANPOINT(({x},{y},{z}))"));
+    let direction = w.emit(&format!(
+        "IFCDIRECTION(({},{},0.))",
+        fmt_real(cos),
+        fmt_real(sin)
+    ));
+    let vertical = w.emit("IFCDIRECTION((0.,0.,1.))");
+    let axis = w.emit(&format!(
+        "IFCAXIS2PLACEMENT3D(#{origin},#{vertical},#{direction})"
+    ));
+    w.emit(&format!("IFCLOCALPLACEMENT(#{parent},#{axis})"))
+}
+
+fn emit_room_quantities(w: &mut StepWriter, owner: usize, room: &SpaceEntity, step: usize) {
+    let area = room.geometry.area();
+    let floor = w.emit(&format!(
+        "IFCQUANTITYAREA('NetFloorArea',$,$,{},$)",
+        fmt_real(area)
+    ));
+    let height = w.emit(&format!(
+        "IFCQUANTITYLENGTH('Height',$,$,{},$)",
+        fmt_real(room.height)
+    ));
+    let volume = w.emit(&format!(
+        "IFCQUANTITYVOLUME('NetVolume',$,$,{},$)",
+        fmt_real(area * room.height)
+    ));
+    let guid = encode_ifc_guid_from_key(&format!("qto:{}", room.id));
+    let rel = encode_ifc_guid_from_key(&format!("relqto:{}", room.id));
+    let qto = w.emit(&format!(
+        "IFCELEMENTQUANTITY('{guid}',#{owner},'Qto_SpaceBaseQuantities',$,'BaseQuantities',(#{floor},#{height},#{volume}))"
+    ));
+    w.emit(&format!(
+        "IFCRELDEFINESBYPROPERTIES('{rel}',#{owner},$,$,(#{step}),#{qto})"
+    ));
+}
+
+/// Build geometry and semantic relationships from the same phase.
+pub fn export_ifc43_snapshot(
+    model: &BimboModel,
+    phase: Option<&str>,
+    include_rebar: bool,
+) -> Result<String, RenderPlanError> {
+    if let Some(id) = phase {
+        if !matches!(
+            model.entities.get(id).map(AsRef::as_ref),
+            Some(Entity::Phase(_))
+        ) {
+            return Err(RenderError::ExportFailed(format!("Phase '{id}' not found")));
+        }
+    }
+    let plan = crate::build_render_plan(
+        model,
+        &crate::RenderPlanOptions {
+            phase_id: phase.map(str::to_owned),
+            include_rebar,
+            include_spaces: true,
+            include_grid: false,
+            ..Default::default()
+        },
+    );
+    write_ifc43(model, &plan, phase)
+}
+
+/// Export the complete semantic model using geometry from the supplied plan.
+/// For a phase-specific issue use [`export_ifc43_snapshot`].
 pub fn export_model_to_ifc43(
     model: &BimboModel,
     plan: &RenderPlan,
 ) -> Result<String, RenderPlanError> {
+    write_ifc43(model, plan, None)
+}
+
+fn write_ifc43(
+    model: &BimboModel,
+    plan: &RenderPlan,
+    phase: Option<&str>,
+) -> Result<String, RenderPlanError> {
+    if plan.revision != model.revision {
+        return Err(RenderError::ExportFailed(
+            "render plan and model revisions differ".into(),
+        ));
+    }
     let index = ModelIndex::build(model);
+    let visible =
+        |entity: &Entity| phase.is_none_or(|id| crate::mesh::visible_in_phase(&index, entity, id));
     let site_ent = index
         .entities_of_type(EntityType::Site)
         .first()
@@ -436,13 +567,17 @@ pub fn export_model_to_ifc43(
     let mut building_step_ids_by_bimbo: BTreeMap<EntityId, usize> = BTreeMap::new();
 
     for bldg_ent in index.entities_of_type(EntityType::Building) {
+        if !visible(bldg_ent) {
+            continue;
+        }
         let Entity::Building(bldg) = bldg_ent else {
             continue;
         };
         let bguid = escape_step_string(&entity_ifc_guid(bldg_ent));
         let bname = escape_step_string(&bldg.name);
+        let building_placement = emit_spatial_placement(&mut w, world_placement_id, bldg.placement);
         let b_step = w.emit(&format!(
-            "IFCBUILDING({bguid},#{owner_id},{bname},$,$,#{world_placement_id},$,{bname},.ELEMENT.,$,$,$)"
+            "IFCBUILDING({bguid},#{owner_id},{bname},$,$,#{building_placement},$,{bname},.ELEMENT.,$,$,$)"
         ));
         building_step_ids.push(b_step);
         bimbo_to_step.insert(bldg.id.clone(), b_step);
@@ -451,12 +586,17 @@ pub fn export_model_to_ifc43(
         // Collect storeys under this Building (both direct and via Sections)
         let mut storeys: Vec<&bimbo_schema::StoreyEntity> = Vec::new();
         for child in index.children_of(&bldg.id) {
+            if !visible(child) {
+                continue;
+            }
             match child {
                 Entity::Storey(st) => storeys.push(st),
                 Entity::Section(sec) => {
                     for sec_child in index.children_of(&sec.id) {
                         if let Entity::Storey(st) = sec_child {
-                            storeys.push(st);
+                            if visible(sec_child) {
+                                storeys.push(st);
+                            }
                         }
                     }
                 }
@@ -476,9 +616,17 @@ pub fn export_model_to_ifc43(
                 .map(|e| escape_step_string(&entity_ifc_guid(e)))
                 .unwrap_or_else(|| escape_step_string(&encode_ifc_guid_from_key(&st.id)));
             let st_name = escape_step_string(&st.name);
-            let st_elev = fmt_real(st.elevation);
+            let st_elev = fmt_real(index.world_z_of_storey(&st.id).unwrap_or(st.elevation));
+            // Section is folded into the storey's frame. Product vertices in
+            // RenderPlan are already in world space and keep world placement.
+            let mut relative = match st.parent.as_deref().and_then(|id| index.get(id)) {
+                Some(Entity::Section(section)) => section.placement,
+                _ => Default::default(),
+            };
+            relative.position[2] += st.elevation;
+            let storey_placement = emit_spatial_placement(&mut w, building_placement, relative);
             let st_step = w.emit(&format!(
-                "IFCBUILDINGSTOREY({st_guid},#{owner_id},{st_name},$,$,#{world_placement_id},$,{st_name},.ELEMENT.,{st_elev})"
+                "IFCBUILDINGSTOREY({st_guid},#{owner_id},{st_name},$,$,#{storey_placement},$,{st_name},.ELEMENT.,{st_elev})"
             ));
             bldg_storey_steps.push(st_step);
             bimbo_to_step.insert(st.id.clone(), st_step);
@@ -487,16 +635,27 @@ pub fn export_model_to_ifc43(
             // Spaces directly under this storey
             let mut space_steps = Vec::new();
             for st_child in index.children_of(&st.id) {
+                if !visible(st_child) {
+                    continue;
+                }
                 if let Entity::Space(sp) = st_child {
                     let sp_guid = escape_step_string(&entity_ifc_guid(st_child));
                     let sp_name = escape_step_string(&sp.name);
+                    let number = escape_step_string(
+                        sp.number
+                            .as_deref()
+                            .filter(|n| !n.trim().is_empty())
+                            .unwrap_or(&sp.name),
+                    );
+                    let function = escape_step_string(&format!("{:?}", sp.function));
                     let shape_id = meshes_by_entity
                         .get(sp.id.as_str())
                         .and_then(|ms| build_tessellation_shape(&mut w, body_subcontext_id, ms));
                     let shape_ref = shape_id.map_or_else(|| "$".to_owned(), |id| format!("#{id}"));
                     let sp_step = w.emit(&format!(
-                        "IFCSPACE({sp_guid},#{owner_id},{sp_name},$,$,#{world_placement_id},{shape_ref},{sp_name},.ELEMENT.,.INTERNAL.,$)"
+                        "IFCSPACE({sp_guid},#{owner_id},{number},$,{function},#{world_placement_id},{shape_ref},{sp_name},.ELEMENT.,.NOTDEFINED.,$)"
                     ));
+                    emit_room_quantities(&mut w, owner_id, sp, sp_step);
                     space_steps.push(sp_step);
                     bimbo_to_step.insert(sp.id.clone(), sp_step);
                 }
@@ -536,11 +695,39 @@ pub fn export_model_to_ifc43(
         ));
     }
 
-    // Physical entities & spatial containment map (container_step_id -> Vec<elem_step_id>)
-    let mut containment: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    // A room may belong to several zones. Each still has just one quantity set.
+    for entity in index.entities_of_type(EntityType::Zone) {
+        let Entity::Zone(zone) = entity else { continue };
+        if !visible(entity) {
+            continue;
+        }
+        let spaces: Vec<usize> = zone
+            .space_ids
+            .iter()
+            .filter_map(|id| bimbo_to_step.get(id).copied())
+            .collect();
+        if spaces.is_empty() {
+            continue;
+        }
+        let guid = entity_ifc_guid(entity);
+        let name = escape_step_string(&zone.name);
+        let code = escape_step_string(zone.unit_code.as_deref().unwrap_or(&zone.name));
+        let zone_step = w.emit(&format!(
+            "IFCZONE('{guid}',#{owner_id},{code},$,'{:?}',{name})",
+            zone.kind
+        ));
+        let rel = encode_ifc_guid_from_key(&format!("relzone:{}", zone.id));
+        let members = StepWriter::emit_refs(&spaces);
+        w.emit(&format!(
+            "IFCRELASSIGNSTOGROUP('{rel}',#{owner_id},$,$,{members},$,#{zone_step})"
+        ));
+    }
+
+    // Key by native ID so unrelated STEP line insertions don't change relation GUIDs.
+    let mut containment: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (eid, ent_arc) in &model.entities {
         let ent = ent_arc.as_ref();
-        if !is_physical_export_entity(ent) {
+        if !is_physical_export_entity(ent) || !visible(ent) {
             continue;
         }
         // An IfcOpeningElement has exactly one host and cannot also be
@@ -559,13 +746,20 @@ pub fn export_model_to_ifc43(
 
         let container_step = index
             .storey_of(eid)
-            .and_then(|sid| storey_step_ids_by_bimbo.get(sid).copied())
+            .or_else(|| {
+                meshes_by_entity
+                    .get(eid.as_str())?
+                    .first()?
+                    .storey_id
+                    .as_deref()
+            })
+            .filter(|id| storey_step_ids_by_bimbo.contains_key(*id))
             .or_else(|| {
                 index
                     .building_of(eid)
-                    .and_then(|bid| building_step_ids_by_bimbo.get(bid).copied())
+                    .filter(|id| building_step_ids_by_bimbo.contains_key(*id))
             })
-            .unwrap_or(site_step_id);
+            .unwrap_or(&site.id);
         containment
             .entry(container_step)
             .or_default()
@@ -575,11 +769,7 @@ pub fn export_model_to_ifc43(
     let mut cuts = Vec::new();
     for entity in index.entities_of_type(EntityType::Opening) {
         if let Entity::Opening(op) = entity {
-            if let Some(host) = op
-                .parent
-                .as_deref()
-                .filter(|_| op.kind == OpeningKind::Void)
-            {
+            if let Some(host) = op.parent.as_deref().filter(|_| visible(entity)) {
                 cuts.push((op.id.as_str(), host));
             }
         }
@@ -587,17 +777,16 @@ pub fn export_model_to_ifc43(
     let tolerance = crate::RenderPlanOptions::default().max_chord_err;
     for entity in index.entities_of_type(EntityType::Slab) {
         let Entity::Slab(slab) = entity else { continue };
-        let cutters = index.shaft_cutters_with_ids(slab, None, tolerance);
+        if !visible(entity) {
+            continue;
+        }
+        let cutters = index.shaft_cutters_with_ids(slab, phase, tolerance);
         if cutters.is_empty() {
             continue;
         }
         let base = slab.geometry.to_polygon(tolerance);
         for (shaft, footprint) in cutters {
-            let remaining: f64 = crate::poly2d::subtract_polygons(&base, &[footprint])
-                .triangles
-                .iter()
-                .map(|t| bimbo_schema::ring_signed_area(t).abs())
-                .sum();
+            let remaining = bimbo_schema::polygon_difference_area(&base, &[footprint]);
             if bimbo_schema::polygon_area(&base) - remaining > bimbo_schema::EPS {
                 cuts.push((shaft, slab.id.as_str()));
             }
@@ -608,9 +797,10 @@ pub fn export_model_to_ifc43(
         let (Some(entity), Some(host_step)) = (index.get(id), bimbo_to_step.get(host)) else {
             continue;
         };
-        let key = format!("void:{id}:{host}");
+        let key = format!("void:{}:{id}:{host}", id.len());
+        let filling = bimbo_to_step.get(id);
         // A shaft crossing several floors produces one opening per floor.
-        let guid = if seen.insert(id) {
+        let guid = if filling.is_none() && seen.insert(id) {
             entity_ifc_guid(entity)
         } else {
             encode_ifc_guid_from_key(&key)
@@ -623,14 +813,20 @@ pub fn export_model_to_ifc43(
         w.emit(&format!(
             "IFCRELVOIDSELEMENT('{relation}',#{owner_id},$,$,#{host_step},#{cut})"
         ));
+        if let Some(fill) = filling {
+            let rel = encode_ifc_guid_from_key(&format!("fill:{id}"));
+            w.emit(&format!(
+                "IFCRELFILLSELEMENT('{rel}',#{owner_id},$,$,#{cut},#{fill})"
+            ));
+        }
     }
-    for (container_step, elem_steps) in containment {
+    for (container, elem_steps) in containment {
+        let container_step = bimbo_to_step[container];
         if elem_steps.is_empty() {
             continue;
         }
-        let rel_guid = escape_step_string(&encode_ifc_guid_from_key(&format!(
-            "relcont:{container_step}"
-        )));
+        let rel_guid =
+            escape_step_string(&encode_ifc_guid_from_key(&format!("relcont:{container}")));
         let refs = StepWriter::emit_refs(&elem_steps);
         w.emit(&format!(
             "IFCRELCONTAINEDINSPATIALSTRUCTURE({rel_guid},#{owner_id},$,$,{refs},#{container_step})"
@@ -639,6 +835,9 @@ pub fn export_model_to_ifc43(
 
     // MEP Systems -> IFCDISTRIBUTIONSYSTEM + IFCRELASSIGNSTOGROUP
     for sys_ent in index.entities_of_type(EntityType::MepSystem) {
+        if !visible(sys_ent) {
+            continue;
+        }
         let Entity::MepSystem(sys) = sys_ent else {
             continue;
         };
@@ -656,6 +855,9 @@ pub fn export_model_to_ifc43(
             }
         }
         for node in index.nodes_of_system(&sys.id) {
+            if !visible(node) {
+                continue;
+            }
             if let Some(&sid) = bimbo_to_step.get(node.id()) {
                 member_steps.insert(sid);
             }
@@ -674,6 +876,9 @@ pub fn export_model_to_ifc43(
         }
         let mut seg_ids: BTreeSet<&str> = BTreeSet::new();
         for seg in index.segments_of_system(&sys.id) {
+            if !visible(seg) {
+                continue;
+            }
             seg_ids.insert(seg.id());
             if let Some(&sid) = bimbo_to_step.get(seg.id()) {
                 member_steps.insert(sid);
@@ -881,6 +1086,21 @@ mod tests {
                 unheated: false,
             }),
         );
+        for id in ["zone:a", "zone:b"] {
+            add(
+                &mut model,
+                Entity::Zone(bimbo_schema::ZoneEntity {
+                    id: id.into(),
+                    name: "Team".into(),
+                    parent: Some("bldg:1".into()),
+                    kind: bimbo_schema::ZoneKind::Tenancy,
+                    space_ids: vec!["sp:1".into()],
+                    unit_code: Some(id.into()),
+                    color: None,
+                    meta: Default::default(),
+                }),
+            );
+        }
         let explicit_guid = "1AbCdEfGhIjKlMnOpQrStU";
         add(
             &mut model,
@@ -1035,6 +1255,27 @@ mod tests {
         assert!(step1.contains("IFCBUILDING("));
         assert!(step1.contains("IFCBUILDINGSTOREY("));
         assert!(step1.contains("IFCSPACE("));
+        assert!(step1.contains("'101',$,'Living'"));
+        assert_eq!(step1.matches("=IFCZONE(").count(), 2);
+        assert_eq!(step1.matches("'Qto_SpaceBaseQuantities'").count(), 1);
+        assert!(step1.contains("IFCQUANTITYAREA('NetFloorArea',$,$,16.,$)"));
+        assert!(step1.contains("IFCQUANTITYVOLUME('NetVolume',$,$,48.,$)"));
+        assert!(step1
+            .lines()
+            .filter(|l| l.contains("=IFCCARTESIANPOINTLIST3D("))
+            .all(|l| l.ends_with("),$);")));
+        assert_eq!(
+            step1
+                .lines()
+                .filter(|l| l.contains("=IFCFLOWFITTING(") && l.matches(',').count() == 7)
+                .count(),
+            2
+        );
+        assert!(!is_valid_ifc_guid("9AbCdEfGhIjKlMnOpQrStU"));
+        assert!(sanitize_ifc_class_hint(Some("IfcPerson")).is_none());
+        let mut stale = plan.clone();
+        stale.revision += 1;
+        assert!(export_model_to_ifc43(&model, &stale).is_err());
         assert!(step1.contains("IFCRELAGGREGATES("));
         assert!(step1.contains("IFCRELCONTAINEDINSPATIALSTRUCTURE("));
         assert!(step1.contains("IFCWALL("));

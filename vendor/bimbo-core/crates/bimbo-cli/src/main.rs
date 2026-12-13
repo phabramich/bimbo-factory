@@ -15,7 +15,7 @@ use bimbo_intents::{
 };
 use bimbo_mcp::{HttpBackend, LocalBackend, McpBackend};
 use bimbo_render_plan::{
-    build_render_plan, export_model_to_ifc43, export_render_plan_to_glb, render_storey_svg,
+    build_render_plan, export_ifc43_snapshot, export_render_plan_to_glb, render_storey_svg,
     RenderPlanOptions, SvgOptions,
 };
 use bimbo_schema::{
@@ -912,15 +912,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         } => {
             let engine = BimEngine::open_sqlite(&db_path)?;
             let snapshot = engine.get_snapshot(&doc_id)?;
-            let opts = RenderPlanOptions {
-                phase_id: phase,
-                include_rebar,
-                include_spaces: true,
-                include_grid: false,
-                ..RenderPlanOptions::default()
-            };
-            let plan = build_render_plan(&snapshot, &opts);
-            let step = export_model_to_ifc43(&snapshot, &plan)?;
+            let step = export_ifc43_snapshot(&snapshot, phase.as_deref(), include_rebar)?;
             if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }

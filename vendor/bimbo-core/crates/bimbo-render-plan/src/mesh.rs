@@ -115,7 +115,8 @@ fn build_render_plan_impl(
                 if !storey_matches(&index, wall.id.as_str(), storey_filter.as_ref()) {
                     continue;
                 }
-                if let Some(mesh) = build_wall_mesh(&index, wall, max_err) {
+                if let Some(mesh) = build_wall_mesh(&index, wall, opts.phase_id.as_deref(), max_err)
+                {
                     meshes.push(mesh);
                 }
             }
@@ -146,7 +147,8 @@ fn build_render_plan_impl(
                 if !storey_matches(&index, roof.id.as_str(), storey_filter.as_ref()) {
                     continue;
                 }
-                if let Some(mesh) = build_roof_mesh(&index, roof, max_err) {
+                if let Some(mesh) = build_roof_mesh(&index, roof, opts.phase_id.as_deref(), max_err)
+                {
                     meshes.push(mesh);
                 }
                 if let Some(inst) = build_roof_instance_ref(&index, roof) {
@@ -399,7 +401,20 @@ fn build_render_plan_impl(
 
 // A segment has no geometry in a phase without its network or either endpoint.
 // An inline device also depends on the segment that defines its placement.
-fn visible_in_phase(index: &ModelIndex<'_>, entity: &Entity, phase: &str) -> bool {
+pub(crate) fn visible_in_phase(index: &ModelIndex<'_>, entity: &Entity, phase: &str) -> bool {
+    // Keep an element out of the issue when its storey, host or network
+    // does not yet exist. Use the same rule for geometry and IFC relations.
+    let mut parent = entity.parent();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = parent {
+        let Some(owner) = index.get(id) else {
+            return false;
+        };
+        if !seen.insert(id) || !index.entity_visible_in_phase(owner, phase) {
+            return false;
+        }
+        parent = owner.parent();
+    }
     let visible = |id: &str| {
         index
             .get(id)
@@ -412,13 +427,14 @@ fn visible_in_phase(index: &ModelIndex<'_>, entity: &Entity, phase: &str) -> boo
     };
     index.entity_visible_in_phase(entity, phase)
         && match entity {
-            Entity::MepNode(n) => n.parent.as_deref().is_some_and(visible),
             Entity::MepSegment(s) => segment_visible(s),
             Entity::FamilyInstance(fi) => match &fi.placement {
                 HostPlacement::Inline { segment_id, .. } => {
                     matches!(index.get(segment_id), Some(Entity::MepSegment(s)) if visible(segment_id) && segment_visible(s))
                 }
-                _ => true,
+                HostPlacement::WallFace { wall_id, .. } => visible(wall_id),
+                HostPlacement::Surface { host_id, .. } => visible(host_id),
+                HostPlacement::Free { .. } => true,
             },
             _ => true,
         }
@@ -844,6 +860,7 @@ struct WallOpeningRect {
 fn build_wall_mesh(
     index: &ModelIndex<'_>,
     wall: &WallEntity,
+    phase: Option<&str>,
     max_chord_err: f64,
 ) -> Option<RenderMesh> {
     let Entity::AssemblyType(at) = index.get(&wall.type_id)? else {
@@ -864,6 +881,7 @@ fn build_wall_mesh(
     let openings: Vec<WallOpeningRect> = index
         .openings_of(wall.id.as_str())
         .into_iter()
+        .filter(|e| phase.is_none_or(|id| index.entity_visible_in_phase(e, id)))
         .filter_map(|e| match e {
             Entity::Opening(o) => match o.placement {
                 OpeningPlacement::Wall {
@@ -1349,11 +1367,13 @@ where
 fn planar_opening_cutters(
     index: &ModelIndex<'_>,
     host_id: &str,
+    phase: Option<&str>,
     max_chord_err: f64,
 ) -> Vec<Polygon2> {
     index
         .openings_of(host_id)
         .into_iter()
+        .filter(|e| phase.is_none_or(|id| index.entity_visible_in_phase(e, id)))
         .filter_map(|e| match e {
             Entity::Opening(op) => match &op.placement {
                 OpeningPlacement::Planar { geometry } => Some(geometry.to_polygon(max_chord_err)),
@@ -1403,7 +1423,7 @@ fn build_slab_mesh(
     let frame = resolve_frame(index, slab.id.as_str());
     let poly = slab.geometry.to_polygon(max_chord_err);
 
-    let mut cutters = planar_opening_cutters(index, slab.id.as_str(), max_chord_err);
+    let mut cutters = planar_opening_cutters(index, slab.id.as_str(), phase, max_chord_err);
     cutters.extend(index.shaft_cutters_for_slab(slab, phase, max_chord_err));
 
     let mut builder = MeshBuilder::new();
@@ -1519,6 +1539,7 @@ fn offset_ccw_ring_with_overhangs(ring: &[Point2], overhangs: &[f64]) -> Vec<Poi
 fn build_roof_mesh(
     index: &ModelIndex<'_>,
     roof: &RoofEntity,
+    phase: Option<&str>,
     max_chord_err: f64,
 ) -> Option<RenderMesh> {
     let Entity::AssemblyType(at) = index.get(&roof.type_id)? else {
@@ -1642,7 +1663,7 @@ fn build_roof_mesh(
                 holes: base_poly.holes,
             };
 
-            let cutters = planar_opening_cutters(index, roof.id.as_str(), max_chord_err);
+            let cutters = planar_opening_cutters(index, roof.id.as_str(), phase, max_chord_err);
             let sub = subtract_polygons(&eave_poly, &cutters);
             if sub.triangles.is_empty() {
                 return None;

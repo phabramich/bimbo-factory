@@ -395,6 +395,32 @@ pub struct CurveLoop2 {
 }
 
 impl CurveLoop2 {
+    /// Signed chord polygon plus the circular segment on each arc.
+    /// Translate to a local origin before taking cross products.
+    fn signed_area(curves: &[Curve2]) -> f64 {
+        let Some(first) = curves.first() else {
+            return 0.0;
+        };
+        let [x, y] = first.start();
+        let mut twice_area = 0.0;
+        for curve in curves {
+            let [ax, ay] = curve.start();
+            let [bx, by] = curve.end();
+            twice_area += (ax - x) * (by - y) - (bx - x) * (ay - y);
+            if let Some((_, radius, _, sweep)) = curve.arc_center_radius() {
+                // Avoid cancellation on nearly straight arcs.
+                let segment = if sweep.abs() < 0.01 {
+                    let t = sweep * sweep;
+                    sweep * t * (1.0 / 6.0 - t / 120.0 + t * t / 5040.0)
+                } else {
+                    sweep - sweep.sin()
+                };
+                twice_area += radius * radius * segment;
+            }
+        }
+        0.5 * twice_area
+    }
+
     pub fn sample_ring(curves: &[Curve2], max_chord_err: f64) -> Vec<Point2> {
         let mut ring = Vec::new();
         for c in curves {
@@ -446,7 +472,14 @@ impl Region2 {
     pub fn area(&self) -> f64 {
         match self {
             Self::Polygon(p) => polygon_area(p),
-            Self::Curved(c) => polygon_area(&c.to_polygon(0.005)),
+            Self::Curved(c) => {
+                let holes: f64 = c
+                    .holes
+                    .iter()
+                    .map(|h| CurveLoop2::signed_area(h).abs())
+                    .sum();
+                (CurveLoop2::signed_area(&c.outer).abs() - holes).max(0.0)
+            }
         }
     }
 
@@ -1081,12 +1114,11 @@ pub fn ring_signed_area(ring: &[Point2]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
+    let [x, y] = ring[0];
     let mut sum = 0.0;
-    let n = ring.len();
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        sum += a[0] * b[1] - b[0] * a[1];
+    for pair in ring[1..].windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        sum += (a[0] - x) * (b[1] - y) - (b[0] - x) * (a[1] - y);
     }
     0.5 * sum
 }

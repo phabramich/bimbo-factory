@@ -794,7 +794,8 @@ To keep JSON documents small and LLM contexts clean:
 
 `{ "severity": "info" | "warning" | "error", "code": "...", "entityIds": [...], "message": "..." }`
 
-- **T0:** `WALL_EXCEEDS_STOREY_HEIGHT`, `OVERLAPPING_WALLS`, `SPACE_OUTSIDE_SLAB`, `OVERLAPPING_SPACES`, `UNUSED_TYPE`, `UNUSED_MATERIAL`.
+- **T0:** `WALL_EXCEEDS_STOREY_HEIGHT`, `OVERLAPPING_WALLS`, `SPACE_OUTSIDE_SLAB`, `OVERLAPPING_SPACES`, `DUPLICATE_SPACE_NUMBER`, `UNUSED_TYPE`, `UNUSED_MATERIAL`.
+  - Room number checks compare nonblank, trimmed, lowercased numbers on the same storey in overlapping phase intervals. Overlap checks additionally require vertical overlap and positive shared plan area beyond tolerance, with 2 mm chord approximation for arcs. Room quantities use the analytic area of line and arc contours minus holes.
 - **T1:** `STAIR_BLONDEL_OUT_OF_RANGE`, `STAIR_RISER_EXCEEDS_TYPE`, `STAIR_TREAD_BELOW_TYPE`, `RAMP_EXCEEDS_MAX_SLOPE`, `COLUMN_WALL_CLASH`, `BEAM_OPENING_CLASH`, `ZONE_EMPTY_STOREY`, `SLAB_NO_SUPPORT`.
 - **T2:** `MISSING_ASSET_BLOB`, `INSTANCE_OVERLAP`, `DOOR_SWING_BLOCKED`.
 - **T3:** `MEP_DISCONNECTED_SUBGRAPH`, `MEP_OPEN_FREE_END`, `MEP_INSUFFICIENT_SLOPE`, `PORT_POSITION_MISMATCH`, `MEP_DUPLICATE_PORT_BINDING`, `MEP_CLASH_STRUCTURAL`, `MEP_CLASH_ARCHITECTURAL`, `MEP_CLASH_MEP`, `CIRCUIT_BREAKER_OVERLOAD`, `CARRIER_OVERFILLED`.

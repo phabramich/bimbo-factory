@@ -2088,6 +2088,26 @@ fn cli_full_38_entity_masterplan_to_rebar_e2e() {
     assert_eq!(code, 0);
     assert_eq!(q_mass_p1["total"], 0);
 
+    for (phase, has_tower) in [(&ph1_id, false), (&ph2_id, true)] {
+        let path = tmp.path().join("issue.ifc");
+        let output = run_bimbo(&[
+            "--db",
+            db_str,
+            "export-ifc",
+            "masterplan",
+            path.to_str().unwrap(),
+            "--phase",
+            phase,
+        ]);
+        assert!(output.status.success());
+        assert_eq!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .contains("Tower Mass"),
+            has_tower
+        );
+    }
+
     // Quantities at Phase 2: GFA = 80 m2, lofted mass volume > 300 m3, rebar mass > 100 kg
     let (code, qty, _) = run_bimbo_json(&[
         "--db",
@@ -2246,6 +2266,12 @@ async fn cli_schema_dump_and_glb_ifc_export_cli_and_http_e2e() {
         assert!(http_ifc.contains("IFC4X3_ADD2"));
         assert!(http_ifc.contains("IFCWALL("));
         assert!(http_ifc.contains("IFCPOLYGONALFACESET("));
+        let error = ureq::get(&format!(
+            "{base_url_clone}/api/v1/docs/house/export.ifc?phaseId=missing"
+        ))
+        .call()
+        .unwrap_err();
+        assert!(matches!(error, ureq::Error::Status(422, _)));
     })
     .await
     .unwrap();

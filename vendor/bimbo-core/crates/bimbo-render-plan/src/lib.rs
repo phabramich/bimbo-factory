@@ -14,7 +14,7 @@ pub use binary::{
     DecodedRenderPlanBinary, RenderPlanBinaryMetadata,
 };
 pub use glb::export_render_plan_to_glb;
-pub use ifc::export_model_to_ifc43;
+pub use ifc::{export_ifc43_snapshot, export_model_to_ifc43};
 pub use mesh::{build_render_plan, build_render_plan_partial};
 pub use svg::render_storey_svg;
 pub use types::{
@@ -399,6 +399,53 @@ mod tests {
             },
         );
         assert_eq!(no_open.meshes.len(), 1);
+
+        let issued = export_ifc43_snapshot(&model, None, false).unwrap();
+        assert_eq!(issued.matches("=IFCRELVOIDSELEMENT(").count(), 3);
+        assert_eq!(issued.matches("=IFCRELFILLSELEMENT(").count(), 2);
+        assert!(issued.contains("'open:door',2.1,1.,.DOOR."));
+        assert!(issued.contains("'open:win',1.5,2.,.WINDOW."));
+        assert!(export_ifc43_snapshot(&model, Some("unknown"), false).is_err());
+
+        for (id, order) in [("before", 0), ("after", 1)] {
+            add_entity(
+                &mut model,
+                Entity::Phase(bimbo_schema::PhaseEntity {
+                    id: id.into(),
+                    name: id.into(),
+                    order,
+                    kind: bimbo_schema::PhaseKind::Stage,
+                    parent: Some("site:main".into()),
+                    meta: Default::default(),
+                }),
+            );
+        }
+        for id in ["open:door", "open:void"] {
+            let Entity::Opening(op) = Arc::make_mut(model.entities.get_mut(id).unwrap()) else {
+                panic!()
+            };
+            op.meta.phase = Some(bimbo_schema::PhaseSpan {
+                created_phase_id: "after".into(),
+                demolished_phase_id: None,
+            });
+        }
+        validate_model(&model).unwrap();
+        let before = export_ifc43_snapshot(&model, Some("before"), false).unwrap();
+        assert!(!before.contains("Entry Door") && !before.contains("Pass-through"));
+        assert_eq!(before.matches("=IFCRELVOIDSELEMENT(").count(), 1);
+        let plan = build_render_plan(
+            &model,
+            &RenderPlanOptions {
+                phase_id: Some("before".into()),
+                ..Default::default()
+            },
+        );
+        let wall = plan
+            .meshes
+            .iter()
+            .find(|m| m.entity_id == "wall:1")
+            .unwrap();
+        assert!((mesh_signed_volume(wall) - (24.0 - 3.0) * 0.2).abs() < 1e-8);
     }
 
     #[test]
@@ -641,6 +688,11 @@ mod tests {
         );
         assert_eq!(validate_model(&model), Ok(()));
         for (phase, lower_area) in [("before", 80.0), ("after", 76.0)] {
+            let step = export_ifc43_snapshot(&model, Some(phase), false).unwrap();
+            assert_eq!(
+                step.matches("=IFCOPENINGELEMENT(").count(),
+                usize::from(phase == "after")
+            );
             let plan = build_render_plan(
                 &model,
                 &RenderPlanOptions {

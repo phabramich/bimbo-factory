@@ -1,6 +1,6 @@
-//! Projected slab area after subtracting the union of shaft regions.
+//! Projected polygon area after subtracting the union of polygonal cutouts.
 
-use bimbo_schema::{polygon_area, Point2, Polygon2};
+use crate::{polygon_area, Point2, Polygon2};
 
 struct Edge {
     left: Point2,
@@ -19,7 +19,7 @@ impl Edge {
 /// Between successive vertex or crossing abscissae, the visible vertical
 /// length is linear in x. Midpoint integration is exact on each such strip
 /// for polygonal boundaries, including when several shafts overlap.
-pub(super) fn remaining_area(slab: &Polygon2, shafts: &[Polygon2]) -> f64 {
+pub fn polygon_difference_area(slab: &Polygon2, shafts: &[Polygon2]) -> f64 {
     let area = polygon_area(slab);
     if shafts.is_empty() {
         return area;
@@ -132,9 +132,9 @@ mod tests {
             rectangle(10.0, 0.0, 1.0, 1.0),
         ];
         // 96 less a ring of area 20 and a further 4x4 strip.
-        assert!((remaining_area(&slab, &cuts) - 60.0).abs() < 1e-10);
+        assert!((polygon_difference_area(&slab, &cuts) - 60.0).abs() < 1e-10);
         assert_eq!(
-            remaining_area(&slab, &[rectangle(-2.0, -2.0, 14.0, 14.0)]),
+            polygon_difference_area(&slab, &[rectangle(-2.0, -2.0, 14.0, 14.0)]),
             0.0
         );
     }
@@ -150,6 +150,6 @@ mod tests {
             outer: vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
             holes: vec![],
         };
-        assert!((remaining_area(&slab, &[a, b]) - 25.0).abs() < 1e-10);
+        assert!((polygon_difference_area(&slab, &[a, b]) - 25.0).abs() < 1e-10);
     }
 }
