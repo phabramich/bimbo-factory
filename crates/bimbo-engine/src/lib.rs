@@ -1,6 +1,5 @@
 //! Layer 2: transactional BIM storage engine (Memory & SQLite), CAS, idempotency, auto-undo/redo, and query API.
 
-mod area;
 pub mod canonical;
 pub mod clash;
 pub mod coordination;

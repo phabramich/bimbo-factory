@@ -1877,6 +1877,70 @@ mod tests {
     }
 
     #[test]
+    fn room_checks_respect_holes_levels_and_reuse_after_demolition() {
+        use std::sync::Arc;
+        let mut model = seed_full_model();
+        let Entity::Space(mut a) = model.entities["space:1"].as_ref().clone() else {
+            panic!()
+        };
+        let mut b = a.clone();
+        b.id = "space:2".into();
+        b.number = Some(" 101 ".into());
+        b.geometry = rect_region(5.5, 0.2, 8.0, 3.8);
+        let check = |model: &mut BimboModel,
+                     a: &bimbo_schema::SpaceEntity,
+                     b: &bimbo_schema::SpaceEntity| {
+            for room in [a, b] {
+                model
+                    .entities
+                    .insert(room.id.clone(), Arc::new(Entity::Space(room.clone())));
+            }
+            validate_model(model).unwrap();
+            check_model(model)
+                .into_iter()
+                .filter(|d| d.code == "DUPLICATE_SPACE_NUMBER" || d.code == "OVERLAPPING_SPACES")
+                .map(|d| d.code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            check(&mut model, &a, &b),
+            ["DUPLICATE_SPACE_NUMBER", "OVERLAPPING_SPACES"]
+        );
+        b.base_offset = a.height;
+        assert_eq!(check(&mut model, &a, &b), ["DUPLICATE_SPACE_NUMBER"]);
+        b.base_offset = 0.0;
+        if let Region2::Polygon(poly) = &mut a.geometry {
+            poly.holes
+                .push(vec![[1., 1.], [1., 2.], [2., 2.], [2., 1.]]);
+        }
+        b.geometry = rect_region(1., 1., 2., 2.);
+        assert_eq!(check(&mut model, &a, &b), ["DUPLICATE_SPACE_NUMBER"]);
+        b.geometry = a.geometry.clone();
+        for (id, order) in [("before", 1), ("after", 2)] {
+            model.entities.insert(
+                id.into(),
+                Arc::new(Entity::Phase(bimbo_schema::PhaseEntity {
+                    id: id.into(),
+                    name: id.into(),
+                    parent: Some("site:main".into()),
+                    order,
+                    meta: EntityMeta::default(),
+                    kind: bimbo_schema::PhaseKind::Stage,
+                })),
+            );
+        }
+        a.meta.phase = Some(bimbo_schema::PhaseSpan {
+            created_phase_id: "before".into(),
+            demolished_phase_id: Some("after".into()),
+        });
+        b.meta.phase = Some(bimbo_schema::PhaseSpan {
+            created_phase_id: "after".into(),
+            demolished_phase_id: None,
+        });
+        assert!(check(&mut model, &a, &b).is_empty());
+    }
+
+    #[test]
     fn touching_spaces_do_not_trigger_overlap_diagnostic() {
         let model = seed_full_model();
         let mut gen = SequentialIdGenerator::new();

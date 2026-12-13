@@ -2,9 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bimbo_schema::{
-    polygon_area, transform_point3_by_placement3, BimboModel, ComponentCategory, Entity, EntityId,
-    EntityType, FlowDirection, HostPlacement, MepDomain, MepSegmentKind, MepSystemEntity,
-    MepSystemSpecs, ModelIndex, Point3, SpaceFunction, ZoneKind,
+    transform_point3_by_placement3, BimboModel, ComponentCategory, Entity, EntityId, EntityType,
+    FlowDirection, HostPlacement, MepDomain, MepSegmentKind, MepSystemEntity, MepSystemSpecs,
+    ModelIndex, Point3, SpaceFunction, ZoneKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -150,7 +150,7 @@ pub fn coordination_report(
             storey_id: storey_id.clone(),
             function: space.function,
             // Match the polygonization tolerance used in compute_quantities.
-            area_m2: polygon_area(&space.geometry.to_polygon(0.02)),
+            area_m2: space.geometry.area(),
             height: space.height,
             unheated: space.unheated,
             zones,
@@ -376,6 +376,41 @@ mod tests {
         }
         validate_model(&model).unwrap();
         model
+    }
+
+    #[test]
+    fn curved_room_with_circular_void_uses_analytic_area_in_both_reports() {
+        let mut model = retrofit();
+        let Entity::Space(room) = Arc::make_mut(model.entities.get_mut("room").unwrap()) else {
+            panic!()
+        };
+        let ring = |r: f64, bulge: f64| {
+            let a = [1_000_000.0 - r, 2_000_000.0];
+            let b = [1_000_000.0 + r, 2_000_000.0];
+            vec![
+                bimbo_schema::Curve2::Arc {
+                    start: a,
+                    end: b,
+                    bulge,
+                },
+                bimbo_schema::Curve2::Arc {
+                    start: b,
+                    end: a,
+                    bulge,
+                },
+            ]
+        };
+        room.geometry = bimbo_schema::Region2::Curved(bimbo_schema::CurveLoop2 {
+            outer: ring(3.0, 1.0),
+            holes: vec![ring(1.0, -1.0)],
+        });
+        validate_model(&model).unwrap();
+        let report = coordination_report(&model, None).unwrap();
+        assert!((report.rooms[0].area_m2 - 8.0 * PI).abs() < 1e-10);
+        assert_eq!(
+            report.rooms[0].area_m2,
+            compute_quantities("house", &model, None).total_space_area_m2
+        );
     }
 
     #[test]

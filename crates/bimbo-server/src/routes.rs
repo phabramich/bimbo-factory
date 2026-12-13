@@ -15,7 +15,7 @@ use bimbo_intents::{
 };
 use bimbo_render_plan::{
     build_render_plan, build_render_plan_partial, encode_render_plan_binary_for_doc,
-    encode_render_plan_diff_binary_for_doc, export_model_to_ifc43, export_render_plan_to_glb,
+    encode_render_plan_diff_binary_for_doc, export_ifc43_snapshot, export_render_plan_to_glb,
     render_storey_svg, RenderError, RenderPlan, RenderPlanOptions, SvgOptions,
 };
 use bimbo_schema::{
@@ -804,15 +804,11 @@ pub async fn export_ifc(
     Query(query): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
     let snapshot = state.engine.get_snapshot(&doc_id)?;
-    let opts = RenderPlanOptions {
-        phase_id: query.phase_id,
-        include_rebar: query.include_rebar.unwrap_or(false),
-        include_spaces: true,
-        include_grid: false,
-        ..RenderPlanOptions::default()
-    };
-    let plan = build_render_plan(&snapshot, &opts);
-    let step = export_model_to_ifc43(&snapshot, &plan)?;
+    let step = export_ifc43_snapshot(
+        &snapshot,
+        query.phase_id.as_deref(),
+        query.include_rebar.unwrap_or(false),
+    )?;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/x-step; charset=utf-8")],

@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use bimbo_schema::{
-    dist2, point_in_polygon, polygon_area, ring_signed_area, transform_point2, transform_point3,
+    dist2, point_in_polygon, ring_signed_area, transform_point2, transform_point3,
     transform_point3_by_placement3, Aabb2, BimboModel, ColumnEntity, ComponentCategory,
     CoveringEntity, CoveringSurface, CurtainWallEntity, Entity, EntityType, FamilyInstanceEntity,
     FootingEntity, FootingGeometry, GridAxisEntity, MassEntity, MassForm, MepNodeEntity,
@@ -1455,7 +1455,7 @@ fn render_space(
     if let Some(labels) = labels {
         let anchor = room_label_anchor(&poly);
         let [mut sx, mut sy] = vp.project(anchor);
-        let area = polygon_area(&poly);
+        let area = space.geometry.area();
         let title = match (&space.number, &space.meta.mark) {
             (Some(num), _) => format!("{num} {}", space.name),
             (None, Some(m)) => format!("{m} {}", space.name),

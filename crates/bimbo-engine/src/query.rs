@@ -772,21 +772,21 @@ pub fn compute_quantities(
 
         match ent {
             Entity::Slab(slab) if slab.kind == SlabKind::Floor => {
-                let poly = slab.geometry.to_polygon(0.02);
                 let shafts = index.shaft_cutters_for_slab(slab, as_of_phase_id, 0.02);
                 // Gross floor area includes explicit planar openings, while
                 // built-in slab holes and through shafts are excluded.
-                total_gross_floor_area_m2 += crate::area::remaining_area(&poly, &shafts);
+                total_gross_floor_area_m2 += if shafts.is_empty() {
+                    slab.geometry.area()
+                } else {
+                    bimbo_schema::polygon_difference_area(&slab.geometry.to_polygon(0.02), &shafts)
+                };
             }
             Entity::Space(sp) => {
-                let poly = sp.geometry.to_polygon(0.02);
-                total_space_area_m2 += polygon_area(&poly);
+                total_space_area_m2 += sp.geometry.area();
             }
             Entity::Mass(mass) => {
                 let raw_vol = match &mass.form {
-                    MassForm::Extruded { base, height, .. } => {
-                        polygon_area(&base.to_polygon(0.05)) * *height
-                    }
+                    MassForm::Extruded { base, height, .. } => base.area() * *height,
                     MassForm::Lofted {
                         base, top, height, ..
                     } => lofted_volume_exact(&base.outer, &top.outer, *height),
@@ -828,7 +828,7 @@ pub fn compute_quantities(
                         diameter_y,
                         ..
                     } => {
-                        let sheet_area = polygon_area(&geometry.to_polygon(0.05));
+                        let sheet_area = geometry.area();
                         let dy = diameter_y.unwrap_or(rebar.diameter);
                         let area_y = PI * (0.5 * dy) * (0.5 * dy);
                         let len_y_bars = if *step_x > 1e-6 {
