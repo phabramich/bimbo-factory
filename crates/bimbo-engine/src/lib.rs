@@ -448,7 +448,13 @@ mod tests {
             engine.get_snapshot("house-1").unwrap()
         );
 
-        engine.delete_document("house-copy").unwrap();
+        let revision = engine.get_snapshot("house-copy").unwrap().revision;
+        assert!(!engine
+            .delete_document_at_revision("house-copy", revision + 1)
+            .unwrap());
+        assert!(engine
+            .delete_document_at_revision("house-copy", revision)
+            .unwrap());
         assert!(matches!(
             engine.get_snapshot("house-copy"),
             Err(EngineError::DocumentNotFound(_))
@@ -459,6 +465,53 @@ mod tests {
     fn memory_store_contract() {
         let engine = BimEngine::in_memory();
         run_contract_suite(&engine);
+    }
+
+    #[test]
+    fn sqlite_observes_other_writers_and_reused_doc_ids() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        let studio = BimEngine::open_sqlite(&path).unwrap();
+        let mcp = BimEngine::open_sqlite(&path).unwrap();
+        studio
+            .create_document(Some("shared".into()), "First")
+            .unwrap();
+        assert_eq!(studio.get_snapshot("shared").unwrap().revision, 0);
+        mcp.commit_patch(
+            "shared",
+            "wall-edit",
+            replace_tx("wall-edit", 0, base_building_entities(4.0)),
+            CommitMetadata::default(),
+        )
+        .unwrap();
+        assert_eq!(studio.get_snapshot("shared").unwrap().revision, 1);
+        assert!(!studio.delete_document_at_revision("shared", 0).unwrap());
+        studio.undo("shared", "undo-wall", 1, "architect").unwrap();
+        assert_eq!(mcp.get_snapshot("shared").unwrap().revision, 2);
+        mcp.delete_document("shared").unwrap();
+        assert!(matches!(
+            studio.get_snapshot("shared"),
+            Err(EngineError::DocumentNotFound(_))
+        ));
+        mcp.create_document(Some("shared".into()), "Second")
+            .unwrap();
+        assert_eq!(
+            studio.get_snapshot("shared").unwrap().entities["site:main"].name(),
+            "Second"
+        );
+        mcp.delete_document("shared").unwrap();
+        mcp.create_document(Some("shared".into()), "Third").unwrap();
+        studio
+            .commit_patch(
+                "shared",
+                "replacement",
+                replace_tx("replacement", 0, base_building_entities(5.0)),
+                CommitMetadata::default(),
+            )
+            .unwrap();
+        let snapshot = studio.get_snapshot("shared").unwrap();
+        assert_eq!(snapshot.revision, 1);
+        assert_eq!(snapshot.entities["site:main"].name(), "Third");
     }
 
     #[test]

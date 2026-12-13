@@ -52,7 +52,8 @@ pub fn encode_ifc_guid_from_key(key: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn entity_ifc_guid(entity: &Entity) -> String {
+/// GlobalId written to IFC, also suitable for cross-references in schedules.
+pub fn entity_ifc_guid(entity: &Entity) -> String {
     if let Some(ext) = entity.meta().external_ref.as_ref() {
         if let Some(ref g) = ext.ifc_guid {
             if is_valid_ifc_guid(g) {

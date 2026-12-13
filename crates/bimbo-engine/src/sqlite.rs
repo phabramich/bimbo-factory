@@ -93,6 +93,12 @@ struct DocHead {
 
 pub struct SqliteStore {
     conn: Connection,
+    snapshots: SnapshotCache,
+}
+
+#[derive(Default)]
+struct SnapshotCache {
+    data_version: Option<i64>,
     cache: BTreeMap<String, BimboModel>,
     cache_order: VecDeque<String>,
 }
@@ -148,9 +154,22 @@ impl SqliteStore {
 
         Ok(Self {
             conn,
-            cache: BTreeMap::new(),
-            cache_order: VecDeque::new(),
+            snapshots: SnapshotCache::default(),
         })
+    }
+}
+
+impl SnapshotCache {
+    fn get(&mut self, conn: &Connection, doc_id: &str) -> Result<Option<BimboModel>, EngineError> {
+        // A CLI or MCP connection may have edited, deleted or even re-created
+        // a document at the same revision. Local commits refresh entries directly.
+        let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        if self.data_version != Some(version) {
+            self.cache.clear();
+            self.cache_order.clear();
+            self.data_version = Some(version);
+        }
+        Ok(self.cache.get(doc_id).cloned())
     }
 
     fn touch_cache(&mut self, doc_id: &str, snapshot: BimboModel) {
@@ -168,7 +187,9 @@ impl SqliteStore {
         self.cache.remove(doc_id);
         self.cache_order.retain(|id| id != doc_id);
     }
+}
 
+impl SqliteStore {
     fn read_doc_head(tx: &Transaction<'_>, doc_id: &str) -> Result<Option<DocHead>, EngineError> {
         let row: Option<(String, i64, String, String, String, String, String)> = tx
             .query_row(
@@ -338,7 +359,7 @@ impl SqliteStore {
             created_at_ms: ts,
             updated_at_ms: ts,
         };
-        self.touch_cache(&id, model);
+        self.snapshots.touch_cache(&id, model);
         Ok(summary)
     }
 
@@ -423,8 +444,8 @@ impl SqliteStore {
         applied_tx.id = request_id.to_owned();
         applied_tx.base_revision = head.revision;
 
-        let snapshot = match self.cache.get(doc_id) {
-            Some(cached) if cached.revision == head.revision => cached.clone(),
+        let snapshot = match self.snapshots.get(&tx, doc_id)? {
+            Some(cached) if cached.revision == head.revision => cached,
             _ => Self::load_model_in_tx(&tx, doc_id, &head)?,
         };
 
@@ -554,7 +575,7 @@ impl SqliteStore {
         )?;
 
         tx.commit()?;
-        self.touch_cache(doc_id, next);
+        self.snapshots.touch_cache(doc_id, next);
         Ok(result)
     }
 }
@@ -612,12 +633,32 @@ impl DocumentStore for SqliteStore {
         if deleted == 0 {
             return Err(EngineError::DocumentNotFound(doc_id.to_owned()));
         }
-        self.evict_cache(doc_id);
+        self.snapshots.evict_cache(doc_id);
         Ok(())
     }
 
+    fn delete_document_at_revision(
+        &mut self,
+        doc_id: &str,
+        revision: u64,
+    ) -> Result<bool, EngineError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "DELETE FROM document WHERE id = ?1 AND revision = ?2",
+            params![doc_id, revision],
+        )?;
+        if deleted == 0 && Self::read_doc_head(&tx, doc_id)?.is_none() {
+            return Err(EngineError::DocumentNotFound(doc_id.to_owned()));
+        }
+        tx.commit()?;
+        self.snapshots.evict_cache(doc_id);
+        Ok(deleted != 0)
+    }
+
     fn get_snapshot(&mut self, doc_id: &str) -> Result<BimboModel, EngineError> {
-        if let Some(cached) = self.cache.get(doc_id).cloned() {
+        if let Some(cached) = self.snapshots.get(&self.conn, doc_id)? {
             return Ok(cached);
         }
         let tx = self.conn.transaction()?;
@@ -626,7 +667,7 @@ impl DocumentStore for SqliteStore {
         };
         let model = Self::load_model_in_tx(&tx, doc_id, &head)?;
         tx.commit()?;
-        self.touch_cache(doc_id, model.clone());
+        self.snapshots.touch_cache(doc_id, model.clone());
         Ok(model)
     }
 
@@ -675,8 +716,8 @@ impl DocumentStore for SqliteStore {
             });
         }
 
-        let snapshot = match self.cache.get(doc_id) {
-            Some(cached) if cached.revision == head.revision => cached.clone(),
+        let snapshot = match self.snapshots.get(&tx, doc_id)? {
+            Some(cached) if cached.revision == head.revision => cached,
             _ => Self::load_model_in_tx(&tx, doc_id, &head)?,
         };
 
@@ -810,7 +851,7 @@ impl DocumentStore for SqliteStore {
         )?;
 
         tx.commit()?;
-        self.touch_cache(doc_id, next);
+        self.snapshots.touch_cache(doc_id, next);
         Ok(result)
     }
 

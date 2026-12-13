@@ -60,6 +60,16 @@ impl BimEngine {
         self.lock_store()?.delete_document(doc_id)
     }
 
+    /// Delete only the version that the caller inspected. False on a stale revision.
+    pub fn delete_document_at_revision(
+        &self,
+        doc_id: &str,
+        revision: u64,
+    ) -> Result<bool, EngineError> {
+        self.lock_store()?
+            .delete_document_at_revision(doc_id, revision)
+    }
+
     pub fn get_snapshot(&self, doc_id: &str) -> Result<BimboModel, EngineError> {
         self.lock_store()?.get_snapshot(doc_id)
     }

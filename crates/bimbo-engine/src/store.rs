@@ -90,6 +90,19 @@ pub trait DocumentStore: Send {
         name: &str,
     ) -> Result<DocumentSummary, EngineError>;
     fn delete_document(&mut self, doc_id: &str) -> Result<(), EngineError>;
+    /// False when the revision changed. Stores shared between processes must
+    /// override this with a conditional write inside the storage engine.
+    fn delete_document_at_revision(
+        &mut self,
+        doc_id: &str,
+        revision: u64,
+    ) -> Result<bool, EngineError> {
+        if self.get_snapshot(doc_id)?.revision != revision {
+            return Ok(false);
+        }
+        self.delete_document(doc_id)?;
+        Ok(true)
+    }
     fn get_snapshot(&mut self, doc_id: &str) -> Result<BimboModel, EngineError>;
     fn import_model(
         &mut self,
