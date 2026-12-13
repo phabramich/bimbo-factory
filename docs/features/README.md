@@ -6,4 +6,4 @@
 |---|---|---|
 | [mvp-design-factory](mvp-design-factory/journal.md) | `done` | MVP BIM Design Factory поверх `bimbo-core`: VCS, 3-way merge, CI/AI гейты, 3D Diff/Pin MR UI, демо «ЖК Речной». |
 | [coordination-delivery](coordination-delivery/journal.md) | `done` | Защита рабочих копий, проверка слияния, комплекты с экспликацией и внешние семейства в ревью. |
-| [model-coordination-options](model-coordination-options/journal.md) | `discussion` | Зависимости, сравнение независимых этажей, открытые примеры и отложенные инженерные проверки. |
+| [model-coordination-options](model-coordination-options/journal.md) | `done` | Анализ этажей и связей T19, ведомости, версии семейств, проверка Swiss Dwellings и отложенные инженерные проверки. |
