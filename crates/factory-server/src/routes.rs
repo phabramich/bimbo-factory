@@ -11,14 +11,14 @@ use bimbo_render_plan::{
     RenderPlan, RenderPlanOptions, SvgOptions,
 };
 use bimbo_schema::{
-    apply_patch, validate_model, BimboModel, EntityId, BIMBO_FORMAT, BIMBO_VERSION,
+    apply_patch, validate_model, BimboModel, EntityId, EntityType, BIMBO_FORMAT, BIMBO_VERSION,
 };
 use factory_gates::{compute_delta_clashes, compute_tep_diff, DeltaClashReport, TepDiff};
 use factory_vcs::{
     diff_models, find_lca, three_way_merge, ActorType, BranchRecord, CommitRecord, ConflictChoice,
     DirtyStatus, GateRunRecord, GateStatus, MergeConflict, MergeOutcome, MergeRequestRecord,
-    MergeRequestStatus, RepoRecord, RepoSummary, ReviewAnchor, ReviewSeverity, ReviewSource,
-    ReviewThreadRecord, SemanticDiff, StandardsConfig, ThreadStatus, VcsError,
+    MergeRequestStatus, RepoPipelineRun, RepoRecord, RepoSummary, ReviewAnchor, ReviewSeverity,
+    ReviewSource, ReviewThreadRecord, SemanticDiff, StandardsConfig, ThreadStatus, VcsError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -75,6 +75,35 @@ pub struct BranchView {
     pub dirty: DirtyStatus,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateStageSummary {
+    pub id: String,
+    pub name: String,
+    pub status: GateStatus,
+    pub blocking: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MainModelMetrics {
+    pub head_commit: String,
+    pub storey_count: usize,
+    pub room_count: usize,
+    pub entity_count: usize,
+    pub gross_floor_area_m2: f64,
+    pub residential_area_m2: f64,
+    pub common_area_m2: f64,
+    pub efficiency_k1: f64,
+    pub mep_total_length_m: f64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelinesQuery {
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoDetailResponse {
@@ -83,6 +112,10 @@ pub struct RepoDetailResponse {
     pub recent_commits: Vec<CommitRecord>,
     pub standards: StandardsConfig,
     pub open_mr_count: usize,
+    pub pipeline_count: usize,
+    pub total_commit_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_metrics: Option<MainModelMetrics>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,6 +238,8 @@ pub struct MrListItem {
     pub mr: MergeRequestRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_status: Option<GateStatus>,
+    #[serde(default)]
+    pub latest_gates: Vec<GateStageSummary>,
     pub open_thread_count: usize,
     pub unresolved_blocker_count: usize,
 }
@@ -466,19 +501,65 @@ pub async fn get_repo(
     State(state): State<FactoryState>,
     Path(slug): Path<String>,
 ) -> Result<Json<RepoDetailResponse>, FactoryApiError> {
-    let (repo, branches, recent_commits, standards, mrs) = {
+    let (
+        repo,
+        branches,
+        recent_commits,
+        standards,
+        mrs,
+        pipeline_count,
+        total_commit_count,
+        main_head_and_model,
+    ) = {
         let vcs = state.lock_vcs()?;
         let repo = vcs.get_repo_by_slug(&slug)?;
         let branches = vcs.list_branches(&repo.id)?;
         let recent_commits = vcs.list_commits(&repo.id, None, 20)?;
         let standards = vcs.get_standards(&repo.id)?;
         let mrs = vcs.list_mrs(&repo.id)?;
-        (repo, branches, recent_commits, standards, mrs)
+        let pipeline_count = vcs.count_gate_runs_for_repo(&repo.id)?;
+        let total_commit_count = vcs.count_commits_for_repo(&repo.id)?;
+        let main_head_and_model = match branches.iter().find(|b| b.name == repo.default_branch) {
+            Some(default_branch) => {
+                let model = vcs.load_model(&repo.id, &default_branch.head_commit)?;
+                Some((default_branch.head_commit.clone(), model))
+            }
+            None => None,
+        };
+        (
+            repo,
+            branches,
+            recent_commits,
+            standards,
+            mrs,
+            pipeline_count,
+            total_commit_count,
+            main_head_and_model,
+        )
     };
     let open_mr_count = mrs
         .iter()
         .filter(|m| m.status == MergeRequestStatus::Open)
         .count();
+    let main_metrics = main_head_and_model.map(|(head_commit, model)| {
+        let tep = compute_tep_diff(&model, &model);
+        let storey_count = model
+            .entities
+            .values()
+            .filter(|e| e.entity_type() == EntityType::Storey)
+            .count();
+        MainModelMetrics {
+            head_commit,
+            storey_count,
+            room_count: tep.room_count.head,
+            entity_count: tep.entity_count.head,
+            gross_floor_area_m2: tep.gross_floor_area_m2.head,
+            residential_area_m2: tep.residential_area_m2.head,
+            common_area_m2: tep.common_area_m2.head,
+            efficiency_k1: tep.efficiency_k1.head,
+            mep_total_length_m: tep.mep_total_length_m.head,
+        }
+    });
     let mut branch_views = Vec::with_capacity(branches.len());
     for b in branches {
         branch_views.push(build_branch_view(&state, &repo.id, b)?);
@@ -489,6 +570,9 @@ pub async fn get_repo(
         recent_commits,
         standards,
         open_mr_count,
+        pipeline_count,
+        total_commit_count,
+        main_metrics,
     }))
 }
 
@@ -940,7 +1024,21 @@ pub async fn list_mrs(
     let mrs = vcs.list_mrs(&repo.id)?;
     let mut out = Vec::with_capacity(mrs.len());
     for mr in mrs {
-        let gate_status = vcs.latest_gate_run(&mr.id)?.map(|g| g.overall_status);
+        let latest_run = vcs.latest_gate_run(&mr.id)?;
+        let gate_status = latest_run.as_ref().map(|g| g.overall_status);
+        let latest_gates = latest_run
+            .map(|g| {
+                g.gates
+                    .into_iter()
+                    .map(|s| GateStageSummary {
+                        id: s.id,
+                        name: s.name,
+                        status: s.status,
+                        blocking: s.blocking,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let threads = vcs.list_threads(&mr.id)?;
         let open_thread_count = threads
             .iter()
@@ -953,11 +1051,35 @@ pub async fn list_mrs(
         out.push(MrListItem {
             mr,
             gate_status,
+            latest_gates,
             open_thread_count,
             unresolved_blocker_count,
         });
     }
     Ok(Json(out))
+}
+
+pub async fn list_repo_pipelines(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Query(query): Query<PipelinesQuery>,
+) -> Result<Json<Vec<RepoPipelineRun>>, FactoryApiError> {
+    let limit = query.limit.unwrap_or(50);
+    let vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    Ok(Json(vcs.list_gate_runs_for_repo(&repo.id, limit)?))
+}
+
+pub async fn list_mr_pipelines(
+    State(state): State<FactoryState>,
+    Path((slug, number)): Path<(String, u64)>,
+    Query(query): Query<PipelinesQuery>,
+) -> Result<Json<Vec<GateRunRecord>>, FactoryApiError> {
+    let limit = query.limit.unwrap_or(20);
+    let vcs = state.lock_vcs()?;
+    let repo = vcs.get_repo_by_slug(&slug)?;
+    let mr = vcs.get_mr_by_number(&repo.id, number)?;
+    Ok(Json(vcs.list_gate_runs_for_mr(&mr.id, limit)?))
 }
 
 pub async fn create_mr(

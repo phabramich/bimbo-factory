@@ -16,8 +16,8 @@ pub use merge::{find_lca, three_way_merge};
 pub use model::{
     ActorType, BranchRecord, CommitRecord, ConflictChoice, ConflictKind, DirtyStatus, GateResult,
     GateRunRecord, GateStatus, MergeConflict, MergeOutcome, MergeRequestRecord, MergeRequestStatus,
-    NewBotThread, RepoRecord, RepoSummary, ReviewAnchor, ReviewComment, ReviewSeverity,
-    ReviewSource, ReviewThreadRecord, StandardsConfig, ThreadStatus,
+    NewBotThread, RepoPipelineRun, RepoRecord, RepoSummary, ReviewAnchor, ReviewComment,
+    ReviewSeverity, ReviewSource, ReviewThreadRecord, StandardsConfig, ThreadStatus,
 };
 pub use store::{validate_branch_name, validate_slug, workspace_doc_id, VcsStore};
 
@@ -439,5 +439,87 @@ mod tests {
             .unwrap();
         let deleted_ws = store.delete_branch(&repo.id, "feat/a").unwrap();
         assert_eq!(deleted_ws, "ws:lifecycle:feat__a");
+    }
+
+    #[test]
+    fn gate_run_history_for_mr_and_repo() {
+        let mut store = VcsStore::open_in_memory().unwrap();
+        let m0 = base_model();
+        let (repo, _b, c0) = store
+            .create_repo(
+                "pipelines",
+                "Pipelines",
+                "",
+                &m0,
+                "alice",
+                ActorType::Human,
+                None,
+            )
+            .unwrap();
+        store
+            .create_branch(&repo, "feat/pipe", Some("main"))
+            .unwrap();
+        let mr = store
+            .create_mr(&repo.id, "Pipeline MR", "", "feat/pipe", "main", "alice")
+            .unwrap();
+
+        let empty_val = serde_json::json!({});
+        let gates_fail = vec![GateResult {
+            id: "schema".to_owned(),
+            name: "Schema".to_owned(),
+            status: GateStatus::Fail,
+            blocking: true,
+            summary: "fail".to_owned(),
+            details: empty_val.clone(),
+        }];
+        let gates_pass = vec![GateResult {
+            id: "schema".to_owned(),
+            name: "Schema".to_owned(),
+            status: GateStatus::Pass,
+            blocking: true,
+            summary: "pass".to_owned(),
+            details: empty_val.clone(),
+        }];
+
+        let run1 = store
+            .save_gate_run(
+                &mr.id,
+                &c0.hash,
+                &c0.hash,
+                GateStatus::Fail,
+                &gates_fail,
+                &empty_val,
+                &empty_val,
+            )
+            .unwrap();
+        let run2 = store
+            .save_gate_run(
+                &mr.id,
+                &c0.hash,
+                &c0.hash,
+                GateStatus::Pass,
+                &gates_pass,
+                &empty_val,
+                &empty_val,
+            )
+            .unwrap();
+
+        let mr_runs = store.list_gate_runs_for_mr(&mr.id, 10).unwrap();
+        assert_eq!(mr_runs.len(), 2);
+        assert_eq!(mr_runs[0].id, run2.id);
+        assert_eq!(mr_runs[0].overall_status, GateStatus::Pass);
+        assert_eq!(mr_runs[1].id, run1.id);
+        assert_eq!(mr_runs[1].overall_status, GateStatus::Fail);
+
+        let repo_runs = store.list_gate_runs_for_repo(&repo.id, 10).unwrap();
+        assert_eq!(repo_runs.len(), 2);
+        assert_eq!(repo_runs[0].mr_number, mr.number);
+        assert_eq!(repo_runs[0].mr_title, "Pipeline MR");
+        assert_eq!(repo_runs[0].source_branch, "feat/pipe");
+        assert_eq!(repo_runs[0].target_branch, "main");
+        assert_eq!(repo_runs[0].run.id, run2.id);
+
+        assert_eq!(store.count_gate_runs_for_repo(&repo.id).unwrap(), 2);
+        assert_eq!(store.count_commits_for_repo(&repo.id).unwrap(), 1);
     }
 }

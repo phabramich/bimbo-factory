@@ -1,7 +1,8 @@
 import './style.css';
+import type { Point3 } from './api';
 import { renderReposPage, type PageContext } from './pages/repos';
-import { renderRepoPage } from './pages/repo';
-import { renderMrPage } from './pages/mr';
+import { renderRepoPage, type RepoSection } from './pages/repo';
+import { renderMrPage, type MrFocusTarget, type MrTab } from './pages/mr';
 
 const app = document.querySelector<HTMLElement>('#app')!;
 app.innerHTML = `
@@ -27,6 +28,25 @@ const toastRoot = app.querySelector<HTMLElement>('#toast-root')!;
 
 let currentCleanup: (() => void) | null = null;
 let toastTimer: number | null = null;
+let routeToken = 0;
+
+const REPO_SECTIONS = new Set<RepoSection>([
+  'overview',
+  'mrs',
+  'pipelines',
+  'branches',
+  'commits',
+  'standards',
+]);
+
+const MR_TABS = new Set<MrTab>([
+  'overview',
+  'pipelines',
+  'diff',
+  'conflicts',
+  'artifacts',
+  '3d',
+]);
 
 const ctx: PageContext = {
   navigate: (hash: string) => {
@@ -57,30 +77,79 @@ const ctx: PageContext = {
   },
 };
 
+function parseFocusTarget(params: URLSearchParams): MrFocusTarget | undefined {
+  const threadId = params.get('thread')?.trim() || undefined;
+  const entityIds: string[] = [];
+  const rawEntities = params.get('entities');
+  if (rawEntities) {
+    for (const part of rawEntities.split(',')) {
+      const clean = part.trim();
+      if (clean && !entityIds.includes(clean)) entityIds.push(clean);
+    }
+  }
+  const singleEntity = params.get('entity')?.trim();
+  if (singleEntity && !entityIds.includes(singleEntity)) {
+    entityIds.push(singleEntity);
+  }
+  let point: Point3 | undefined;
+  const rawPoint = params.get('point');
+  if (rawPoint) {
+    const nums = rawPoint.split(',').map((s) => Number(s.trim()));
+    if (nums.length === 3 && nums.every((n) => Number.isFinite(n))) {
+      point = [nums[0], nums[1], nums[2]];
+    }
+  }
+  if (!threadId && entityIds.length === 0 && !point) {
+    return undefined;
+  }
+  return {
+    threadId,
+    entityIds: entityIds.length > 0 ? entityIds : undefined,
+    point,
+  };
+}
+
 async function route(): Promise<void> {
+  const token = ++routeToken;
   if (currentCleanup) {
     currentCleanup();
     currentCleanup = null;
   }
 
   const raw = window.location.hash || '#/';
-  const path = raw.replace(/^#/, '');
+  const noHash = raw.replace(/^#/, '');
+  const qIdx = noHash.indexOf('?');
+  const path = qIdx >= 0 ? noHash.slice(0, qIdx) : noHash;
+  const query = new URLSearchParams(qIdx >= 0 ? noHash.slice(qIdx + 1) : '');
 
-  const mrMatch = path.match(/^\/repos\/([^/]+)\/mr\/(\d+)$/);
+  const mrMatch = path.match(/^\/repos\/([^/]+)\/mr\/(\d+)(?:\/([^/]+))?$/);
   if (mrMatch) {
+    pageRoot.classList.add('container-forge');
     const slug = decodeURIComponent(mrMatch[1]);
     const num = Number(mrMatch[2]);
-    currentCleanup = await renderMrPage(pageRoot, slug, num, ctx);
+    const tabRaw = (mrMatch[3] ?? 'overview') as MrTab;
+    const tab: MrTab = MR_TABS.has(tabRaw) ? tabRaw : 'overview';
+    const focusTarget = parseFocusTarget(query);
+    const cleanup = await renderMrPage(pageRoot, slug, num, ctx, tab, focusTarget);
+    if (token !== routeToken) {
+      cleanup();
+      return;
+    }
+    currentCleanup = cleanup;
     return;
   }
 
-  const repoMatch = path.match(/^\/repos\/([^/]+)$/);
+  const repoMatch = path.match(/^\/repos\/([^/]+)(?:\/([^/]+))?$/);
   if (repoMatch) {
+    pageRoot.classList.add('container-forge');
     const slug = decodeURIComponent(repoMatch[1]);
-    await renderRepoPage(pageRoot, slug, ctx);
+    const secRaw = (repoMatch[2] ?? 'overview') as RepoSection;
+    const section: RepoSection = REPO_SECTIONS.has(secRaw) ? secRaw : 'overview';
+    await renderRepoPage(pageRoot, slug, ctx, section);
     return;
   }
 
+  pageRoot.classList.remove('container-forge');
   await renderReposPage(pageRoot, ctx);
 }
 

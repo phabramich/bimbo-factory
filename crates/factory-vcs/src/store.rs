@@ -14,8 +14,9 @@ use crate::diff::{canonical_entity_hash, canonical_tree_hash};
 use crate::error::VcsError;
 use crate::model::{
     ActorType, BranchRecord, CommitRecord, GateResult, GateRunRecord, GateStatus,
-    MergeRequestRecord, MergeRequestStatus, NewBotThread, RepoRecord, RepoSummary, ReviewAnchor,
-    ReviewComment, ReviewSeverity, ReviewSource, ReviewThreadRecord, StandardsConfig, ThreadStatus,
+    MergeRequestRecord, MergeRequestStatus, NewBotThread, RepoPipelineRun, RepoRecord, RepoSummary,
+    ReviewAnchor, ReviewComment, ReviewSeverity, ReviewSource, ReviewThreadRecord, StandardsConfig,
+    ThreadStatus,
 };
 
 const SCHEMA_VERSION: i32 = 1;
@@ -1045,6 +1046,95 @@ impl VcsStore {
             )
             .optional()?;
         Ok(rec)
+    }
+
+    pub fn list_gate_runs_for_mr(
+        &self,
+        mr_id: &str,
+        limit: usize,
+    ) -> Result<Vec<GateRunRecord>, VcsError> {
+        let lim = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, mr_id, base_commit, head_commit, overall_status,
+                    gates_json, tep_diff_json, delta_clashes_json, created_at_ms
+             FROM gate_run
+             WHERE mr_id = ?1
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![mr_id, lim], row_to_gate_run)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_gate_runs_for_repo(
+        &self,
+        repo_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RepoPipelineRun>, VcsError> {
+        let lim = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+        let mut stmt = self.conn.prepare(
+            "SELECT g.id, g.mr_id, g.base_commit, g.head_commit, g.overall_status,
+                    g.gates_json, g.tep_diff_json, g.delta_clashes_json, g.created_at_ms,
+                    m.number, m.title, m.status, m.source_branch, m.target_branch
+             FROM gate_run g
+             INNER JOIN merge_request m ON m.id = g.mr_id
+             WHERE m.repo_id = ?1
+             ORDER BY g.created_at_ms DESC, g.rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![repo_id, lim], |row| {
+            let run = row_to_gate_run(row)?;
+            let number_raw: i64 = row.get(9)?;
+            let status_raw: String = row.get(11)?;
+            let mr_status = MergeRequestStatus::parse(&status_raw).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    11,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid MR status '{status_raw}'"),
+                    )),
+                )
+            })?;
+            Ok(RepoPipelineRun {
+                run,
+                mr_number: u64::try_from(number_raw).unwrap_or(0),
+                mr_title: row.get(10)?,
+                mr_status,
+                source_branch: row.get(12)?,
+                target_branch: row.get(13)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_gate_runs_for_repo(&self, repo_id: &str) -> Result<usize, VcsError> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM gate_run g
+             INNER JOIN merge_request m ON m.id = g.mr_id
+             WHERE m.repo_id = ?1",
+            params![repo_id],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(cnt).unwrap_or(0))
+    }
+
+    pub fn count_commits_for_repo(&self, repo_id: &str) -> Result<usize, VcsError> {
+        let cnt: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM commit_obj WHERE repo_id = ?1",
+            params![repo_id],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(cnt).unwrap_or(0))
     }
 
     pub fn list_threads(&self, mr_id: &str) -> Result<Vec<ReviewThreadRecord>, VcsError> {

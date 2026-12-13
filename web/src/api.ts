@@ -94,8 +94,16 @@ export interface MergeRequestRecord {
   updatedAtMs: number;
 }
 
+export interface GateStageSummary {
+  id: string;
+  name: string;
+  status: GateStatus;
+  blocking: boolean;
+}
+
 export interface MrListItem extends MergeRequestRecord {
   gateStatus?: GateStatus | null;
+  latestGates: GateStageSummary[];
   openThreadCount: number;
   unresolvedBlockerCount: number;
 }
@@ -119,6 +127,34 @@ export interface GateRunRecord {
   tepDiff: TepDiff;
   deltaClashes: DeltaClashReport;
   createdAtMs: number;
+}
+
+export interface RepoPipelineRun extends GateRunRecord {
+  mrNumber: number;
+  mrTitle: string;
+  mrStatus: MergeRequestStatus;
+  sourceBranch: string;
+  targetBranch: string;
+}
+
+export interface MainModelMetrics {
+  headCommit: string;
+  storeyCount: number;
+  roomCount: number;
+  entityCount: number;
+  grossFloorAreaM2: number;
+  residentialAreaM2: number;
+  commonAreaM2: number;
+  efficiencyK1: number;
+  mepTotalLengthM: number;
+}
+
+export interface DiffResponse {
+  baseCommit: string;
+  headCommit: string;
+  diff: SemanticDiff;
+  tepDiff: TepDiff;
+  deltaClashes: DeltaClashReport;
 }
 
 export interface FieldChange {
@@ -285,6 +321,9 @@ export interface RepoDetailResponse {
   recentCommits: CommitRecord[];
   standards: StandardsConfig;
   openMrCount: number;
+  pipelineCount: number;
+  totalCommitCount: number;
+  mainMetrics?: MainModelMetrics | null;
 }
 
 export interface RenderMesh {
@@ -408,6 +447,28 @@ export const api = {
     }
   },
 
+  listCommits: (slug: string, refName?: string, limit = 60) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (refName && refName.trim()) {
+      qs.set('ref', refName.trim());
+    }
+    return fetchJson<CommitRecord[]>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/commits?${qs.toString()}`,
+    );
+  },
+
+  diffRefs: (slug: string, base: string, head: string) => {
+    const qs = new URLSearchParams({ base, head });
+    return fetchJson<DiffResponse>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/diff?${qs.toString()}`,
+    );
+  },
+
+  listRepoPipelines: (slug: string, limit = 50) =>
+    fetchJson<RepoPipelineRun[]>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/pipelines?limit=${limit}`,
+    ),
+
   createCommit: (slug: string, payload: { branch: string; message: string; author: string }) =>
     fetchJson<CommitRecord>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/commits`, {
       method: 'POST',
@@ -440,6 +501,11 @@ export const api = {
 
   getMr: (slug: string, num: number) =>
     fetchJson<MrDetailResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}`),
+
+  listMrPipelines: (slug: string, num: number, limit = 20) =>
+    fetchJson<GateRunRecord[]>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/pipelines?limit=${limit}`,
+    ),
 
   getMrRenderPlan: (slug: string, num: number, side: 'base' | 'head') =>
     fetchJson<RenderPlan>(

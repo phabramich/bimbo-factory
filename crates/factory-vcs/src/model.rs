@@ -232,6 +232,18 @@ pub struct GateRunRecord {
     pub created_at_ms: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoPipelineRun {
+    #[serde(flatten)]
+    pub run: GateRunRecord,
+    pub mr_number: u64,
+    pub mr_title: String,
+    pub mr_status: MergeRequestStatus,
+    pub source_branch: String,
+    pub target_branch: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReviewSource {

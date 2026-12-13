@@ -115,8 +115,16 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
         )
         .route("/factory/api/v1/repos/{slug}/diff", get(routes::diff_refs))
         .route(
+            "/factory/api/v1/repos/{slug}/pipelines",
+            get(routes::list_repo_pipelines),
+        )
+        .route(
             "/factory/api/v1/repos/{slug}/mrs",
             get(routes::list_mrs).post(routes::create_mr),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/pipelines",
+            get(routes::list_mr_pipelines),
         )
         .route(
             "/factory/api/v1/repos/{slug}/mrs/{number}",
@@ -865,5 +873,80 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn pipelines_history_endpoints_e2e() {
+        let state = FactoryState::in_memory().unwrap();
+        let app = build_factory_router(state, FactoryServerConfig::default());
+
+        let (st, _) = send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Repo detail reports pipelineCount & mainMetrics
+        let (st, repo_detail) =
+            send_json(&app, Method::GET, "/factory/api/v1/repos/jk-rechnoy", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(repo_detail["pipelineCount"].as_u64().unwrap() >= 2);
+        assert!(repo_detail["totalCommitCount"].as_u64().unwrap() >= 1);
+        assert!(
+            repo_detail["mainMetrics"]["grossFloorAreaM2"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+
+        // MR list includes latestGates stage summaries
+        let (st, mrs) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/mrs",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mrs.as_array().unwrap().len(), 2);
+        assert_eq!(mrs[0]["latestGates"].as_array().unwrap().len(), 4);
+
+        // Repo pipelines returns >= 2 runs across MR !1 (fail) & MR !2 (pass)
+        let (st, repo_pipes) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/pipelines",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let runs = repo_pipes.as_array().unwrap();
+        assert!(runs.len() >= 2);
+        assert!(runs.iter().any(|r| r["mrNumber"] == 1
+            && r["overallStatus"] == "fail"
+            && r["gates"].as_array().unwrap().len() == 4));
+        assert!(runs.iter().any(|r| r["mrNumber"] == 2
+            && r["overallStatus"] == "pass"
+            && r["gates"].as_array().unwrap().len() == 4));
+
+        // Apply all fixes on MR !1 -> MR pipelines now contains newest != fail and previous == fail
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/apply-all-fixes",
+            Some(json!({ "actor": "architect-anna" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, mr1_pipes) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/pipelines",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let mr1_runs = mr1_pipes.as_array().unwrap();
+        assert!(mr1_runs.len() >= 2);
+        assert_ne!(mr1_runs[0]["overallStatus"], "fail");
+        assert_eq!(mr1_runs[1]["overallStatus"], "fail");
     }
 }

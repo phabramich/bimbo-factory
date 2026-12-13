@@ -1,17 +1,10 @@
 import { api, type RepoSummary } from '../api';
+import { esc } from '../components/format';
 
 export interface PageContext {
   navigate: (hash: string) => void;
   toast: (msg: string, isError?: boolean) => void;
   setBreadcrumbs: (items: Array<{ label: string; href?: string }>) => void;
-}
-
-function escapeHtml(s: string): string {
-  return s
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
 }
 
 export async function renderReposPage(root: HTMLElement, ctx: PageContext): Promise<void> {
@@ -22,7 +15,7 @@ export async function renderReposPage(root: HTMLElement, ctx: PageContext): Prom
   try {
     repos = await api.listRepos();
   } catch (err) {
-    root.innerHTML = `<div class="card">Ошибка загрузки: ${escapeHtml(String(err))}</div>`;
+    root.innerHTML = `<div class="card">Ошибка загрузки: ${esc(String(err))}</div>`;
     return;
   }
 
@@ -33,7 +26,7 @@ export async function renderReposPage(root: HTMLElement, ctx: PageContext): Prom
       <div>
         <h1 class="page-title">BIM Design Factory — Объекты строительства</h1>
         <p class="page-subtitle">
-          Каждый объект — отдельный репозиторий с живыми ветками (BIMbo 3D Studio + MCP), коммитами и Merge Request гейтами.
+          Каждый объект — отдельный репозиторий с ветками, коммитами, CI/AI-пайплайнами, Merge Request и живыми пространствами в BIMbo 3D Studio + MCP.
         </p>
       </div>
       <div class="actions-row">
@@ -54,27 +47,28 @@ export async function renderReposPage(root: HTMLElement, ctx: PageContext): Prom
       <div class="card" style="grid-column: 1 / -1;">
         <h3 style="margin-top:0;">Пока нет ни одного объекта</h3>
         <p style="color:var(--text-muted);">
-          Нажмите «Загрузить демо «ЖК Речной»», чтобы развернуть 2-этажную секцию с открытыми Merge Request, 3D-коллизией, нарушениями корпоративных стандартов и AI авто-фиксами в 1 клик.
+          Нажмите «Загрузить демо «ЖК Речной»», чтобы развернуть секцию с открытыми Merge Request, CI/AI-пайплайнами, 3D-коллизией, нарушениями корпоративных стандартов и AI авто-фиксами в 1 клик.
         </p>
       </div>
     `;
   } else {
     grid.innerHTML = repos
-      .map(
-        (r) => `
+      .map((r) => {
+        const enc = encodeURIComponent(r.slug);
+        return `
       <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;gap:12px;">
         <div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <a href="#/repos/${encodeURIComponent(r.slug)}" style="font-size:17px;font-weight:700;">
-              ${escapeHtml(r.name)}
+            <a href="#/repos/${enc}" style="font-size:17px;font-weight:700;">
+              ${esc(r.name)}
             </a>
-            <span class="badge badge-muted mono">${escapeHtml(r.slug)}</span>
+            <span class="badge badge-muted mono">${esc(r.slug)}</span>
           </div>
           <p style="margin:6px 0 0;color:var(--text-muted);font-size:13px;">
-            ${escapeHtml(r.description || 'BIM-репозиторий объекта строительства')}
+            ${esc(r.description || 'BIM-репозиторий объекта строительства')}
           </p>
         </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--border);">
+        <div style="display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid var(--border);">
           <div class="actions-row" style="gap:6px;">
             <span class="badge badge-info">Веток: ${r.branchCount}</span>
             <span class="badge badge-muted">Коммитов: ${r.commitCount}</span>
@@ -82,11 +76,16 @@ export async function renderReposPage(root: HTMLElement, ctx: PageContext): Prom
               Открытых MR: ${r.openMrCount}
             </span>
           </div>
-          <a class="btn btn-sm btn-primary" href="#/repos/${encodeURIComponent(r.slug)}">Открыть</a>
+          <div class="actions-row" style="gap:6px;">
+            <a class="btn btn-sm btn-primary" href="#/repos/${enc}">Обзор</a>
+            <a class="btn btn-sm" href="#/repos/${enc}/mrs">MR (${r.openMrCount})</a>
+            <a class="btn btn-sm" href="#/repos/${enc}/pipelines">Пайплайны</a>
+            <a class="btn btn-sm" href="#/repos/${enc}/branches">Ветки (${r.branchCount})</a>
+          </div>
         </div>
       </div>
-    `,
-      )
+    `;
+      })
       .join('');
   }
 

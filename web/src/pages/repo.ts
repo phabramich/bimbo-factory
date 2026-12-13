@@ -3,168 +3,608 @@ import {
   studioUrl,
   type BranchView,
   type CommitRecord,
+  type DiffResponse,
+  type GateStatus,
   type MrListItem,
   type RepoDetailResponse,
+  type RepoPipelineRun,
   type StandardsConfig,
 } from '../api';
+import {
+  actorBadge,
+  deltaClass,
+  esc,
+  fmtDate,
+  fmtDelta,
+  gateBadge,
+  gateStatusBadge,
+  mrStatusBadge,
+  renderMiniPipelineStepper,
+} from '../components/format';
+import { createPipelineCard } from '../components/pipelineCard';
+import { renderRepoShell, type ForgeNavSection } from '../components/repoShell';
 import type { PageContext } from './repos';
 
-type RepoTab = 'mrs' | 'branches' | 'commits' | 'standards';
+export type RepoSection = ForgeNavSection;
 
-function esc(s: string): string {
-  return s
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-}
-
-function gateBadge(status?: string | null): string {
-  if (status === 'pass') return `<span class="badge badge-pass">CI/AI ✅ Pass</span>`;
-  if (status === 'warn') return `<span class="badge badge-warn">CI/AI 🟡 Warn</span>`;
-  if (status === 'fail') return `<span class="badge badge-fail">CI/AI ❌ Fail</span>`;
-  return `<span class="badge badge-muted">Не проверен</span>`;
-}
-
-function mrStatusBadge(status: string): string {
-  if (status === 'merged') return `<span class="badge badge-info">Merged</span>`;
-  if (status === 'closed') return `<span class="badge badge-muted">Closed</span>`;
-  return `<span class="badge badge-pass">Open</span>`;
-}
-
-function actorBadge(actorType: string, author: string): string {
-  const icon = actorType === 'aiAgent' ? '🤖' : actorType === 'pipeline' ? '⚙️' : '👤';
-  return `<span class="badge badge-muted">${icon} ${esc(author)}</span>`;
-}
-
-function fmtDate(ms: number): string {
-  if (!ms) return '';
-  return new Date(ms).toLocaleString('ru-RU', {
-    day: '2-digit',
-    month: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
+const SECTION_LABELS: Record<RepoSection, string> = {
+  overview: 'Обзор',
+  mrs: 'Merge Requests',
+  pipelines: 'Пайплайны',
+  branches: 'Ветки',
+  commits: 'Коммиты',
+  standards: 'Стандарты',
+};
 
 export async function renderRepoPage(
   root: HTMLElement,
   slug: string,
   ctx: PageContext,
-  initialTab: RepoTab = 'mrs',
+  section: RepoSection = 'overview',
 ): Promise<void> {
-  root.innerHTML = `<div class="card">Загрузка репозитория ${esc(slug)}…</div>`;
+  root.innerHTML = `<div class="card">Загрузка объекта ${esc(slug)}…</div>`;
 
   let detail: RepoDetailResponse;
   let mrs: MrListItem[];
+  let pipelines: RepoPipelineRun[];
   try {
-    [detail, mrs] = await Promise.all([api.getRepo(slug), api.listMrs(slug)]);
+    [detail, mrs, pipelines] = await Promise.all([
+      api.getRepo(slug),
+      api.listMrs(slug),
+      api.listRepoPipelines(slug, 50),
+    ]);
   } catch (err) {
     root.innerHTML = `<div class="card">Ошибка: ${esc(String(err))}</div>`;
     return;
   }
 
-  ctx.setBreadcrumbs([
-    { label: 'Объекты', href: '#/' },
-    { label: detail.repo.name },
-  ]);
+  const encSlug = encodeURIComponent(slug);
+  if (section === 'overview') {
+    ctx.setBreadcrumbs([
+      { label: 'Объекты', href: '#/' },
+      { label: detail.repo.name },
+    ]);
+  } else {
+    ctx.setBreadcrumbs([
+      { label: 'Объекты', href: '#/' },
+      { label: detail.repo.name, href: `#/repos/${encSlug}` },
+      { label: SECTION_LABELS[section] },
+    ]);
+  }
 
-  let activeTab: RepoTab = initialTab;
+  const { mainEl, modalEl } = renderRepoShell(root, {
+    detail,
+    activeSection: section,
+    ctx,
+  });
 
-  const renderShell = () => {
-    root.innerHTML = `
+  const openBranchModal = () => {
+    modalEl.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <h3 style="margin-top:0;">Создать ветку</h3>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <label>
+              <div style="font-size:12px;color:var(--text-muted);">Имя ветки</div>
+              <input class="input mono" id="br-name" placeholder="feat/level4-facade" />
+            </label>
+            <label>
+              <div style="font-size:12px;color:var(--text-muted);">Базовая ветка / ref</div>
+              <select class="select mono" id="br-from">
+                ${detail.branches.map((b) => `<option value="${esc(b.name)}">${esc(b.name)}</option>`).join('')}
+              </select>
+            </label>
+          </div>
+          <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
+            <button class="btn" id="m-cancel">Отмена</button>
+            <button class="btn btn-primary" id="m-ok">Создать</button>
+          </div>
+        </div>
+      </div>
+    `;
+    modalEl.querySelector('#m-cancel')?.addEventListener('click', () => (modalEl.innerHTML = ''));
+    modalEl.querySelector('#m-ok')?.addEventListener('click', async () => {
+      const name = (modalEl.querySelector<HTMLInputElement>('#br-name')?.value ?? '').trim();
+      const fromRef = modalEl.querySelector<HTMLSelectElement>('#br-from')?.value ?? 'main';
+      try {
+        await api.createBranch(slug, { name, fromRef });
+        modalEl.innerHTML = '';
+        ctx.toast(`Ветка ${name} создана`);
+        await renderRepoPage(root, slug, ctx, 'branches');
+      } catch (err) {
+        ctx.toast(String(err), true);
+      }
+    });
+  };
+
+  const openCommitModal = (branchName: string) => {
+    modalEl.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <h3 style="margin-top:0;">Закоммитить изменения ветки <span class="mono">${esc(branchName)}</span></h3>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <label>
+              <div style="font-size:12px;color:var(--text-muted);">Сообщение коммита</div>
+              <input class="input" id="cm-msg" placeholder="feat: обновил планировку этажа" />
+            </label>
+            <label>
+              <div style="font-size:12px;color:var(--text-muted);">Автор</div>
+              <input class="input" id="cm-author" value="architect" />
+            </label>
+          </div>
+          <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
+            <button class="btn" id="m-cancel">Отмена</button>
+            <button class="btn btn-emerald" id="m-ok">Закоммитить</button>
+          </div>
+        </div>
+      </div>
+    `;
+    modalEl.querySelector('#m-cancel')?.addEventListener('click', () => (modalEl.innerHTML = ''));
+    modalEl.querySelector('#m-ok')?.addEventListener('click', async () => {
+      const message = (modalEl.querySelector<HTMLInputElement>('#cm-msg')?.value ?? '').trim();
+      const author = (modalEl.querySelector<HTMLInputElement>('#cm-author')?.value ?? 'architect').trim();
+      try {
+        await api.createCommit(slug, { branch: branchName, message, author });
+        modalEl.innerHTML = '';
+        ctx.toast('Коммит создан, открытые MR обновлены');
+        await renderRepoPage(root, slug, ctx, 'branches');
+      } catch (err) {
+        ctx.toast(String(err), true);
+      }
+    });
+  };
+
+  const openMrModal = (defaultSource = '') => {
+    const featureBranches = detail.branches.filter((b) => b.name !== detail.repo.defaultBranch);
+    modalEl.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <h3 style="margin-top:0;">Открыть Merge Request</h3>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <label>
+              <div style="font-size:12px;color:var(--text-muted);">Source ветка</div>
+              <select class="select mono" id="mr-src">
+                ${featureBranches
+                  .map(
+                    (b) =>
+                      `<option value="${esc(b.name)}" ${b.name === defaultSource ? 'selected' : ''}>${esc(b.name)}</option>`,
+                  )
+                  .join('')}
+              </select>
+            </label>
+            <label>
+              <div style="font-size:12px;color:var(--text-muted);">Target ветка</div>
+              <select class="select mono" id="mr-tgt">
+                ${detail.branches
+                  .map(
+                    (b) =>
+                      `<option value="${esc(b.name)}" ${b.name === detail.repo.defaultBranch ? 'selected' : ''}>${esc(b.name)}</option>`,
+                  )
+                  .join('')}
+              </select>
+            </label>
+            <label>
+              <div style="font-size:12px;color:var(--text-muted);">Заголовок MR</div>
+              <input class="input" id="mr-title" placeholder="feat: корректировка планировок" />
+            </label>
+            <label>
+              <div style="font-size:12px;color:var(--text-muted);">Описание</div>
+              <textarea class="textarea" id="mr-desc"></textarea>
+            </label>
+          </div>
+          <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
+            <button class="btn" id="m-cancel">Отмена</button>
+            <button class="btn btn-primary" id="m-ok">Создать MR и запустить гейты</button>
+          </div>
+        </div>
+      </div>
+    `;
+    modalEl.querySelector('#m-cancel')?.addEventListener('click', () => (modalEl.innerHTML = ''));
+    modalEl.querySelector('#m-ok')?.addEventListener('click', async () => {
+      const sourceBranch = modalEl.querySelector<HTMLSelectElement>('#mr-src')?.value ?? '';
+      const targetBranch = modalEl.querySelector<HTMLSelectElement>('#mr-tgt')?.value ?? 'main';
+      const title = (modalEl.querySelector<HTMLInputElement>('#mr-title')?.value ?? '').trim();
+      const description = (modalEl.querySelector<HTMLTextAreaElement>('#mr-desc')?.value ?? '').trim();
+      try {
+        const created = await api.createMr(slug, {
+          title,
+          description,
+          sourceBranch,
+          targetBranch,
+          author: 'architect',
+        });
+        modalEl.innerHTML = '';
+        ctx.toast(`MR !${created.mr.number} создан`);
+        ctx.navigate(`#/repos/${encSlug}/mr/${created.mr.number}`);
+      } catch (err) {
+        ctx.toast(String(err), true);
+      }
+    });
+  };
+
+  // ================= SECTION: OVERVIEW =================
+  if (section === 'overview') {
+    const metrics = detail.mainMetrics;
+    const mainHeadHash = metrics?.headCommit ?? detail.branches[0]?.headCommit ?? 'main';
+    const openMrs = mrs.filter((m) => m.status === 'open');
+    const latestPipes = pipelines.slice(0, 5);
+
+    mainEl.innerHTML = `
       <div class="page-header">
         <div>
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-            <h1 class="page-title">${esc(detail.repo.name)}</h1>
-            <span class="badge badge-muted mono">${esc(detail.repo.slug)}</span>
-            <span class="badge badge-info">default: ${esc(detail.repo.defaultBranch)}</span>
-          </div>
+          <h1 class="page-title">${esc(detail.repo.name)}</h1>
           <p class="page-subtitle">${esc(detail.repo.description || 'BIM-репозиторий объекта строительства')}</p>
         </div>
         <div class="actions-row">
-          <button class="btn" id="btn-new-branch">+ Ветка</button>
-          <button class="btn btn-primary" id="btn-new-mr">+ Открыть MR</button>
+          <button class="btn" id="ov-new-branch">+ Ветка</button>
+          <button class="btn btn-primary" id="ov-new-mr">+ Открыть MR</button>
         </div>
       </div>
 
-      <div class="tabs">
-        <button class="tab-btn ${activeTab === 'mrs' ? 'active' : ''}" data-tab="mrs">
-          Merge Requests (${mrs.length})
-        </button>
-        <button class="tab-btn ${activeTab === 'branches' ? 'active' : ''}" data-tab="branches">
-          Ветки и Workspaces (${detail.branches.length})
-        </button>
-        <button class="tab-btn ${activeTab === 'commits' ? 'active' : ''}" data-tab="commits">
-          История коммитов (${detail.recentCommits.length})
-        </button>
-        <button class="tab-btn ${activeTab === 'standards' ? 'active' : ''}" data-tab="standards">
-          Корпоративные стандарты
-        </button>
+      ${
+        metrics
+          ? `<div class="kpi-grid" style="margin-bottom:14px;">
+               <div class="tep-kpi">
+                 <div class="label">Этажность (${esc(detail.repo.defaultBranch)})</div>
+                 <div class="val">${metrics.storeyCount} эт.</div>
+                 <div class="delta">${metrics.roomCount} помещений</div>
+               </div>
+               <div class="tep-kpi">
+                 <div class="label">Поэтажная (GFA)</div>
+                 <div class="val">${metrics.grossFloorAreaM2.toFixed(1)} м²</div>
+                 <div class="delta">Сети ОВ: ${metrics.mepTotalLengthM.toFixed(1)} м</div>
+               </div>
+               <div class="tep-kpi">
+                 <div class="label">Полезная жилая</div>
+                 <div class="val">${metrics.residentialAreaM2.toFixed(1)} м²</div>
+                 <div class="delta">МОП: ${metrics.commonAreaM2.toFixed(1)} м²</div>
+               </div>
+               <div class="tep-kpi">
+                 <div class="label">Коэф. выхода K1</div>
+                 <div class="val">${metrics.efficiencyK1.toFixed(3)}</div>
+                 <div class="delta">Сущностей: ${metrics.entityCount}</div>
+               </div>
+             </div>`
+          : ''
+      }
+
+      <div class="card" style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span class="badge badge-info mono">${esc(detail.repo.defaultBranch)}</span>
+          <span class="mono" style="color:var(--text-muted);">HEAD ${esc(mainHeadHash.slice(0, 8))}</span>
+          <span style="color:var(--text-muted);font-size:13px;">Артефакты актуальной утверждённой модели:</span>
+        </div>
+        <div class="actions-row" style="gap:6px;">
+          <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${mainHeadHash}/export.ifc">⬇ IFC 4.3</a>
+          <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${mainHeadHash}/export.glb">⬇ GLB</a>
+          <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${mainHeadHash}/quantities" target="_blank">📊 ТЭП JSON</a>
+        </div>
       </div>
 
-      <div id="tab-content"></div>
-      <div id="modal-root"></div>
+      <div class="overview-grid">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <h3 style="margin:0;font-size:15px;">Открытые Merge Requests (${openMrs.length})</h3>
+            <a href="#/repos/${encSlug}/mrs" style="font-size:12.5px;">Все MR (${mrs.length}) →</a>
+          </div>
+          ${
+            openMrs.length === 0
+              ? `<div style="color:var(--text-muted);font-size:13px;">Нет открытых Merge Requests.</div>`
+              : `<div style="display:flex;flex-direction:column;gap:10px;">
+                   ${openMrs
+                     .slice(0, 5)
+                     .map(
+                       (m) => `
+                     <div style="border:1px solid var(--border);border-radius:8px;padding:10px;">
+                       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+                         <div>
+                           <a href="#/repos/${encSlug}/mr/${m.number}" style="font-weight:700;">!${m.number} ${esc(m.title)}</a>
+                           <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+                             ${esc(m.sourceBranch)} → ${esc(m.targetBranch)}
+                           </div>
+                         </div>
+                         ${gateBadge(m.gateStatus)}
+                       </div>
+                       <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                         ${renderMiniPipelineStepper(m.latestGates)}
+                         <div class="actions-row" style="gap:4px;">
+                           <a class="btn btn-sm" href="#/repos/${encSlug}/mr/${m.number}">Обзор</a>
+                           <a class="btn btn-sm" href="#/repos/${encSlug}/mr/${m.number}/3d">🧊 3D</a>
+                         </div>
+                       </div>
+                     </div>
+                   `,
+                     )
+                     .join('')}
+                 </div>`
+          }
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <h3 style="margin:0;font-size:15px;">Последние пайплайны проверок</h3>
+            <a href="#/repos/${encSlug}/pipelines" style="font-size:12.5px;">Все прогоны (${pipelines.length}) →</a>
+          </div>
+          ${
+            latestPipes.length === 0
+              ? `<div style="color:var(--text-muted);font-size:13px;">Пайплайны ещё не запускались.</div>`
+              : `<div style="display:flex;flex-direction:column;gap:10px;">
+                   ${latestPipes
+                     .map(
+                       (p) => `
+                     <div style="border:1px solid var(--border);border-radius:8px;padding:10px;">
+                       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                           ${gateStatusBadge(p.overallStatus)}
+                           <a href="#/repos/${encSlug}/mr/${p.mrNumber}/pipelines" style="font-weight:700;">!${p.mrNumber}</a>
+                           <span class="mono" style="font-size:11.5px;color:var(--text-muted);">${esc(p.sourceBranch)}</span>
+                         </div>
+                         <span style="font-size:11.5px;color:var(--text-faint);">${fmtDate(p.createdAtMs)}</span>
+                       </div>
+                       <div style="margin-top:7px;">
+                         ${renderMiniPipelineStepper(p.gates)}
+                       </div>
+                     </div>
+                   `,
+                     )
+                     .join('')}
+                 </div>`
+          }
+        </div>
+      </div>
     `;
 
-    root.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
+    mainEl.querySelector('#ov-new-branch')?.addEventListener('click', openBranchModal);
+    mainEl.querySelector('#ov-new-mr')?.addEventListener('click', () => openMrModal());
+    return;
+  }
+
+  // ================= SECTION: MERGE REQUESTS =================
+  if (section === 'mrs') {
+    const hasOpen = mrs.some((m) => m.status === 'open');
+    let statusFilter: 'open' | 'merged' | 'closed' | 'all' = hasOpen ? 'open' : 'all';
+    let searchQuery = '';
+
+    mainEl.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">Merge Requests</h1>
+          <p class="page-subtitle">Ревью проектных изменений, результаты CI/AI-гейтов и обсуждения по модели.</p>
+        </div>
+        <div class="actions-row">
+          <button class="btn btn-primary" id="mr-btn-new">+ Открыть MR</button>
+        </div>
+      </div>
+
+      <div class="filter-bar">
+        <div class="actions-row" style="gap:6px;">
+          <button class="filter-chip ${(statusFilter as string) === 'open' ? 'active' : ''}" data-mr-filter="open">
+            Открытые (${mrs.filter((m) => m.status === 'open').length})
+          </button>
+          <button class="filter-chip ${(statusFilter as string) === 'merged' ? 'active' : ''}" data-mr-filter="merged">
+            Слитые (${mrs.filter((m) => m.status === 'merged').length})
+          </button>
+          <button class="filter-chip ${(statusFilter as string) === 'closed' ? 'active' : ''}" data-mr-filter="closed">
+            Закрытые (${mrs.filter((m) => m.status === 'closed').length})
+          </button>
+          <button class="filter-chip ${(statusFilter as string) === 'all' ? 'active' : ''}" data-mr-filter="all">
+            Все (${mrs.length})
+          </button>
+        </div>
+        <input class="input" id="mr-search" placeholder="Поиск по названию, ветке или автору…" style="max-width:300px;" />
+      </div>
+
+      <div id="mrs-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+    `;
+
+    const drawList = () => {
+      const listEl = mainEl.querySelector<HTMLElement>('#mrs-list')!;
+      const q = searchQuery.trim().toLowerCase();
+      const filtered = mrs.filter((m) => {
+        if (statusFilter !== 'all' && m.status !== statusFilter) return false;
+        if (!q) return true;
+        return (
+          m.title.toLowerCase().includes(q) ||
+          m.sourceBranch.toLowerCase().includes(q) ||
+          m.targetBranch.toLowerCase().includes(q) ||
+          m.author.toLowerCase().includes(q) ||
+          `!${m.number}` === q
+        );
+      });
+
+      if (filtered.length === 0) {
+        listEl.innerHTML = `<div class="card">Подходящих Merge Requests не найдено.</div>`;
+        return;
+      }
+
+      listEl.innerHTML = filtered
+        .map(
+          (m) => `
+        <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">
+          <div style="min-width:280px;flex:1;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="mono" style="color:var(--text-faint);">!${m.number}</span>
+              <a href="#/repos/${encSlug}/mr/${m.number}" style="font-size:15.5px;font-weight:700;">
+                ${esc(m.title)}
+              </a>
+              ${mrStatusBadge(m.status)}
+              ${gateBadge(m.gateStatus)}
+            </div>
+            <div style="margin-top:6px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px;color:var(--text-muted);">
+              <span class="mono badge badge-muted">${esc(m.sourceBranch)} → ${esc(m.targetBranch)}</span>
+              <span>Автор: <b>${esc(m.author)}</b></span>
+              <span>Замечаний: <b>${m.openThreadCount}</b> (блокеров: <b style="color:${m.unresolvedBlockerCount > 0 ? 'var(--red)' : 'inherit'}">${m.unresolvedBlockerCount}</b>)</span>
+            </div>
+            <div style="margin-top:8px;">
+              ${renderMiniPipelineStepper(m.latestGates)}
+            </div>
+          </div>
+          <div class="actions-row">
+            <a class="btn btn-primary btn-sm" href="#/repos/${encSlug}/mr/${m.number}">
+              Открыть MR
+            </a>
+            <a class="btn btn-sm" href="#/repos/${encSlug}/mr/${m.number}/pipelines">
+              Пайплайны
+            </a>
+            <a class="btn btn-sm" href="#/repos/${encSlug}/mr/${m.number}/3d">
+              🧊 3D Ревью
+            </a>
+          </div>
+        </div>
+      `,
+        )
+        .join('');
+    };
+
+    mainEl.querySelector('#mr-btn-new')?.addEventListener('click', () => openMrModal());
+    mainEl.querySelectorAll<HTMLButtonElement>('[data-mr-filter]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        activeTab = btn.dataset.tab as RepoTab;
-        renderShell();
+        statusFilter = btn.dataset.mrFilter as typeof statusFilter;
+        mainEl.querySelectorAll<HTMLButtonElement>('[data-mr-filter]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.mrFilter === statusFilter);
+        });
+        drawList();
+      });
+    });
+    mainEl.querySelector<HTMLInputElement>('#mr-search')?.addEventListener('input', (e) => {
+      searchQuery = (e.target as HTMLInputElement).value;
+      drawList();
+    });
+
+    drawList();
+    return;
+  }
+
+  // ================= SECTION: PIPELINES =================
+  if (section === 'pipelines') {
+    let statusFilter: 'all' | GateStatus = 'all';
+    let mrFilter = 'all';
+
+    const passCount = pipelines.filter((p) => p.overallStatus === 'pass').length;
+    const warnCount = pipelines.filter((p) => p.overallStatus === 'warn').length;
+    const failCount = pipelines.filter((p) => p.overallStatus === 'fail').length;
+    const mrChoices = Array.from(
+      new Map(pipelines.map((p) => [p.mrNumber, `!${p.mrNumber} ${p.mrTitle}`])).entries(),
+    );
+
+    mainEl.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">Пайплайны проверок (CI / AI Gates)</h1>
+          <p class="page-subtitle">
+            История всех запусков 4-этапного пайплайна (Схема → 3D BVH Коллизии → Корпоративные стандарты → AI и ТЭП) с детальными отчётами вне 3D.
+          </p>
+        </div>
+      </div>
+
+      <div class="kpi-grid" style="margin-bottom:14px;">
+        <div class="tep-kpi">
+          <div class="label">Всего запусков</div>
+          <div class="val">${pipelines.length}</div>
+        </div>
+        <div class="tep-kpi">
+          <div class="label">✅ Pass</div>
+          <div class="val" style="color:var(--emerald);">${passCount}</div>
+        </div>
+        <div class="tep-kpi">
+          <div class="label">🟡 Warn</div>
+          <div class="val" style="color:var(--amber);">${warnCount}</div>
+        </div>
+        <div class="tep-kpi">
+          <div class="label">❌ Fail</div>
+          <div class="val" style="color:var(--red);">${failCount}</div>
+        </div>
+      </div>
+
+      <div class="filter-bar">
+        <div class="actions-row" style="gap:6px;">
+          <button class="filter-chip active" data-p-status="all">Все (${pipelines.length})</button>
+          <button class="filter-chip" data-p-status="fail">❌ Fail (${failCount})</button>
+          <button class="filter-chip" data-p-status="warn">🟡 Warn (${warnCount})</button>
+          <button class="filter-chip" data-p-status="pass">✅ Pass (${passCount})</button>
+        </div>
+        <select class="select" id="p-mr-filter" style="max-width:300px;">
+          <option value="all">Все Merge Requests</option>
+          ${mrChoices.map(([num, label]) => `<option value="${num}">${esc(label)}</option>`).join('')}
+        </select>
+      </div>
+
+      <div id="pipelines-list" style="display:flex;flex-direction:column;gap:12px;"></div>
+    `;
+
+    const drawPipelines = () => {
+      const listEl = mainEl.querySelector<HTMLElement>('#pipelines-list')!;
+      listEl.innerHTML = '';
+
+      const filtered = pipelines.filter((p) => {
+        if (statusFilter !== 'all' && p.overallStatus !== statusFilter) return false;
+        if (mrFilter !== 'all' && String(p.mrNumber) !== mrFilter) return false;
+        return true;
+      });
+
+      if (filtered.length === 0) {
+        listEl.innerHTML = `<div class="card">Запусков пайплайнов по заданному фильтру пока нет.</div>`;
+        return;
+      }
+
+      const firstProblemIdx = filtered.findIndex((p) => p.overallStatus !== 'pass');
+      const expandIdx = firstProblemIdx >= 0 ? firstProblemIdx : 0;
+
+      filtered.forEach((run, idx) => {
+        const card = createPipelineCard({
+          slug,
+          run,
+          mrNumber: run.mrNumber,
+          defaultExpanded: idx === expandIdx,
+          canRerun: run.mrStatus === 'open',
+          onRerun: async (mrNum) => {
+            try {
+              await api.checkMr(slug, mrNum);
+              ctx.toast(`Пайплайн MR !${mrNum} перезапущен`);
+              await renderRepoPage(root, slug, ctx, 'pipelines');
+            } catch (err) {
+              ctx.toast(String(err), true);
+            }
+          },
+        });
+        listEl.appendChild(card);
+      });
+    };
+
+    mainEl.querySelectorAll<HTMLButtonElement>('[data-p-status]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        statusFilter = btn.dataset.pStatus as typeof statusFilter;
+        mainEl.querySelectorAll<HTMLButtonElement>('[data-p-status]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.pStatus === statusFilter);
+        });
+        drawPipelines();
       });
     });
 
-    root.querySelector('#btn-new-branch')?.addEventListener('click', () => openBranchModal());
-    root.querySelector('#btn-new-mr')?.addEventListener('click', () => openMrModal());
+    mainEl.querySelector<HTMLSelectElement>('#p-mr-filter')?.addEventListener('change', (e) => {
+      mrFilter = (e.target as HTMLSelectElement).value;
+      drawPipelines();
+    });
 
-    const content = root.querySelector<HTMLElement>('#tab-content')!;
-    if (activeTab === 'mrs') renderMrsTab(content);
-    if (activeTab === 'branches') renderBranchesTab(content);
-    if (activeTab === 'commits') renderCommitsTab(content);
-    if (activeTab === 'standards') renderStandardsTab(content);
-  };
+    drawPipelines();
+    return;
+  }
 
-  const renderMrsTab = (el: HTMLElement) => {
-    if (mrs.length === 0) {
-      el.innerHTML = `<div class="card">Merge Request-ов пока нет. Создайте ветку, внесите изменения в BIMbo Studio и откройте MR.</div>`;
-      return;
-    }
-    el.innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:10px;">
-        ${mrs
-          .map(
-            (m) => `
-          <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">
-            <div style="min-width:280px;flex:1;">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span class="mono" style="color:var(--text-faint);">!${m.number}</span>
-                <a href="#/repos/${encodeURIComponent(slug)}/mr/${m.number}" style="font-size:15.5px;font-weight:700;">
-                  ${esc(m.title)}
-                </a>
-                ${mrStatusBadge(m.status)}
-                ${gateBadge(m.gateStatus)}
-              </div>
-              <div style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--text-muted);">
-                <span class="mono badge badge-muted">${esc(m.sourceBranch)} → ${esc(m.targetBranch)}</span>
-                <span>Автор: ${esc(m.author)}</span>
-                <span>Открытых замечаний: <b>${m.openThreadCount}</b> (блокеров: <b style="color:${m.unresolvedBlockerCount > 0 ? 'var(--red)' : 'inherit'}">${m.unresolvedBlockerCount}</b>)</span>
-              </div>
-            </div>
-            <div class="actions-row">
-              <a class="btn btn-primary btn-sm" href="#/repos/${encodeURIComponent(slug)}/mr/${m.number}">
-                3D Ревью MR →
-              </a>
-            </div>
-          </div>
-        `,
-          )
-          .join('')}
+  // ================= SECTION: BRANCHES =================
+  if (section === 'branches') {
+    mainEl.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">Ветки и Live Workspaces</h1>
+          <p class="page-subtitle">
+            Каждая ветка имеет живое пространство BIMbo Engine для совместной работы в 3D Studio и по MCP.
+          </p>
+        </div>
+        <div class="actions-row">
+          <button class="btn btn-primary" id="br-btn-new">+ Ветка</button>
+        </div>
       </div>
-    `;
-  };
 
-  const renderBranchesTab = (el: HTMLElement) => {
-    el.innerHTML = `
       <div class="card" style="padding:0;overflow:hidden;">
         <table class="table">
           <thead>
@@ -229,7 +669,9 @@ export async function renderRepoPage(
       </div>
     `;
 
-    el.querySelectorAll<HTMLButtonElement>('[data-copy-ws]').forEach((btn) => {
+    mainEl.querySelector('#br-btn-new')?.addEventListener('click', openBranchModal);
+
+    mainEl.querySelectorAll<HTMLButtonElement>('[data-copy-ws]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const val = btn.dataset.copyWs ?? '';
         await navigator.clipboard.writeText(val);
@@ -237,7 +679,7 @@ export async function renderRepoPage(
       });
     });
 
-    el.querySelectorAll<HTMLButtonElement>('[data-reset-branch]').forEach((btn) => {
+    mainEl.querySelectorAll<HTMLButtonElement>('[data-reset-branch]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const bname = btn.dataset.resetBranch ?? '';
         try {
@@ -250,15 +692,15 @@ export async function renderRepoPage(
       });
     });
 
-    el.querySelectorAll<HTMLButtonElement>('[data-commit-branch]').forEach((btn) => {
+    mainEl.querySelectorAll<HTMLButtonElement>('[data-commit-branch]').forEach((btn) => {
       btn.addEventListener('click', () => openCommitModal(btn.dataset.commitBranch ?? ''));
     });
 
-    el.querySelectorAll<HTMLButtonElement>('[data-mr-branch]').forEach((btn) => {
+    mainEl.querySelectorAll<HTMLButtonElement>('[data-mr-branch]').forEach((btn) => {
       btn.addEventListener('click', () => openMrModal(btn.dataset.mrBranch ?? ''));
     });
 
-    el.querySelectorAll<HTMLButtonElement>('[data-delete-branch]').forEach((btn) => {
+    mainEl.querySelectorAll<HTMLButtonElement>('[data-delete-branch]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const bname = btn.dataset.deleteBranch ?? '';
         try {
@@ -270,11 +712,43 @@ export async function renderRepoPage(
         }
       });
     });
-  };
+    return;
+  }
 
-  const renderCommitsTab = (el: HTMLElement) => {
-    el.innerHTML = `
-      <div class="card" style="padding:0;overflow:hidden;">
+  // ================= SECTION: COMMITS =================
+  if (section === 'commits') {
+    let selectedRef = '';
+    let commits: CommitRecord[] = detail.recentCommits;
+    const diffCache = new Map<string, DiffResponse>();
+    const expandedDiffs = new Set<string>();
+
+    mainEl.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">История коммитов</h1>
+          <p class="page-subtitle">Иммутабельный DAG-граф версий модели, семантический diff и выгрузки IFC / GLB / ТЭП.</p>
+        </div>
+        <div class="actions-row">
+          <select class="select mono" id="commit-ref-filter" style="min-width:220px;">
+            <option value="">Все ветки (${detail.totalCommitCount} комм.)</option>
+            ${detail.branches
+              .map((b) => `<option value="${esc(b.name)}">ветка: ${esc(b.name)}</option>`)
+              .join('')}
+          </select>
+        </div>
+      </div>
+
+      <div class="card" style="padding:0;overflow:hidden;" id="commits-table-card"></div>
+    `;
+
+    const drawCommits = () => {
+      const wrap = mainEl.querySelector<HTMLElement>('#commits-table-card')!;
+      if (commits.length === 0) {
+        wrap.innerHTML = `<div style="padding:16px;">Коммитов не найдено.</div>`;
+        return;
+      }
+
+      wrap.innerHTML = `
         <table class="table">
           <thead>
             <tr>
@@ -283,13 +757,15 @@ export async function renderRepoPage(
               <th>Автор</th>
               <th>Родители</th>
               <th>Сущности</th>
-              <th>Экспорт</th>
+              <th>Действия / Экспорт</th>
             </tr>
           </thead>
           <tbody>
-            ${detail.recentCommits
-              .map(
-                (c: CommitRecord) => `
+            ${commits
+              .map((c) => {
+                const diffData = diffCache.get(c.hash);
+                const isOpen = expandedDiffs.has(c.hash);
+                return `
               <tr>
                 <td class="mono">
                   <div><b>${esc(c.hash.slice(0, 8))}</b></div>
@@ -310,256 +786,178 @@ export async function renderRepoPage(
                 <td>${c.entityCount}</td>
                 <td>
                   <div class="actions-row" style="gap:4px;">
-                    <a class="btn btn-sm" href="/factory/api/v1/repos/${encodeURIComponent(slug)}/commits/${c.hash}/export.ifc">IFC</a>
-                    <a class="btn btn-sm" href="/factory/api/v1/repos/${encodeURIComponent(slug)}/commits/${c.hash}/export.glb">GLB</a>
-                    <a class="btn btn-sm" href="/factory/api/v1/repos/${encodeURIComponent(slug)}/commits/${c.hash}/quantities" target="_blank">ТЭП</a>
+                    ${
+                      c.parents.length > 0
+                        ? `<button class="btn btn-sm ${isOpen ? 'btn-primary' : ''}" data-commit-diff="${esc(c.hash)}">
+                             ${isOpen ? 'Скрыть Diff' : 'Diff'}
+                           </button>`
+                        : ''
+                    }
+                    <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${c.hash}/export.ifc">IFC</a>
+                    <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${c.hash}/export.glb">GLB</a>
+                    <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${c.hash}/quantities" target="_blank">ТЭП</a>
                   </div>
                 </td>
               </tr>
-            `,
-              )
+              ${
+                isOpen && diffData
+                  ? `<tr>
+                       <td colspan="6" style="background:var(--surface-muted);padding:12px 16px;">
+                         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
+                           <div class="actions-row" style="gap:6px;">
+                             <span class="badge badge-pass">+${diffData.diff.summary.added} добавлено</span>
+                             <span class="badge badge-warn">~${diffData.diff.summary.modified} изменено</span>
+                             <span class="badge badge-fail">-${diffData.diff.summary.deleted} удалено</span>
+                           </div>
+                           <div class="mono" style="font-size:11.5px;color:var(--text-muted);">
+                             GFA: <span class="${deltaClass(diffData.tepDiff.grossFloorAreaM2.delta)}">${fmtDelta(diffData.tepDiff.grossFloorAreaM2.delta)} м²</span> ·
+                             Жилая: <span class="${deltaClass(diffData.tepDiff.residentialAreaM2.delta)}">${fmtDelta(diffData.tepDiff.residentialAreaM2.delta)} м²</span>
+                           </div>
+                         </div>
+                         <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                           ${diffData.diff.added.slice(0, 12).map((a) => `<span class="badge badge-pass">+ ${esc(a.name)}</span>`).join('')}
+                           ${diffData.diff.modified.slice(0, 12).map((m) => `<span class="badge badge-warn">~ ${esc(m.name)} (${m.fields.length} пол.)</span>`).join('')}
+                           ${diffData.diff.deleted.slice(0, 12).map((d) => `<span class="badge badge-fail">- ${esc(d.name)}</span>`).join('')}
+                         </div>
+                       </td>
+                     </tr>`
+                  : ''
+              }
+            `;
+              })
               .join('')}
           </tbody>
         </table>
-      </div>
-    `;
-  };
+      `;
 
-  const renderStandardsTab = (el: HTMLElement) => {
-    const s: StandardsConfig = detail.standards;
-    el.innerHTML = `
-      <div class="card" style="max-width:760px;">
-        <h3 style="margin-top:0;">Корпоративные стандарты проектирования (Standards-as-Code)</h3>
-        <p style="color:var(--text-muted);font-size:13px;">
+      wrap.querySelectorAll<HTMLButtonElement>('[data-commit-diff]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const hash = btn.dataset.commitDiff ?? '';
+          if (expandedDiffs.has(hash)) {
+            expandedDiffs.delete(hash);
+            drawCommits();
+            return;
+          }
+          const commit = commits.find((c) => c.hash === hash);
+          if (!commit || commit.parents.length === 0) return;
+          if (!diffCache.has(hash)) {
+            try {
+              const res = await api.diffRefs(slug, commit.parents[0], commit.hash);
+              diffCache.set(hash, res);
+            } catch (err) {
+              ctx.toast(String(err), true);
+              return;
+            }
+          }
+          expandedDiffs.add(hash);
+          drawCommits();
+        });
+      });
+    };
+
+    mainEl.querySelector<HTMLSelectElement>('#commit-ref-filter')?.addEventListener('change', async (e) => {
+      selectedRef = (e.target as HTMLSelectElement).value;
+      try {
+        commits = await api.listCommits(slug, selectedRef || undefined, 60);
+        drawCommits();
+      } catch (err) {
+        ctx.toast(String(err), true);
+      }
+    });
+
+    drawCommits();
+    return;
+  }
+
+  // ================= SECTION: STANDARDS =================
+  const s: StandardsConfig = detail.standards;
+  mainEl.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Корпоративные стандарты проектирования (Standards-as-Code)</h1>
+        <p class="page-subtitle">
           Сохранение автоматически пересчитает гейты во всех открытых Merge Request.
         </p>
-        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;">
-          <label>
-            <div style="font-size:12px;color:var(--text-muted);">Мин. высота этажа (м)</div>
-            <input class="input" type="number" step="0.05" id="std-min-h" value="${s.minStoreyHeightM}" />
-          </label>
-          <label>
-            <div style="font-size:12px;color:var(--text-muted);">Макс. высота этажа (м)</div>
-            <input class="input" type="number" step="0.05" id="std-max-h" value="${s.maxStoreyHeightM}" />
-          </label>
-          <label>
-            <div style="font-size:12px;color:var(--text-muted);">Мин. ширина коридора (м)</div>
-            <input class="input" type="number" step="0.05" id="std-corr-w" value="${s.minCorridorWidthM}" />
-          </label>
-          <label>
-            <div style="font-size:12px;color:var(--text-muted);">Макс. допустимых новых коллизий</div>
-            <input class="input" type="number" step="1" id="std-max-clashes" value="${s.maxNewClashes}" />
-          </label>
-          <label>
-            <div style="font-size:12px;color:var(--text-muted);">Мин. площадь гостиной (living, м²)</div>
-            <input class="input" type="number" step="0.5" id="std-area-living" value="${s.minAreaByFunction['living'] ?? 14}" />
-          </label>
-          <label>
-            <div style="font-size:12px;color:var(--text-muted);">Мин. площадь спальни (bedroom, м²)</div>
-            <input class="input" type="number" step="0.5" id="std-area-bedroom" value="${s.minAreaByFunction['bedroom'] ?? 9}" />
-          </label>
-          <label>
-            <div style="font-size:12px;color:var(--text-muted);">Мин. площадь кухни (kitchen, м²)</div>
-            <input class="input" type="number" step="0.5" id="std-area-kitchen" value="${s.minAreaByFunction['kitchen'] ?? 6}" />
-          </label>
-          <label>
-            <div style="font-size:12px;color:var(--text-muted);">Мин. площадь санузла (bathroom, м²)</div>
-            <input class="input" type="number" step="0.5" id="std-area-bathroom" value="${s.minAreaByFunction['bathroom'] ?? 3}" />
-          </label>
-        </div>
-        <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:14px;">
-          <label style="display:flex;align-items:center;gap:6px;">
-            <input type="checkbox" id="std-mep" ${s.requireMepConnected ? 'checked' : ''} />
-            <span>Требовать связность сетей MEP</span>
-          </label>
-          <label style="display:flex;align-items:center;gap:6px;">
-            <input type="checkbox" id="std-soft" ${s.includeSoftDiagnostics ? 'checked' : ''} />
-            <span>Включать BIMbo check_model</span>
-          </label>
-          <label style="display:flex;align-items:center;gap:6px;">
-            <input type="checkbox" id="std-soft-block" ${s.blockOnSoftDiagnostics ? 'checked' : ''} />
-            <span>Блокировать merge по мягким проверкам</span>
-          </label>
-        </div>
-        <div class="actions-row" style="margin-top:16px;">
-          <button class="btn btn-primary" id="btn-save-standards">Сохранить и перепроверить MR</button>
-        </div>
       </div>
-    `;
-
-    el.querySelector('#btn-save-standards')?.addEventListener('click', async () => {
-      const next: StandardsConfig = {
-        minStoreyHeightM: Number((el.querySelector<HTMLInputElement>('#std-min-h')?.value ?? 2.7)),
-        maxStoreyHeightM: Number((el.querySelector<HTMLInputElement>('#std-max-h')?.value ?? 4.5)),
-        minCorridorWidthM: Number((el.querySelector<HTMLInputElement>('#std-corr-w')?.value ?? 1.4)),
-        maxNewClashes: Number((el.querySelector<HTMLInputElement>('#std-max-clashes')?.value ?? 0)),
-        minAreaByFunction: {
-          ...s.minAreaByFunction,
-          living: Number((el.querySelector<HTMLInputElement>('#std-area-living')?.value ?? 14)),
-          bedroom: Number((el.querySelector<HTMLInputElement>('#std-area-bedroom')?.value ?? 9)),
-          kitchen: Number((el.querySelector<HTMLInputElement>('#std-area-kitchen')?.value ?? 6)),
-          bathroom: Number((el.querySelector<HTMLInputElement>('#std-area-bathroom')?.value ?? 3)),
-        },
-        requireMepConnected: el.querySelector<HTMLInputElement>('#std-mep')?.checked ?? true,
-        includeSoftDiagnostics: el.querySelector<HTMLInputElement>('#std-soft')?.checked ?? true,
-        blockOnSoftDiagnostics: el.querySelector<HTMLInputElement>('#std-soft-block')?.checked ?? false,
-      };
-      try {
-        await api.putStandards(slug, next);
-        ctx.toast('Стандарты сохранены, открытые MR перепроверены');
-        await renderRepoPage(root, slug, ctx, 'standards');
-      } catch (err) {
-        ctx.toast(String(err), true);
-      }
-    });
-  };
-
-  const openBranchModal = () => {
-    const mr = root.querySelector<HTMLElement>('#modal-root')!;
-    mr.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal">
-          <h3 style="margin-top:0;">Создать ветку</h3>
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            <label>
-              <div style="font-size:12px;color:var(--text-muted);">Имя ветки</div>
-              <input class="input mono" id="br-name" placeholder="feat/level4-facade" />
-            </label>
-            <label>
-              <div style="font-size:12px;color:var(--text-muted);">Базовая ветка / ref</div>
-              <select class="select mono" id="br-from">
-                ${detail.branches.map((b) => `<option value="${esc(b.name)}">${esc(b.name)}</option>`).join('')}
-              </select>
-            </label>
-          </div>
-          <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
-            <button class="btn" id="m-cancel">Отмена</button>
-            <button class="btn btn-primary" id="m-ok">Создать</button>
-          </div>
-        </div>
+    </div>
+    <div class="card" style="max-width:760px;">
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;">
+        <label>
+          <div style="font-size:12px;color:var(--text-muted);">Мин. высота этажа (м)</div>
+          <input class="input" type="number" step="0.05" id="std-min-h" value="${s.minStoreyHeightM}" />
+        </label>
+        <label>
+          <div style="font-size:12px;color:var(--text-muted);">Макс. высота этажа (м)</div>
+          <input class="input" type="number" step="0.05" id="std-max-h" value="${s.maxStoreyHeightM}" />
+        </label>
+        <label>
+          <div style="font-size:12px;color:var(--text-muted);">Мин. ширина коридора (м)</div>
+          <input class="input" type="number" step="0.05" id="std-corr-w" value="${s.minCorridorWidthM}" />
+        </label>
+        <label>
+          <div style="font-size:12px;color:var(--text-muted);">Макс. допустимых новых коллизий</div>
+          <input class="input" type="number" step="1" id="std-max-clashes" value="${s.maxNewClashes}" />
+        </label>
+        <label>
+          <div style="font-size:12px;color:var(--text-muted);">Мин. площадь гостиной (living, м²)</div>
+          <input class="input" type="number" step="0.5" id="std-area-living" value="${s.minAreaByFunction['living'] ?? 14}" />
+        </label>
+        <label>
+          <div style="font-size:12px;color:var(--text-muted);">Мин. площадь спальни (bedroom, м²)</div>
+          <input class="input" type="number" step="0.5" id="std-area-bedroom" value="${s.minAreaByFunction['bedroom'] ?? 9}" />
+        </label>
+        <label>
+          <div style="font-size:12px;color:var(--text-muted);">Мин. площадь кухни (kitchen, м²)</div>
+          <input class="input" type="number" step="0.5" id="std-area-kitchen" value="${s.minAreaByFunction['kitchen'] ?? 6}" />
+        </label>
+        <label>
+          <div style="font-size:12px;color:var(--text-muted);">Мин. площадь санузла (bathroom, м²)</div>
+          <input class="input" type="number" step="0.5" id="std-area-bathroom" value="${s.minAreaByFunction['bathroom'] ?? 3}" />
+        </label>
       </div>
-    `;
-    mr.querySelector('#m-cancel')?.addEventListener('click', () => (mr.innerHTML = ''));
-    mr.querySelector('#m-ok')?.addEventListener('click', async () => {
-      const name = (mr.querySelector<HTMLInputElement>('#br-name')?.value ?? '').trim();
-      const fromRef = mr.querySelector<HTMLSelectElement>('#br-from')?.value ?? 'main';
-      try {
-        await api.createBranch(slug, { name, fromRef });
-        mr.innerHTML = '';
-        ctx.toast(`Ветка ${name} создана`);
-        await renderRepoPage(root, slug, ctx, 'branches');
-      } catch (err) {
-        ctx.toast(String(err), true);
-      }
-    });
-  };
-
-  const openCommitModal = (branchName: string) => {
-    const mr = root.querySelector<HTMLElement>('#modal-root')!;
-    mr.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal">
-          <h3 style="margin-top:0;">Закоммитить изменения ветки <span class="mono">${esc(branchName)}</span></h3>
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            <label>
-              <div style="font-size:12px;color:var(--text-muted);">Сообщение коммита</div>
-              <input class="input" id="cm-msg" placeholder="feat: обновил планировку этажа" />
-            </label>
-            <label>
-              <div style="font-size:12px;color:var(--text-muted);">Автор</div>
-              <input class="input" id="cm-author" value="architect" />
-            </label>
-          </div>
-          <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
-            <button class="btn" id="m-cancel">Отмена</button>
-            <button class="btn btn-emerald" id="m-ok">Закоммитить</button>
-          </div>
-        </div>
+      <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:14px;">
+        <label style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="std-mep" ${s.requireMepConnected ? 'checked' : ''} />
+          <span>Требовать связность сетей MEP</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="std-soft" ${s.includeSoftDiagnostics ? 'checked' : ''} />
+          <span>Включать BIMbo check_model</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="std-soft-block" ${s.blockOnSoftDiagnostics ? 'checked' : ''} />
+          <span>Блокировать merge по мягким проверкам</span>
+        </label>
       </div>
-    `;
-    mr.querySelector('#m-cancel')?.addEventListener('click', () => (mr.innerHTML = ''));
-    mr.querySelector('#m-ok')?.addEventListener('click', async () => {
-      const message = (mr.querySelector<HTMLInputElement>('#cm-msg')?.value ?? '').trim();
-      const author = (mr.querySelector<HTMLInputElement>('#cm-author')?.value ?? 'architect').trim();
-      try {
-        await api.createCommit(slug, { branch: branchName, message, author });
-        mr.innerHTML = '';
-        ctx.toast('Коммит создан, открытые MR обновлены');
-        await renderRepoPage(root, slug, ctx, 'branches');
-      } catch (err) {
-        ctx.toast(String(err), true);
-      }
-    });
-  };
-
-  const openMrModal = (defaultSource = '') => {
-    const mr = root.querySelector<HTMLElement>('#modal-root')!;
-    const featureBranches = detail.branches.filter((b) => b.name !== detail.repo.defaultBranch);
-    mr.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal">
-          <h3 style="margin-top:0;">Открыть Merge Request</h3>
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            <label>
-              <div style="font-size:12px;color:var(--text-muted);">Source ветка</div>
-              <select class="select mono" id="mr-src">
-                ${featureBranches
-                  .map(
-                    (b) =>
-                      `<option value="${esc(b.name)}" ${b.name === defaultSource ? 'selected' : ''}>${esc(b.name)}</option>`,
-                  )
-                  .join('')}
-              </select>
-            </label>
-            <label>
-              <div style="font-size:12px;color:var(--text-muted);">Target ветка</div>
-              <select class="select mono" id="mr-tgt">
-                ${detail.branches
-                  .map(
-                    (b) =>
-                      `<option value="${esc(b.name)}" ${b.name === detail.repo.defaultBranch ? 'selected' : ''}>${esc(b.name)}</option>`,
-                  )
-                  .join('')}
-              </select>
-            </label>
-            <label>
-              <div style="font-size:12px;color:var(--text-muted);">Заголовок MR</div>
-              <input class="input" id="mr-title" placeholder="feat: корректировка планировок" />
-            </label>
-            <label>
-              <div style="font-size:12px;color:var(--text-muted);">Описание</div>
-              <textarea class="textarea" id="mr-desc"></textarea>
-            </label>
-          </div>
-          <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
-            <button class="btn" id="m-cancel">Отмена</button>
-            <button class="btn btn-primary" id="m-ok">Создать MR и запустить гейты</button>
-          </div>
-        </div>
+      <div class="actions-row" style="margin-top:16px;">
+        <button class="btn btn-primary" id="btn-save-standards">Сохранить и перепроверить MR</button>
       </div>
-    `;
-    mr.querySelector('#m-cancel')?.addEventListener('click', () => (mr.innerHTML = ''));
-    mr.querySelector('#m-ok')?.addEventListener('click', async () => {
-      const sourceBranch = mr.querySelector<HTMLSelectElement>('#mr-src')?.value ?? '';
-      const targetBranch = mr.querySelector<HTMLSelectElement>('#mr-tgt')?.value ?? 'main';
-      const title = (mr.querySelector<HTMLInputElement>('#mr-title')?.value ?? '').trim();
-      const description = (mr.querySelector<HTMLTextAreaElement>('#mr-desc')?.value ?? '').trim();
-      try {
-        const created = await api.createMr(slug, {
-          title,
-          description,
-          sourceBranch,
-          targetBranch,
-          author: 'architect',
-        });
-        mr.innerHTML = '';
-        ctx.toast(`MR !${created.mr.number} создан`);
-        ctx.navigate(`#/repos/${encodeURIComponent(slug)}/mr/${created.mr.number}`);
-      } catch (err) {
-        ctx.toast(String(err), true);
-      }
-    });
-  };
+    </div>
+  `;
 
-  renderShell();
+  mainEl.querySelector('#btn-save-standards')?.addEventListener('click', async () => {
+    const next: StandardsConfig = {
+      minStoreyHeightM: Number(mainEl.querySelector<HTMLInputElement>('#std-min-h')?.value ?? 2.7),
+      maxStoreyHeightM: Number(mainEl.querySelector<HTMLInputElement>('#std-max-h')?.value ?? 4.5),
+      minCorridorWidthM: Number(mainEl.querySelector<HTMLInputElement>('#std-corr-w')?.value ?? 1.4),
+      maxNewClashes: Number(mainEl.querySelector<HTMLInputElement>('#std-max-clashes')?.value ?? 0),
+      minAreaByFunction: {
+        ...s.minAreaByFunction,
+        living: Number(mainEl.querySelector<HTMLInputElement>('#std-area-living')?.value ?? 14),
+        bedroom: Number(mainEl.querySelector<HTMLInputElement>('#std-area-bedroom')?.value ?? 9),
+        kitchen: Number(mainEl.querySelector<HTMLInputElement>('#std-area-kitchen')?.value ?? 6),
+        bathroom: Number(mainEl.querySelector<HTMLInputElement>('#std-area-bathroom')?.value ?? 3),
+      },
+      requireMepConnected: mainEl.querySelector<HTMLInputElement>('#std-mep')?.checked ?? true,
+      includeSoftDiagnostics: mainEl.querySelector<HTMLInputElement>('#std-soft')?.checked ?? true,
+      blockOnSoftDiagnostics: mainEl.querySelector<HTMLInputElement>('#std-soft-block')?.checked ?? false,
+    };
+    try {
+      await api.putStandards(slug, next);
+      ctx.toast('Стандарты сохранены, открытые MR перепроверены');
+      await renderRepoPage(root, slug, ctx, 'standards');
+    } catch (err) {
+      ctx.toast(String(err), true);
+    }
+  });
 }
