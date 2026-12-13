@@ -234,6 +234,7 @@ fn main() -> ExitCode {
             let resolved_studio = discover_dir(
                 studio_dir,
                 &[
+                    "vendor/bimbo-core/clients/viewer/dist",
                     "../bimbo-core/clients/viewer/dist",
                     "../../bimbo-core/clients/viewer/dist",
                 ],

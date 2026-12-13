@@ -6,6 +6,7 @@ members = [
   "crates/factory-server",
   "crates/factory-cli",
 ]
+exclude = ["vendor/bimbo-core"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,11 +15,11 @@ rust-version = "1.82"
 license = "MIT"
 
 [workspace.dependencies]
-bimbo-schema = { path = "../bimbo-core/crates/bimbo-schema" }
-bimbo-engine = { path = "../bimbo-core/crates/bimbo-engine" }
-bimbo-intents = { path = "../bimbo-core/crates/bimbo-intents" }
-bimbo-render-plan = { path = "../bimbo-core/crates/bimbo-render-plan" }
-bimbo-server = { path = "../bimbo-core/crates/bimbo-server" }
+bimbo-schema = { path = "vendor/bimbo-core/crates/bimbo-schema" }
+bimbo-engine = { path = "vendor/bimbo-core/crates/bimbo-engine" }
+bimbo-intents = { path = "vendor/bimbo-core/crates/bimbo-intents" }
+bimbo-render-plan = { path = "vendor/bimbo-core/crates/bimbo-render-plan" }
+bimbo-server = { path = "vendor/bimbo-core/crates/bimbo-server" }
 
 factory-vcs = { path = "crates/factory-vcs" }
 factory-gates = { path = "crates/factory-gates" }

@@ -1,6 +1,6 @@
 # BIMbo Design Factory (`bimbo-factory`)
 
-**Фабрика проектирования для строительства поверх канонического BIM-движка [`bimbo-core`](../bimbo-core).**
+**Фабрика проектирования для строительства поверх канонического BIM-движка [`bimbo-core`](vendor/bimbo-core).**
 
 Каждый объект строительства здесь — это отдельный BIM-репозиторий со своей историей коммитов, живыми ветками, 3-way merge на уровне сущностей и автоматическими Merge Request гейтами:
 
@@ -19,16 +19,15 @@
 
 ## Быстрый старт
 
-Предполагается, что рядом с `bimbo-factory` лежит репозиторий `../bimbo-core` (с собранным `../bimbo-core/clients/viewer/dist` для встроенного режима `/studio/`).
+Репозиторий самодостаточен: актуальный снимок `bimbo-core` подключён через `git subtree` в `vendor/bimbo-core/` и не требует соседней папки `../bimbo-core`.
 
-### 1. Сборка фронтенда Factory Web UI
+### 1. Сборка веб-приложений (Factory Web UI + BIMbo 3D Studio)
 
 ```bash
-cd web
-pnpm install
-pnpm typecheck
-pnpm build
+./scripts/build-web.sh
 ```
+
+*(Либо вручную: `cd web && pnpm install && pnpm typecheck && pnpm build` и `cd vendor/bimbo-core/clients/viewer && pnpm install && pnpm build`.)*
 
 ### 2. Запуск сервера и демо «ЖК Речной — Секция 1»
 
@@ -70,7 +69,17 @@ export FACTORY_LLM_MODEL="gpt-4o-mini"
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cd web && pnpm typecheck && pnpm build
+./scripts/build-web.sh
+```
+
+### Обновление `bimbo-core` (`git subtree`)
+
+`bimbo-core` остаётся отдельным репозиторием и вендорится только для чтения в `vendor/bimbo-core/`. Для подтягивания новых коммитов из upstream запустите:
+
+```bash
+./scripts/sync-bimbo-core.sh                          # ветка feature/core-v05-38-entities (по умолчанию)
+./scripts/sync-bimbo-core.sh main                     # или другая ветка/тег
+cargo test --workspace && ./scripts/build-web.sh
 ```
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — архитектура двухуровневой модели и крейтов

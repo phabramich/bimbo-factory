@@ -1,6 +1,6 @@
 # AGENTS.md — правила работы с `bimbo-factory`
 
-Этот репозиторий развивает **BIM Design Factory** поверх [`../bimbo-core`](../bimbo-core) и использует правила журналирования и работы с PR/MR, перенесённые из `kulman-all-in-one`.
+Этот репозиторий развивает **BIM Design Factory** поверх вендоренного [`vendor/bimbo-core`](vendor/bimbo-core) (через `git subtree`, upstream — отдельный репозиторий `bimbo-core`) и использует правила журналирования и работы с PR/MR, перенесённые из `kulman-all-in-one`.
 
 ## Карта репозитория
 
@@ -12,11 +12,14 @@
 | `crates/factory-cli/` | Бинарник `bimbo-factory` (`serve` и CLI-команды работы с репозиториями, ветками и MR). |
 | `web/` | Vite + TypeScript + Three.js Z-up веб-интерфейс (3D Diff / Ghost / Clip / 3D Pins viewport, ветки, стандарты, конфликты, артефакты). |
 | `docs/` | Журналы задач (`docs/features/<slug>/journal.md`), архитектура, roadmap, стыки и долг (`docs/README.md`). |
+| `vendor/bimbo-core/` | Read-only копия `bimbo-core` через `git subtree` (Rust-крейты движка + живой редактор `clients/viewer`). |
+| `scripts/sync-bimbo-core.sh` | Обновление `vendor/bimbo-core/` из upstream через `git subtree pull --squash`. |
+| `scripts/build-web.sh` | Сборка Factory Web UI (`web/`) и BIMbo 3D Studio (`vendor/bimbo-core/clients/viewer/`). |
 | `scripts/mr-context.sh` | Дамп статуса PR/MR, незакрытых тредов и проверок (`gh` / `glab`). |
 
 ## Жёсткие архитектурные инварианты
 
-1. **Не модифицируйте `../bimbo-core` из задач этого репозитория** без явного запроса. Зависимость идёт односторонне через `Cargo.toml` и `--studio-dir`.
+1. **Не модифицируйте `vendor/bimbo-core/` (и `../bimbo-core`) из задач этого репозитория** без явного запроса. Зависимость идёт односторонне через `Cargo.toml` и `--studio-dir`; правки ядра вносятся в upstream `bimbo-core` и подтягиваются через `./scripts/sync-bimbo-core.sh`.
 2. **Не используйте текстовый diff Git для BIM-моделей.** Все сравнения, коммиты и 3-way merge выполняются по `EntityId` и SHA-256 канонического JSON (`BTreeMap`, `normalize_json`).
 3. **Изоляция маршрутов:** все API-ручки фабрики живут под `/factory/api/v1/*`, а бандл Web UI собирается в `/factory-assets/*`, чтобы не пересекаться с `/api/v1/*` и `/assets/*` из `bimbo-server` / Studio. Имена веток со слешами (`feat/...`) передаются только в JSON-теле или query-параметрах.
 4. **Проверка авто-фиксов перед публикацией:** любой `suggestedIntent` от CI или AI-ревьювера обязан пройти `compile_intent` + `apply_patch` + `validate_model` (а для коллизий — повторный `detect_clashes`), прежде чем попасть в тред.
