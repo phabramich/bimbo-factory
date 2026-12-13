@@ -1,0 +1,16 @@
+[package]
+name = "bimbo-render-plan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bimbo-schema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+earcutr.workspace = true
+
+[lints]
+workspace = true

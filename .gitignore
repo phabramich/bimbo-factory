@@ -1,0 +1,26 @@
+/target
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+.env
+.env.*
+clients/*/node_modules
+clients/*/dist
+
+# Local projects, test models and deliverables
+/examples/*
+!/examples/coordination.md
+/docs/epochs/13-lisboa.md
+*.bim.json
+*.bimbo.json
+*.intent.json
+*.ifc
+*.ifczip
+*.glb
+*.gltf
+!/examples/coordination.intent.json

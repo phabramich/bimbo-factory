@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/bimbo-schema",
+  "crates/bimbo-engine",
+  "crates/bimbo-intents",
+  "crates/bimbo-render-plan",
+  "crates/bimbo-server",
+  "crates/bimbo-mcp",
+  "crates/bimbo-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+
+[workspace.dependencies]
+bimbo-schema = { path = "crates/bimbo-schema" }
+bimbo-engine = { path = "crates/bimbo-engine" }
+bimbo-intents = { path = "crates/bimbo-intents" }
+bimbo-render-plan = { path = "crates/bimbo-render-plan" }
+bimbo-server = { path = "crates/bimbo-server" }
+bimbo-mcp = { path = "crates/bimbo-mcp" }
+
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+schemars = "0.8"
+thiserror = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+hex = "0.4"
+uuid = { version = "1", features = ["v4"] }
+earcutr = "0.4"
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "signal", "time"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+futures-util = "0.3"
+ureq = { version = "2", features = ["json"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+tokio-tungstenite = "0.26"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "warn"

@@ -1,0 +1,32 @@
+[package]
+name = "bimbo-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bimbo"
+path = "src/main.rs"
+
+[dependencies]
+bimbo-schema.workspace = true
+bimbo-engine.workspace = true
+bimbo-intents.workspace = true
+bimbo-render-plan.workspace = true
+bimbo-server.workspace = true
+bimbo-mcp.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio-tungstenite.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

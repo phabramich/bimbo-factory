@@ -1,0 +1,3108 @@
+{
+  "type": "batch",
+  "items": [
+    {
+      "intent": {
+        "type": "updateSite",
+        "name": "Northlight Yard",
+        "boundary": {
+          "kind": "polygon",
+          "outer": [
+            [-2, -2],
+            [15.2, -2],
+            [15.2, 10.4],
+            [-2, 10.4]
+          ]
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createBuilding",
+        "id": "bldg:studio",
+        "name": "Northlight Studio",
+        "kind": "commercial"
+      }
+    },
+    {
+      "intent": {
+        "type": "createStorey",
+        "id": "storey:ground",
+        "name": "Ground floor",
+        "buildingId": "bldg:studio",
+        "kind": "ground",
+        "elevation": 0,
+        "height": 3.85
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:plaster",
+        "name": "Warm ivory",
+        "category": "gypsum",
+        "color": "#F2EDDF"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:shell",
+        "name": "Sand brick",
+        "category": "brick",
+        "color": "#DBBC9B"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:floor",
+        "name": "Honed concrete",
+        "category": "concrete",
+        "color": "#BCBDB7"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:glass",
+        "name": "Low iron glass",
+        "category": "glass",
+        "color": "#86C7DE",
+        "opacity": 0.17
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:steel",
+        "name": "Blackened steel",
+        "category": "steel",
+        "color": "#384953"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:wood",
+        "name": "Glulam",
+        "category": "timber",
+        "color": "#B27141"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:ash",
+        "name": "Pale ash",
+        "category": "timber",
+        "color": "#EDC38B"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:sage",
+        "name": "Sage upholstery",
+        "category": "finish",
+        "color": "#458C7E"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:clay",
+        "name": "Burnt orange",
+        "category": "finish",
+        "color": "#DA6D47"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:leaf",
+        "name": "Foliage",
+        "category": "other",
+        "color": "#52865D"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMaterial",
+        "id": "mat:metal",
+        "name": "Satin zinc",
+        "category": "steel",
+        "color": "#93A7AC"
+      }
+    },
+    {
+      "intent": {
+        "type": "createAssemblyType",
+        "id": "asm:outside",
+        "name": "Brick return 240",
+        "usage": "wall",
+        "layers": [
+          {
+            "materialId": "mat:shell",
+            "thickness": 0.24,
+            "role": "structure"
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "createAssemblyType",
+        "id": "asm:partition",
+        "name": "Plaster partition 140",
+        "usage": "wall",
+        "layers": [
+          {
+            "materialId": "mat:plaster",
+            "thickness": 0.14,
+            "role": "finish"
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "createAssemblyType",
+        "id": "asm:slab",
+        "name": "Ground plate 270",
+        "usage": "slab",
+        "layers": [
+          {
+            "materialId": "mat:floor",
+            "thickness": 0.27,
+            "role": "structure"
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "createSlab",
+        "id": "slab:ground",
+        "name": "Polished floor",
+        "storeyId": "storey:ground",
+        "typeId": "asm:slab",
+        "kind": "floor",
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [-0.2, -0.2],
+            [13.4, -0.2],
+            [13.4, 8.6],
+            [-0.2, 8.6]
+          ]
+        },
+        "structural": true
+      }
+    },
+    {
+      "intent": {
+        "type": "createProfileType",
+        "id": "prof:post",
+        "name": "Square column 160",
+        "usage": "structural",
+        "profile": {
+          "kind": "rect",
+          "width": 0.16,
+          "height": 0.16
+        },
+        "materialId": "mat:steel"
+      }
+    },
+    {
+      "intent": {
+        "type": "createProfileType",
+        "id": "prof:beam",
+        "name": "Glulam 160 × 300",
+        "usage": "structural",
+        "profile": {
+          "kind": "rect",
+          "width": 0.16,
+          "height": 0.3
+        },
+        "materialId": "mat:wood"
+      }
+    },
+    {
+      "intent": {
+        "type": "createGridAxis",
+        "id": "grid:A",
+        "name": "A",
+        "buildingId": "bldg:studio",
+        "start": [0.35, -0.85],
+        "end": [0.35, 9.25]
+      }
+    },
+    {
+      "intent": {
+        "type": "createColumn",
+        "id": "col:A1",
+        "name": "Steel post A1",
+        "storeyId": "storey:ground",
+        "typeId": "prof:post",
+        "base": [0.35, 0.35],
+        "height": 3.55
+      }
+    },
+    {
+      "intent": {
+        "type": "createColumn",
+        "id": "col:A2",
+        "name": "Steel post A2",
+        "storeyId": "storey:ground",
+        "typeId": "prof:post",
+        "base": [0.35, 8.05],
+        "height": 3.55
+      }
+    },
+    {
+      "intent": {
+        "type": "createMember",
+        "id": "mem:A",
+        "name": "Exposed beam A",
+        "storeyId": "storey:ground",
+        "typeId": "prof:beam",
+        "role": "beam",
+        "curve": {
+          "kind": "line",
+          "start": [0.35, 0.27, 3.7],
+          "end": [0.35, 8.13, 3.7]
+        },
+        "justify": "center"
+      }
+    },
+    {
+      "intent": {
+        "type": "createGridAxis",
+        "id": "grid:B",
+        "name": "B",
+        "buildingId": "bldg:studio",
+        "start": [4.5, -0.85],
+        "end": [4.5, 9.25]
+      }
+    },
+    {
+      "intent": {
+        "type": "createColumn",
+        "id": "col:B1",
+        "name": "Steel post B1",
+        "storeyId": "storey:ground",
+        "typeId": "prof:post",
+        "base": [4.5, 0.35],
+        "height": 3.55
+      }
+    },
+    {
+      "intent": {
+        "type": "createColumn",
+        "id": "col:B2",
+        "name": "Steel post B2",
+        "storeyId": "storey:ground",
+        "typeId": "prof:post",
+        "base": [4.5, 8.05],
+        "height": 3.55
+      }
+    },
+    {
+      "intent": {
+        "type": "createMember",
+        "id": "mem:B",
+        "name": "Exposed beam B",
+        "storeyId": "storey:ground",
+        "typeId": "prof:beam",
+        "role": "beam",
+        "curve": {
+          "kind": "line",
+          "start": [4.5, 0.27, 3.7],
+          "end": [4.5, 8.13, 3.7]
+        },
+        "justify": "center"
+      }
+    },
+    {
+      "intent": {
+        "type": "createGridAxis",
+        "id": "grid:C",
+        "name": "C",
+        "buildingId": "bldg:studio",
+        "start": [8.7, -0.85],
+        "end": [8.7, 9.25]
+      }
+    },
+    {
+      "intent": {
+        "type": "createColumn",
+        "id": "col:C1",
+        "name": "Steel post C1",
+        "storeyId": "storey:ground",
+        "typeId": "prof:post",
+        "base": [8.7, 0.35],
+        "height": 3.55
+      }
+    },
+    {
+      "intent": {
+        "type": "createColumn",
+        "id": "col:C2",
+        "name": "Steel post C2",
+        "storeyId": "storey:ground",
+        "typeId": "prof:post",
+        "base": [8.7, 8.05],
+        "height": 3.55
+      }
+    },
+    {
+      "intent": {
+        "type": "createMember",
+        "id": "mem:C",
+        "name": "Exposed beam C",
+        "storeyId": "storey:ground",
+        "typeId": "prof:beam",
+        "role": "beam",
+        "curve": {
+          "kind": "line",
+          "start": [8.7, 0.27, 3.7],
+          "end": [8.7, 8.13, 3.7]
+        },
+        "justify": "center"
+      }
+    },
+    {
+      "intent": {
+        "type": "createGridAxis",
+        "id": "grid:D",
+        "name": "D",
+        "buildingId": "bldg:studio",
+        "start": [12.85, -0.85],
+        "end": [12.85, 9.25]
+      }
+    },
+    {
+      "intent": {
+        "type": "createColumn",
+        "id": "col:D1",
+        "name": "Steel post D1",
+        "storeyId": "storey:ground",
+        "typeId": "prof:post",
+        "base": [12.85, 0.35],
+        "height": 3.55
+      }
+    },
+    {
+      "intent": {
+        "type": "createColumn",
+        "id": "col:D2",
+        "name": "Steel post D2",
+        "storeyId": "storey:ground",
+        "typeId": "prof:post",
+        "base": [12.85, 8.05],
+        "height": 3.55
+      }
+    },
+    {
+      "intent": {
+        "type": "createMember",
+        "id": "mem:D",
+        "name": "Exposed beam D",
+        "storeyId": "storey:ground",
+        "typeId": "prof:beam",
+        "role": "beam",
+        "curve": {
+          "kind": "line",
+          "start": [12.85, 0.27, 3.7],
+          "end": [12.85, 8.13, 3.7]
+        },
+        "justify": "center"
+      }
+    },
+    {
+      "intent": {
+        "type": "createGridAxis",
+        "id": "grid:1",
+        "name": "1",
+        "buildingId": "bldg:studio",
+        "start": [-0.85, 0.35],
+        "end": [14.05, 0.35]
+      }
+    },
+    {
+      "intent": {
+        "type": "createGridAxis",
+        "id": "grid:2",
+        "name": "2",
+        "buildingId": "bldg:studio",
+        "start": [-0.85, 8.05],
+        "end": [14.05, 8.05]
+      }
+    },
+    {
+      "intent": {
+        "type": "createWall",
+        "id": "wall:south",
+        "name": "Studio frontage",
+        "storeyId": "storey:ground",
+        "typeId": "asm:outside",
+        "start": [0, 0],
+        "end": [13.2, 0],
+        "height": 3.85
+      }
+    },
+    {
+      "intent": {
+        "type": "createWall",
+        "id": "wall:east",
+        "name": "Garden frontage",
+        "storeyId": "storey:ground",
+        "typeId": "asm:outside",
+        "start": [13.2, 0],
+        "end": [13.2, 8.4],
+        "height": 3.85
+      }
+    },
+    {
+      "intent": {
+        "type": "createWall",
+        "id": "wall:north",
+        "name": "North elevation",
+        "storeyId": "storey:ground",
+        "typeId": "asm:outside",
+        "start": [0, 8.4],
+        "end": [13.2, 8.4],
+        "height": 3.85
+      }
+    },
+    {
+      "intent": {
+        "type": "createWall",
+        "id": "wall:west",
+        "name": "West elevation",
+        "storeyId": "storey:ground",
+        "typeId": "asm:outside",
+        "start": [0, 0],
+        "end": [0, 8.4],
+        "height": 3.85
+      }
+    },
+    {
+      "intent": {
+        "type": "createWall",
+        "id": "wall:spine",
+        "name": "Internal screen",
+        "storeyId": "storey:ground",
+        "typeId": "asm:partition",
+        "start": [0.12, 5.4],
+        "end": [13.08, 5.4],
+        "height": 2.48
+      }
+    },
+    {
+      "intent": {
+        "type": "createWall",
+        "id": "wall:wet",
+        "name": "Services and kitchenette",
+        "storeyId": "storey:ground",
+        "typeId": "asm:partition",
+        "start": [2.6, 5.47],
+        "end": [2.6, 8.28],
+        "height": 2.48
+      }
+    },
+    {
+      "intent": {
+        "type": "createWall",
+        "id": "wall:meeting",
+        "name": "Meeting room west",
+        "storeyId": "storey:ground",
+        "typeId": "asm:partition",
+        "start": [5.8, 5.47],
+        "end": [5.8, 8.28],
+        "height": 2.48
+      }
+    },
+    {
+      "intent": {
+        "type": "createWall",
+        "id": "wall:library",
+        "name": "Meeting room east",
+        "storeyId": "storey:ground",
+        "typeId": "asm:partition",
+        "start": [10.2, 5.47],
+        "end": [10.2, 8.28],
+        "height": 2.48
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpeningType",
+        "id": "otype:view",
+        "name": "Tall fixed light",
+        "kind": "window",
+        "operation": "fixed",
+        "defaultWidth": 1.72,
+        "defaultHeight": 3.12,
+        "defaultSill": 0.15,
+        "frameMaterialId": "mat:steel",
+        "panelMaterialId": "mat:glass"
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpeningType",
+        "id": "otype:inside",
+        "name": "Interior sidelight",
+        "kind": "window",
+        "operation": "fixed",
+        "defaultWidth": 1.42,
+        "defaultHeight": 1.86,
+        "defaultSill": 0.34,
+        "frameMaterialId": "mat:steel",
+        "panelMaterialId": "mat:glass"
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpeningType",
+        "id": "otype:door",
+        "name": "Ash leaf",
+        "kind": "door",
+        "operation": "singleSwing",
+        "defaultWidth": 0.94,
+        "defaultHeight": 2.2,
+        "defaultSill": 0,
+        "frameMaterialId": "mat:steel",
+        "panelMaterialId": "mat:ash"
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpeningType",
+        "id": "otype:entry",
+        "name": "Glazed entrance",
+        "kind": "door",
+        "operation": "doubleSwing",
+        "defaultWidth": 1.58,
+        "defaultHeight": 2.65,
+        "defaultSill": 0,
+        "frameMaterialId": "mat:steel",
+        "panelMaterialId": "mat:glass"
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:S0",
+        "name": "South light 1",
+        "wallId": "wall:south",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 0.55,
+        "width": 1.72,
+        "height": 3.12,
+        "sillHeight": 0.15
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:S1",
+        "name": "South light 2",
+        "wallId": "wall:south",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 2.38,
+        "width": 1.72,
+        "height": 3.12,
+        "sillHeight": 0.15
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:S2",
+        "name": "South light 3",
+        "wallId": "wall:south",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 4.76,
+        "width": 1.72,
+        "height": 3.12,
+        "sillHeight": 0.15
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:S3",
+        "name": "South light 4",
+        "wallId": "wall:south",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 9,
+        "width": 1.72,
+        "height": 3.12,
+        "sillHeight": 0.15
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:S4",
+        "name": "South light 5",
+        "wallId": "wall:south",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 10.83,
+        "width": 1.72,
+        "height": 3.12,
+        "sillHeight": 0.15
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:entrance",
+        "name": "Studio entrance",
+        "wallId": "wall:south",
+        "kind": "door",
+        "typeId": "otype:entry",
+        "offsetAlongAxis": 6.73,
+        "width": 1.58,
+        "height": 2.65,
+        "sillHeight": 0
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:E0",
+        "name": "Garden light 1",
+        "wallId": "wall:east",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 0.56,
+        "width": 1.47,
+        "height": 3.12,
+        "sillHeight": 0.15
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:E1",
+        "name": "Garden light 2",
+        "wallId": "wall:east",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 2.18,
+        "width": 1.47,
+        "height": 3.12,
+        "sillHeight": 0.15
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:E2",
+        "name": "Garden light 3",
+        "wallId": "wall:east",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 3.8,
+        "width": 1.47,
+        "height": 3.12,
+        "sillHeight": 0.15
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:E3",
+        "name": "Garden light 4",
+        "wallId": "wall:east",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 5.71,
+        "width": 2.12,
+        "height": 3.12,
+        "sillHeight": 0.15
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:N0",
+        "name": "North light 1",
+        "wallId": "wall:north",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 3.1,
+        "width": 2.2,
+        "height": 2.1,
+        "sillHeight": 1.14
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:N1",
+        "name": "North light 2",
+        "wallId": "wall:north",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 6.12,
+        "width": 1.68,
+        "height": 2.1,
+        "sillHeight": 1.14
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:N2",
+        "name": "North light 3",
+        "wallId": "wall:north",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 7.99,
+        "width": 1.68,
+        "height": 2.1,
+        "sillHeight": 1.14
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:N3",
+        "name": "North light 4",
+        "wallId": "wall:north",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 10.6,
+        "width": 1.68,
+        "height": 2.1,
+        "sillHeight": 1.14
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:W0",
+        "name": "West light 1",
+        "wallId": "wall:west",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 0.72,
+        "width": 1.8,
+        "height": 2.1,
+        "sillHeight": 1.14
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:W1",
+        "name": "West light 2",
+        "wallId": "wall:west",
+        "kind": "window",
+        "typeId": "otype:view",
+        "offsetAlongAxis": 2.8,
+        "width": 1.8,
+        "height": 2.1,
+        "sillHeight": 1.14
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:plant",
+        "name": "Plant room door",
+        "wallId": "wall:spine",
+        "kind": "door",
+        "typeId": "otype:door",
+        "offsetAlongAxis": 0.56,
+        "width": 0.94,
+        "height": 2.2,
+        "sillHeight": 0
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:pantry",
+        "name": "Kitchenette door",
+        "wallId": "wall:spine",
+        "kind": "door",
+        "typeId": "otype:door",
+        "offsetAlongAxis": 2.92,
+        "width": 0.94,
+        "height": 2.2,
+        "sillHeight": 0
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:meeting",
+        "name": "Meeting room door",
+        "wallId": "wall:spine",
+        "kind": "door",
+        "typeId": "otype:door",
+        "offsetAlongAxis": 6,
+        "width": 0.94,
+        "height": 2.2,
+        "sillHeight": 0
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:library",
+        "name": "Library door",
+        "wallId": "wall:spine",
+        "kind": "door",
+        "typeId": "otype:door",
+        "offsetAlongAxis": 10.36,
+        "width": 0.94,
+        "height": 2.2,
+        "sillHeight": 0
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:screen1",
+        "name": "Glazed screen 1",
+        "wallId": "wall:spine",
+        "kind": "window",
+        "typeId": "otype:inside",
+        "offsetAlongAxis": 4.02,
+        "width": 1.34,
+        "height": 1.86,
+        "sillHeight": 0.34
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:screen2",
+        "name": "Glazed screen 2",
+        "wallId": "wall:spine",
+        "kind": "window",
+        "typeId": "otype:inside",
+        "offsetAlongAxis": 7.12,
+        "width": 2.62,
+        "height": 1.86,
+        "sillHeight": 0.34
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:screen3",
+        "name": "Glazed screen 3",
+        "wallId": "wall:spine",
+        "kind": "window",
+        "typeId": "otype:inside",
+        "offsetAlongAxis": 11.46,
+        "width": 1.26,
+        "height": 1.86,
+        "sillHeight": 0.34
+      }
+    },
+    {
+      "intent": {
+        "type": "createOpening",
+        "id": "open:services",
+        "name": "Service chase",
+        "wallId": "wall:wet",
+        "kind": "void",
+        "offsetAlongAxis": 1.86,
+        "width": 0.7,
+        "height": 0.46,
+        "sillHeight": 0.2
+      }
+    },
+    {
+      "intent": {
+        "type": "createSpace",
+        "id": "space:studio",
+        "name": "Design studio",
+        "storeyId": "storey:ground",
+        "number": "101",
+        "function": "office",
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [0.12, 0.12],
+            [13.08, 0.12],
+            [13.08, 5.33],
+            [0.12, 5.33]
+          ]
+        },
+        "height": 3.55
+      }
+    },
+    {
+      "intent": {
+        "type": "createSpace",
+        "id": "space:plant",
+        "name": "Plant room",
+        "storeyId": "storey:ground",
+        "number": "102",
+        "function": "technical",
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [0.12, 5.47],
+            [2.53, 5.47],
+            [2.53, 8.28],
+            [0.12, 8.28]
+          ]
+        },
+        "height": 2.48
+      }
+    },
+    {
+      "intent": {
+        "type": "createSpace",
+        "id": "space:pantry",
+        "name": "Kitchenette",
+        "storeyId": "storey:ground",
+        "number": "103",
+        "function": "kitchen",
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [2.67, 5.47],
+            [5.73, 5.47],
+            [5.73, 8.28],
+            [2.67, 8.28]
+          ]
+        },
+        "height": 2.48
+      }
+    },
+    {
+      "intent": {
+        "type": "createSpace",
+        "id": "space:meeting",
+        "name": "Review room",
+        "storeyId": "storey:ground",
+        "number": "104",
+        "function": "office",
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [5.87, 5.47],
+            [10.13, 5.47],
+            [10.13, 8.28],
+            [5.87, 8.28]
+          ]
+        },
+        "height": 2.48
+      }
+    },
+    {
+      "intent": {
+        "type": "createSpace",
+        "id": "space:library",
+        "name": "Materials library",
+        "storeyId": "storey:ground",
+        "number": "105",
+        "function": "storage",
+        "geometry": {
+          "kind": "polygon",
+          "outer": [
+            [10.27, 5.47],
+            [13.08, 5.47],
+            [13.08, 8.28],
+            [10.27, 8.28]
+          ]
+        },
+        "height": 2.48
+      }
+    },
+    {
+      "intent": {
+        "type": "createZone",
+        "id": "zone:work",
+        "name": "Design team",
+        "buildingId": "bldg:studio",
+        "kind": "tenancy",
+        "unitCode": "T1",
+        "color": "#3D9D94",
+        "spaceIds": [
+          "space:studio",
+          "space:meeting",
+          "space:library"
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "createZone",
+        "id": "zone:support",
+        "name": "Shared support",
+        "buildingId": "bldg:studio",
+        "kind": "commonArea",
+        "unitCode": "C1",
+        "color": "#C88954",
+        "spaceIds": [
+          "space:plant",
+          "space:pantry"
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "createZone",
+        "id": "zone:air",
+        "name": "Comfort zone",
+        "buildingId": "bldg:studio",
+        "kind": "hvacZone",
+        "unitCode": "AHU-1",
+        "color": "#519BD4",
+        "spaceIds": [
+          "space:studio",
+          "space:meeting",
+          "space:library",
+          "space:pantry"
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:desk",
+        "name": "Ash drafting bench",
+        "category": "furniture",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-1.3, -0.6, 0.69],
+              "max": [1.3, 0.6, 0.75],
+              "materialId": "mat:ash"
+            },
+            {
+              "kind": "box",
+              "min": [-1.1, -0.53, 0],
+              "max": [-1.03, 0.53, 0.69],
+              "materialId": "mat:ash"
+            },
+            {
+              "kind": "box",
+              "min": [1.03, -0.53, 0],
+              "max": [1.1, 0.53, 0.69],
+              "materialId": "mat:ash"
+            },
+            {
+              "kind": "box",
+              "min": [-1.02, -0.05, 0.75],
+              "max": [1.02, 0.05, 0.97],
+              "materialId": "mat:ash"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:seat",
+        "name": "Sage chair",
+        "category": "furniture",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.23, -0.22, 0.41],
+              "max": [0.23, 0.22, 0.46],
+              "materialId": "mat:sage"
+            },
+            {
+              "kind": "box",
+              "min": [-0.23, -0.22, 0.46],
+              "max": [0.23, -0.18, 0.83],
+              "materialId": "mat:sage"
+            },
+            {
+              "kind": "cylinder",
+              "base": [-0.185, -0.17, 0],
+              "radius": 0.023,
+              "height": 0.41,
+              "axis": [0, 0, 1],
+              "materialId": "mat:sage"
+            },
+            {
+              "kind": "cylinder",
+              "base": [-0.185, 0.17, 0],
+              "radius": 0.023,
+              "height": 0.41,
+              "axis": [0, 0, 1],
+              "materialId": "mat:sage"
+            },
+            {
+              "kind": "cylinder",
+              "base": [0.185, -0.17, 0],
+              "radius": 0.023,
+              "height": 0.41,
+              "axis": [0, 0, 1],
+              "materialId": "mat:sage"
+            },
+            {
+              "kind": "cylinder",
+              "base": [0.185, 0.17, 0],
+              "radius": 0.023,
+              "height": 0.41,
+              "axis": [0, 0, 1],
+              "materialId": "mat:sage"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:deskA",
+        "name": "Bench A",
+        "storeyId": "storey:ground",
+        "typeId": "fam:desk",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [2.52, 2.52, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:seatAS1",
+        "name": "Chair AS1",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [1.88, 1.57, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:seatAS2",
+        "name": "Chair AS2",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [3.16, 1.57, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:seatAN1",
+        "name": "Chair AN1",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [1.88, 3.47, 0],
+            "rotation": [0, 0, 1, 0]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:seatAN2",
+        "name": "Chair AN2",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [3.16, 3.47, 0],
+            "rotation": [0, 0, 1, 0]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:deskB",
+        "name": "Bench B",
+        "storeyId": "storey:ground",
+        "typeId": "fam:desk",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [5.76, 2.52, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:seatBS1",
+        "name": "Chair BS1",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [5.12, 1.57, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:seatBS2",
+        "name": "Chair BS2",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [6.4, 1.57, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:seatBN1",
+        "name": "Chair BN1",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [5.12, 3.47, 0],
+            "rotation": [0, 0, 1, 0]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:seatBN2",
+        "name": "Chair BN2",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [6.4, 3.47, 0],
+            "rotation": [0, 0, 1, 0]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:review",
+        "name": "Round review table",
+        "category": "furniture",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "cylinder",
+              "base": [0, 0, 0],
+              "radius": 0.26,
+              "height": 0.7,
+              "axis": [0, 0, 1],
+              "materialId": "mat:ash"
+            },
+            {
+              "kind": "cylinder",
+              "base": [0, 0, 0.7],
+              "radius": 0.66,
+              "height": 0.05,
+              "axis": [0, 0, 1],
+              "materialId": "mat:ash"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:table",
+        "name": "Sample table",
+        "storeyId": "storey:ground",
+        "typeId": "fam:review",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [8.32, 6.85, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:meeting1",
+        "name": "Guest 1",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [8.32, 5.86, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        },
+        "materialOverrideId": "mat:clay"
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:meeting2",
+        "name": "Guest 2",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [9.31, 6.85, 0],
+            "rotation": [0, 0, 0.70710678, 0.70710678]
+          }
+        },
+        "materialOverrideId": "mat:clay"
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:meeting3",
+        "name": "Guest 3",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [8.32, 7.84, 0],
+            "rotation": [0, 0, 1, 0]
+          }
+        },
+        "materialOverrideId": "mat:clay"
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:meeting4",
+        "name": "Guest 4",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [7.33, 6.85, 0],
+            "rotation": [0, 0, -0.70710678, 0.70710678]
+          }
+        },
+        "materialOverrideId": "mat:clay"
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:rack",
+        "name": "Sample rack",
+        "category": "casework",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.97, -0.19, 0],
+              "max": [-0.93, 0.19, 2.08],
+              "materialId": "mat:wood"
+            },
+            {
+              "kind": "box",
+              "min": [0.93, -0.19, 0],
+              "max": [0.97, 0.19, 2.08],
+              "materialId": "mat:wood"
+            },
+            {
+              "kind": "box",
+              "min": [-0.02, -0.19, 0],
+              "max": [0.02, 0.19, 2.08],
+              "materialId": "mat:wood"
+            },
+            {
+              "kind": "box",
+              "min": [-0.93, -0.19, 0.04],
+              "max": [0.93, 0.19, 0.08],
+              "materialId": "mat:wood"
+            },
+            {
+              "kind": "box",
+              "min": [-0.93, -0.19, 0.44],
+              "max": [0.93, 0.19, 0.48],
+              "materialId": "mat:wood"
+            },
+            {
+              "kind": "box",
+              "min": [-0.93, -0.19, 0.84],
+              "max": [0.93, 0.19, 0.88],
+              "materialId": "mat:wood"
+            },
+            {
+              "kind": "box",
+              "min": [-0.93, -0.19, 1.24],
+              "max": [0.93, 0.19, 1.28],
+              "materialId": "mat:wood"
+            },
+            {
+              "kind": "box",
+              "min": [-0.93, -0.19, 1.64],
+              "max": [0.93, 0.19, 1.68],
+              "materialId": "mat:wood"
+            },
+            {
+              "kind": "box",
+              "min": [-0.93, -0.19, 2.04],
+              "max": [0.93, 0.19, 2.08],
+              "materialId": "mat:wood"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:library1",
+        "name": "Material drawers",
+        "storeyId": "storey:ground",
+        "typeId": "fam:rack",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [10.1, 6.92, 0],
+            "rotation": [0, 0, -0.70710678, 0.70710678]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:library2",
+        "name": "Sample collection",
+        "storeyId": "storey:ground",
+        "typeId": "fam:rack",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [11.92, 7.65, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:sofa",
+        "name": "Modular sofa",
+        "category": "furniture",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-1.16, -0.43, 0.09],
+              "max": [1.16, 0.43, 0.33],
+              "materialId": "mat:clay"
+            },
+            {
+              "kind": "box",
+              "min": [-1.16, -0.43, 0.33],
+              "max": [1.16, -0.24, 0.82],
+              "materialId": "mat:clay"
+            },
+            {
+              "kind": "box",
+              "min": [-1.16, -0.24, 0.33],
+              "max": [-1.02, 0.43, 0.64],
+              "materialId": "mat:clay"
+            },
+            {
+              "kind": "box",
+              "min": [1.02, -0.24, 0.33],
+              "max": [1.16, 0.43, 0.64],
+              "materialId": "mat:clay"
+            },
+            {
+              "kind": "box",
+              "min": [-1, -0.23, 0.33],
+              "max": [-0.35, 0.41, 0.46],
+              "materialId": "mat:clay"
+            },
+            {
+              "kind": "box",
+              "min": [-0.33, -0.23, 0.33],
+              "max": [0.32, 0.41, 0.46],
+              "materialId": "mat:clay"
+            },
+            {
+              "kind": "box",
+              "min": [0.34, -0.23, 0.33],
+              "max": [0.99, 0.41, 0.46],
+              "materialId": "mat:clay"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:lounge",
+        "name": "Garden sofa",
+        "storeyId": "storey:ground",
+        "typeId": "fam:sofa",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [11.92, 2.72, 0],
+            "rotation": [0, 0, 0.70710678, 0.70710678]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:coffee",
+        "name": "Low oak table",
+        "category": "furniture",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "cylinder",
+              "base": [0, 0, 0],
+              "radius": 0.23,
+              "height": 0.34,
+              "axis": [0, 0, 1],
+              "materialId": "mat:wood"
+            },
+            {
+              "kind": "cylinder",
+              "base": [0, 0, 0.34],
+              "radius": 0.52,
+              "height": 0.06,
+              "axis": [0, 0, 1],
+              "materialId": "mat:wood"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:coffee",
+        "name": "Coffee table",
+        "storeyId": "storey:ground",
+        "typeId": "fam:coffee",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [10.48, 2.72, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:lounge1",
+        "name": "Visitor chair west",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [9.44, 2.15, 0],
+            "rotation": [0, 0, -0.70710678, 0.70710678]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:lounge2",
+        "name": "Visitor chair east",
+        "storeyId": "storey:ground",
+        "typeId": "fam:seat",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [9.44, 3.29, 0],
+            "rotation": [0, 0, -0.70710678, 0.70710678]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:pot",
+        "name": "Planter",
+        "category": "furniture",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "cylinder",
+              "base": [0, 0, 0],
+              "radius": 0.27,
+              "height": 0.39,
+              "axis": [0, 0, 1],
+              "materialId": "mat:plaster"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:tree",
+        "name": "Ficus",
+        "category": "vegetation",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "cylinder",
+              "base": [0, 0, 0],
+              "radius": 0.037,
+              "height": 0.97,
+              "axis": [0, 0, 1],
+              "materialId": "mat:leaf"
+            },
+            {
+              "kind": "sphere",
+              "center": [-0.08, 0.04, 0.79],
+              "radius": 0.34,
+              "materialId": "mat:leaf"
+            },
+            {
+              "kind": "sphere",
+              "center": [0.14, -0.11, 1.06],
+              "radius": 0.27,
+              "materialId": "mat:leaf"
+            },
+            {
+              "kind": "sphere",
+              "center": [-0.03, 0.01, 1.25],
+              "radius": 0.25,
+              "materialId": "mat:leaf"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:pot-west",
+        "name": "Planter west",
+        "storeyId": "storey:ground",
+        "typeId": "fam:pot",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [0.73, 4.62, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:ficus-west",
+        "name": "Ficus west",
+        "storeyId": "storey:ground",
+        "typeId": "fam:tree",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [0.73, 4.62, 0.39],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:pot-south",
+        "name": "Planter south",
+        "storeyId": "storey:ground",
+        "typeId": "fam:pot",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [9.3, 0.7, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:ficus-south",
+        "name": "Ficus south",
+        "storeyId": "storey:ground",
+        "typeId": "fam:tree",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [9.3, 0.7, 0.39],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:pot-east",
+        "name": "Planter east",
+        "storeyId": "storey:ground",
+        "typeId": "fam:pot",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [12.46, 4.59, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:ficus-east",
+        "name": "Ficus east",
+        "storeyId": "storey:ground",
+        "typeId": "fam:tree",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [12.46, 4.59, 0.39],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:pot-north",
+        "name": "Planter north",
+        "storeyId": "storey:ground",
+        "typeId": "fam:pot",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [6.43, 7.7, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:ficus-north",
+        "name": "Ficus north",
+        "storeyId": "storey:ground",
+        "typeId": "fam:tree",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [6.43, 7.7, 0.39],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createProfileType",
+        "id": "prof:supply",
+        "name": "Supply 420 × 240",
+        "usage": "duct",
+        "profile": {
+          "kind": "rect",
+          "width": 0.42,
+          "height": 0.24
+        },
+        "materialId": "mat:metal"
+      }
+    },
+    {
+      "intent": {
+        "type": "createProfileType",
+        "id": "prof:extract",
+        "name": "Extract 320 × 200",
+        "usage": "duct",
+        "profile": {
+          "kind": "rect",
+          "width": 0.32,
+          "height": 0.2
+        },
+        "materialId": "mat:metal"
+      }
+    },
+    {
+      "intent": {
+        "type": "createProfileType",
+        "id": "prof:water",
+        "name": "Cold feed Ø40",
+        "usage": "pipe",
+        "profile": {
+          "kind": "pipe",
+          "outerDiameter": 0.04,
+          "wallThickness": 0.003
+        },
+        "materialId": "mat:metal"
+      }
+    },
+    {
+      "intent": {
+        "type": "createProfileType",
+        "id": "prof:waste",
+        "name": "Drain Ø80",
+        "usage": "pipe",
+        "profile": {
+          "kind": "pipe",
+          "outerDiameter": 0.08,
+          "wallThickness": 0.003
+        },
+        "materialId": "mat:metal"
+      }
+    },
+    {
+      "intent": {
+        "type": "createProfileType",
+        "id": "prof:fire",
+        "name": "Sprinkler main Ø60",
+        "usage": "pipe",
+        "profile": {
+          "kind": "pipe",
+          "outerDiameter": 0.06,
+          "wallThickness": 0.003
+        },
+        "materialId": "mat:metal"
+      }
+    },
+    {
+      "intent": {
+        "type": "createProfileType",
+        "id": "prof:power",
+        "name": "Power conduit Ø48",
+        "usage": "conduit",
+        "profile": {
+          "kind": "pipe",
+          "outerDiameter": 0.048,
+          "wallThickness": 0.003
+        },
+        "materialId": "mat:metal"
+      }
+    },
+    {
+      "intent": {
+        "type": "createProfileType",
+        "id": "prof:light",
+        "name": "Lighting conduit Ø32",
+        "usage": "conduit",
+        "profile": {
+          "kind": "pipe",
+          "outerDiameter": 0.032,
+          "wallThickness": 0.003
+        },
+        "materialId": "mat:metal"
+      }
+    },
+    {
+      "intent": {
+        "type": "createProfileType",
+        "id": "prof:data",
+        "name": "Data conduit Ø38",
+        "usage": "conduit",
+        "profile": {
+          "kind": "pipe",
+          "outerDiameter": 0.038,
+          "wallThickness": 0.003
+        },
+        "materialId": "mat:metal"
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:ahu",
+        "name": "Suspended air unit",
+        "category": "hvacEquipment",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.6, -0.54, -0.27],
+              "max": [0.6, 0.54, 0.27],
+              "materialId": "mat:metal"
+            },
+            {
+              "kind": "box",
+              "min": [-0.52, -0.57, -0.17],
+              "max": [-0.02, -0.54, 0.17],
+              "materialId": "mat:metal"
+            },
+            {
+              "kind": "box",
+              "min": [0.6, -0.19, -0.13],
+              "max": [0.68, 0.19, 0.13],
+              "materialId": "mat:metal"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "hvacSupply",
+            "position": [-0.27, -0.57, 0],
+            "direction": [0, -1, 0],
+            "domain": "hvacSupply",
+            "flow": "out",
+            "profile": {
+              "kind": "rect",
+              "width": 0.42,
+              "height": 0.24
+            },
+            "ratedSpecs": {
+              "kind": "fluid",
+              "designFlowM3s": 0.24
+            }
+          },
+          {
+            "id": "hvacExhaust",
+            "position": [0.68, 0, 0],
+            "direction": [1, 0, 0],
+            "domain": "hvacExhaust",
+            "flow": "in",
+            "profile": {
+              "kind": "rect",
+              "width": 0.32,
+              "height": 0.2
+            },
+            "ratedSpecs": {
+              "kind": "fluid",
+              "designFlowM3s": 0.22
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:ahu",
+        "name": "AHU-01",
+        "storeyId": "storey:ground",
+        "typeId": "fam:ahu",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [1.64, 6.45, 3.04],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:supply",
+        "name": "Perforated supply plenum",
+        "category": "hvacTerminal",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.41, -0.41, -0.08],
+              "max": [0.41, 0.41, 0],
+              "materialId": "mat:plaster"
+            },
+            {
+              "kind": "box",
+              "min": [-0.34, -0.34, -0.11],
+              "max": [0.34, 0.34, -0.08],
+              "materialId": "mat:plaster"
+            },
+            {
+              "kind": "box",
+              "min": [-0.23, -0.14, 0],
+              "max": [0.23, 0.14, 0.08],
+              "materialId": "mat:plaster"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "hvacSupply",
+            "position": [0, 0, 0.08],
+            "direction": [0, 0, 1],
+            "domain": "hvacSupply",
+            "flow": "in",
+            "profile": {
+              "kind": "rect",
+              "width": 0.42,
+              "height": 0.24
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:supply",
+        "name": "SA-01 • Studio",
+        "storeyId": "storey:ground",
+        "typeId": "fam:supply",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [9.63, 3.83, 2.52],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:extract",
+        "name": "Return grille",
+        "category": "hvacTerminal",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.39, -0.27, -0.05],
+              "max": [0.39, 0.27, 0],
+              "materialId": "mat:metal"
+            },
+            {
+              "kind": "box",
+              "min": [-0.18, -0.12, 0],
+              "max": [0.18, 0.12, 0.08],
+              "materialId": "mat:metal"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "hvacExhaust",
+            "position": [0, 0, 0.08],
+            "direction": [0, 0, 1],
+            "domain": "hvacExhaust",
+            "flow": "out",
+            "profile": {
+              "kind": "rect",
+              "width": 0.32,
+              "height": 0.2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:extract",
+        "name": "EA-01 • Review room",
+        "storeyId": "storey:ground",
+        "typeId": "fam:extract",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [9.35, 6.45, 2.59],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createMepSystem",
+        "id": "sys:supply",
+        "name": "Supply air",
+        "parentId": "bldg:studio",
+        "domain": "hvacSupply",
+        "color": "#00BDD6",
+        "sourceInstanceId": "inst:ahu",
+        "specs": {
+          "kind": "fluid",
+          "medium": "Air",
+          "designTempC": 19
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "connectEquipment",
+        "systemId": "sys:supply",
+        "from": {
+          "instanceId": "inst:ahu",
+          "connectorId": "hvacSupply"
+        },
+        "to": {
+          "instanceId": "inst:supply",
+          "connectorId": "hvacSupply"
+        },
+        "waypoints": [
+          [1.37, 3.83, 3.04],
+          [9.63, 3.83, 3.04]
+        ],
+        "kind": "duct",
+        "typeId": "prof:supply"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMepSystem",
+        "id": "sys:extract",
+        "name": "Extract air",
+        "parentId": "bldg:studio",
+        "domain": "hvacExhaust",
+        "color": "#3DA573",
+        "sourceInstanceId": "inst:extract",
+        "specs": {
+          "kind": "fluid",
+          "medium": "Air"
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "connectEquipment",
+        "systemId": "sys:extract",
+        "from": {
+          "instanceId": "inst:extract",
+          "connectorId": "hvacExhaust"
+        },
+        "to": {
+          "instanceId": "inst:ahu",
+          "connectorId": "hvacExhaust"
+        },
+        "waypoints": [
+          [9.35, 6.45, 3.04]
+        ],
+        "kind": "duct",
+        "typeId": "prof:extract"
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:service",
+        "name": "Water meter and waste stack",
+        "category": "plumbingEquipment",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.19, -0.24, 0],
+              "max": [0.19, 0.24, 1.37],
+              "materialId": "mat:steel"
+            },
+            {
+              "kind": "cylinder",
+              "base": [-0.08, 0, 1.37],
+              "radius": 0.065,
+              "height": 0.4,
+              "axis": [0, 0, 1],
+              "materialId": "mat:steel"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "coldWater",
+            "position": [0.19, 0.12, 0.57],
+            "direction": [1, 0, 0],
+            "domain": "coldWater",
+            "flow": "out",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.04,
+              "wallThickness": 0.003
+            }
+          },
+          {
+            "id": "sewage",
+            "position": [0.19, -0.12, 0.29],
+            "direction": [1, 0, 0],
+            "domain": "sewage",
+            "flow": "in",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.08,
+              "wallThickness": 0.003
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:service",
+        "name": "Wet service riser",
+        "storeyId": "storey:ground",
+        "typeId": "fam:service",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [1.95, 7.59, 0.03],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:sink",
+        "name": "Kitchen sink and mixer",
+        "category": "sanitary",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.55, -0.33, 0],
+              "max": [0.55, 0.33, 0.79],
+              "materialId": "mat:ash"
+            },
+            {
+              "kind": "box",
+              "min": [-0.56, -0.34, 0.79],
+              "max": [0.56, 0.34, 0.87],
+              "materialId": "mat:ash"
+            },
+            {
+              "kind": "cylinder",
+              "base": [0.14, 0.25, 0.87],
+              "radius": 0.02,
+              "height": 0.28,
+              "axis": [0, 0, 1],
+              "materialId": "mat:ash"
+            },
+            {
+              "kind": "box",
+              "min": [0.12, 0.07, 1.12],
+              "max": [0.16, 0.25, 1.15],
+              "materialId": "mat:ash"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "coldWater",
+            "position": [-0.55, 0.12, 0.57],
+            "direction": [-1, 0, 0],
+            "domain": "coldWater",
+            "flow": "in",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.04,
+              "wallThickness": 0.003
+            }
+          },
+          {
+            "id": "sewage",
+            "position": [-0.55, -0.12, 0.34],
+            "direction": [-1, 0, 0],
+            "domain": "sewage",
+            "flow": "out",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.08,
+              "wallThickness": 0.003
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:sink",
+        "name": "Tea point",
+        "storeyId": "storey:ground",
+        "typeId": "fam:sink",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [4.03, 7.59, 0.03],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:unit",
+        "name": "Under-counter cabinet",
+        "category": "casework",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.42, -0.33, 0],
+              "max": [0.42, 0.33, 0.9],
+              "materialId": "mat:ash"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:pantry",
+        "name": "Cupboard",
+        "storeyId": "storey:ground",
+        "typeId": "fam:unit",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [5.05, 7.59, 0],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createMepSystem",
+        "id": "sys:water",
+        "name": "Potable water",
+        "parentId": "bldg:studio",
+        "domain": "coldWater",
+        "color": "#2372FA",
+        "sourceInstanceId": "inst:service",
+        "specs": {
+          "kind": "fluid",
+          "medium": "Water",
+          "designTempC": 12,
+          "designPressurePa": 280000
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "connectEquipment",
+        "systemId": "sys:water",
+        "from": {
+          "instanceId": "inst:service",
+          "connectorId": "coldWater"
+        },
+        "to": {
+          "instanceId": "inst:sink",
+          "connectorId": "coldWater"
+        },
+        "waypoints": [],
+        "kind": "pipe",
+        "typeId": "prof:water"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMepSystem",
+        "id": "sys:waste",
+        "name": "Kitchen waste",
+        "parentId": "bldg:studio",
+        "domain": "sewage",
+        "color": "#AE6B46",
+        "sourceInstanceId": "inst:sink",
+        "specs": {
+          "kind": "fluid",
+          "medium": "Greywater",
+          "minSlope": 0.02
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "connectEquipment",
+        "systemId": "sys:waste",
+        "from": {
+          "instanceId": "inst:sink",
+          "connectorId": "sewage"
+        },
+        "to": {
+          "instanceId": "inst:service",
+          "connectorId": "sewage"
+        },
+        "waypoints": [],
+        "kind": "pipe",
+        "typeId": "prof:waste"
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:valve",
+        "name": "Sprinkler valve station",
+        "category": "valve",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "cylinder",
+              "base": [0, 0, 0],
+              "radius": 0.07,
+              "height": 2.62,
+              "axis": [0, 0, 1],
+              "materialId": "mat:clay"
+            },
+            {
+              "kind": "cylinder",
+              "base": [0, 0, 1.18],
+              "radius": 0.14,
+              "height": 0.21,
+              "axis": [0, 0, 1],
+              "materialId": "mat:clay"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "fireSuppression",
+            "position": [0, 0, 2.62],
+            "direction": [0, 0, 1],
+            "domain": "fireSuppression",
+            "flow": "out",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.06,
+              "wallThickness": 0.003
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:valve",
+        "name": "Fire riser",
+        "storeyId": "storey:ground",
+        "typeId": "fam:valve",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [0.73, 7.03, 0.09],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:head",
+        "name": "Pendant sprinkler",
+        "category": "sprinkler",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "cylinder",
+              "base": [0, 0, -0.17],
+              "radius": 0.036,
+              "height": 0.17,
+              "axis": [0, 0, 1],
+              "materialId": "mat:clay"
+            },
+            {
+              "kind": "cylinder",
+              "base": [0, 0, -0.18],
+              "radius": 0.09,
+              "height": 0.015,
+              "axis": [0, 0, 1],
+              "materialId": "mat:clay"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "fireSuppression",
+            "position": [0, 0, 0],
+            "direction": [0, 0, 1],
+            "domain": "fireSuppression",
+            "flow": "in",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.06,
+              "wallThickness": 0.003
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:head",
+        "name": "SP-01 • Studio",
+        "storeyId": "storey:ground",
+        "typeId": "fam:head",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [11.34, 2.1, 2.62],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createMepSystem",
+        "id": "sys:fire",
+        "name": "Sprinkler line",
+        "parentId": "bldg:studio",
+        "domain": "fireSuppression",
+        "color": "#EF384F",
+        "sourceInstanceId": "inst:valve",
+        "specs": {
+          "kind": "fluid",
+          "medium": "Water"
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "connectEquipment",
+        "systemId": "sys:fire",
+        "from": {
+          "instanceId": "inst:valve",
+          "connectorId": "fireSuppression"
+        },
+        "to": {
+          "instanceId": "inst:head",
+          "connectorId": "fireSuppression"
+        },
+        "waypoints": [
+          [0.73, 7.03, 3.39],
+          [0.73, 2.1, 3.39],
+          [11.34, 2.1, 3.39]
+        ],
+        "kind": "pipe",
+        "typeId": "prof:fire"
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:panel",
+        "name": "Distribution board",
+        "category": "electricalPanel",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.13, -0.39, -0.41],
+              "max": [0.13, 0.39, 0.41],
+              "materialId": "mat:metal"
+            },
+            {
+              "kind": "box",
+              "min": [0.13, -0.32, -0.33],
+              "max": [0.16, 0.32, 0.33],
+              "materialId": "mat:metal"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "power",
+            "position": [0.09, 0, 0.41],
+            "direction": [0, 0, 1],
+            "domain": "power",
+            "flow": "out",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.048,
+              "wallThickness": 0.003
+            }
+          },
+          {
+            "id": "lighting",
+            "position": [0, -0.25, 0.41],
+            "direction": [0, 0, 1],
+            "domain": "lighting",
+            "flow": "out",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.032,
+              "wallThickness": 0.003
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:panel",
+        "name": "DB-01",
+        "storeyId": "storey:ground",
+        "typeId": "fam:panel",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [0.34, 6.13, 1.62],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:socket",
+        "name": "Service pendant",
+        "category": "outlet",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.085, -0.075, -0.24],
+              "max": [0.085, 0.075, 0],
+              "materialId": "mat:steel"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "power",
+            "position": [0, 0, 0],
+            "direction": [0, 0, 1],
+            "domain": "power",
+            "flow": "in",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.048,
+              "wallThickness": 0.003
+            },
+            "ratedSpecs": {
+              "kind": "electrical",
+              "voltageV": 230,
+              "phases": 1,
+              "poles": 1,
+              "loadVa": 850,
+              "powerFactor": 0.95
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:socket",
+        "name": "Workstation power",
+        "storeyId": "storey:ground",
+        "typeId": "fam:socket",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [5.73, 2.52, 1.48],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:strip",
+        "name": "Linear pendant",
+        "category": "lighting",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-1.32, -0.075, -0.085],
+              "max": [1.32, 0.075, 0],
+              "materialId": "mat:plaster"
+            },
+            {
+              "kind": "cylinder",
+              "base": [-1.15, 0, 0],
+              "radius": 0.006,
+              "height": 0.52,
+              "axis": [0, 0, 1],
+              "materialId": "mat:plaster"
+            },
+            {
+              "kind": "cylinder",
+              "base": [1.15, 0, 0],
+              "radius": 0.006,
+              "height": 0.52,
+              "axis": [0, 0, 1],
+              "materialId": "mat:plaster"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "lighting",
+            "position": [0, 0, 0],
+            "direction": [0, 0, 1],
+            "domain": "lighting",
+            "flow": "in",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.032,
+              "wallThickness": 0.003
+            },
+            "ratedSpecs": {
+              "kind": "electrical",
+              "voltageV": 230,
+              "phases": 1,
+              "poles": 1,
+              "loadVa": 72,
+              "powerFactor": 0.95
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:strip",
+        "name": "Task light",
+        "storeyId": "storey:ground",
+        "typeId": "fam:strip",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [2.55, 2.84, 2.45],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createMepSystem",
+        "id": "sys:power",
+        "name": "Workstation power",
+        "parentId": "bldg:studio",
+        "domain": "power",
+        "color": "#F39718",
+        "sourceInstanceId": "inst:panel",
+        "specs": {
+          "kind": "electrical",
+          "voltageV": 230,
+          "phases": 1,
+          "breakerAmps": 16,
+          "poles": 1,
+          "circuitCode": "P1"
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "connectEquipment",
+        "systemId": "sys:power",
+        "from": {
+          "instanceId": "inst:panel",
+          "connectorId": "power"
+        },
+        "to": {
+          "instanceId": "inst:socket",
+          "connectorId": "power"
+        },
+        "waypoints": [
+          [0.43, 6.13, 2.76],
+          [0.43, 2.52, 2.76],
+          [5.73, 2.52, 2.76]
+        ],
+        "kind": "conduit",
+        "typeId": "prof:power"
+      }
+    },
+    {
+      "intent": {
+        "type": "createMepSystem",
+        "id": "sys:light",
+        "name": "Task lighting",
+        "parentId": "bldg:studio",
+        "domain": "lighting",
+        "color": "#EAC411",
+        "sourceInstanceId": "inst:panel",
+        "specs": {
+          "kind": "electrical",
+          "voltageV": 230,
+          "phases": 1,
+          "breakerAmps": 10,
+          "poles": 1,
+          "circuitCode": "L1"
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "connectEquipment",
+        "systemId": "sys:light",
+        "from": {
+          "instanceId": "inst:panel",
+          "connectorId": "lighting"
+        },
+        "to": {
+          "instanceId": "inst:strip",
+          "connectorId": "lighting"
+        },
+        "waypoints": [
+          [0.34, 5.88, 3.2],
+          [0.34, 2.84, 3.2],
+          [2.55, 2.84, 3.2]
+        ],
+        "kind": "conduit",
+        "typeId": "prof:light"
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:rack-data",
+        "name": "Network cabinet",
+        "category": "telecomRack",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "box",
+              "min": [-0.29, -0.25, -0.38],
+              "max": [0.29, 0.25, 0.38],
+              "materialId": "mat:steel"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "data",
+            "position": [0, 0, 0.38],
+            "direction": [0, 0, 1],
+            "domain": "data",
+            "flow": "out",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.038,
+              "wallThickness": 0.003
+            },
+            "ratedSpecs": {
+              "kind": "signal",
+              "protocol": "Ethernet"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:data",
+        "name": "IT-01",
+        "storeyId": "storey:ground",
+        "typeId": "fam:rack-data",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [1.19, 7.83, 1.72],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createFamilyType",
+        "id": "fam:ap",
+        "name": "Wireless access point",
+        "category": "sensor",
+        "hosting": "free",
+        "shape": {
+          "kind": "primitives",
+          "items": [
+            {
+              "kind": "cylinder",
+              "base": [0, 0, -0.06],
+              "radius": 0.14,
+              "height": 0.06,
+              "axis": [0, 0, 1],
+              "materialId": "mat:plaster"
+            }
+          ]
+        },
+        "connectors": [
+          {
+            "id": "data",
+            "position": [0, 0, 0],
+            "direction": [0, 0, 1],
+            "domain": "data",
+            "flow": "in",
+            "profile": {
+              "kind": "pipe",
+              "outerDiameter": 0.038,
+              "wallThickness": 0.003
+            },
+            "ratedSpecs": {
+              "kind": "signal",
+              "protocol": "Ethernet"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "intent": {
+        "type": "placeFamilyInstance",
+        "id": "inst:ap",
+        "name": "AP-01 • Library",
+        "storeyId": "storey:ground",
+        "typeId": "fam:ap",
+        "placement": {
+          "mode": "free",
+          "placement": {
+            "position": [11.86, 6.87, 2.66],
+            "rotation": [0, 0, 0, 1]
+          }
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "createMepSystem",
+        "id": "sys:data",
+        "name": "Communications",
+        "parentId": "bldg:studio",
+        "domain": "data",
+        "color": "#A25EEE",
+        "sourceInstanceId": "inst:data",
+        "specs": {
+          "kind": "data",
+          "category": "Cat 6A"
+        }
+      }
+    },
+    {
+      "intent": {
+        "type": "connectEquipment",
+        "systemId": "sys:data",
+        "from": {
+          "instanceId": "inst:data",
+          "connectorId": "data"
+        },
+        "to": {
+          "instanceId": "inst:ap",
+          "connectorId": "data"
+        },
+        "waypoints": [
+          [1.19, 7.83, 3.16],
+          [11.86, 7.83, 3.16],
+          [11.86, 6.87, 3.16]
+        ],
+        "kind": "conduit",
+        "typeId": "prof:data"
+      }
+    }
+  ]
+}

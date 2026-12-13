@@ -1,0 +1,184 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="FAVICON_SRC">
+<title>BIMbo</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f9e6ed;color:#191117;font:14px/1.35 -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;letter-spacing:-.02em}
+main{width:100%;height:100dvh;min-height:480px;position:relative;overflow:hidden}
+header,.caption,.areas,.modes,.pager,button,.tools,.room,.sheet-title{display:flex;align-items:center}
+header{position:absolute;inset:30px 3.2% auto;gap:21px;z-index:2;pointer-events:none}
+header svg{width:107px;flex-shrink:0}
+header b,header small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+header b{font-size:15px;letter-spacing:-.035em;padding:3px 0 3px 20px;border-left:1px solid #40253833}
+header small{margin-left:auto;color:#705865;font-size:12px}
+button{color:inherit;cursor:pointer;border:none;background:none;justify-content:center;gap:12px;font:inherit;letter-spacing:inherit;padding:0 12px;border-radius:28px;min-height:38px;white-space:nowrap}
+button:focus-visible{outline:2px solid #80264f;outline-offset:3px}
+button:hover{background:#ffffff80}
+.meta{position:absolute;top:47%;left:5.5%;width:26%;transform:translateY(-50%);z-index:1}
+.caption{gap:12px;font-size:11px;letter-spacing:.11em;font-weight:650;text-transform:uppercase;overflow-wrap:anywhere}
+.caption:before{content:'';flex:none;width:26px;height:3px;background:#fc398f;transform:skewX(-19deg)}
+h1{font:400 clamp(45px,6.4vw,112px)/1.01 "Times New Roman",serif;letter-spacing:-.073em;margin:12px 0 0 -.046em;padding:0 0 .2em;overflow-wrap:anywhere}
+h1.long{font-size:clamp(25px,3.8vw,60px);letter-spacing:-.05em}
+sup{font:500 16px -apple-system,BlinkMacSystemFont,Arial;letter-spacing:-.03em;vertical-align:top;display:inline-block;margin:.75em 0 0 .75em}
+.areas{gap:clamp(12px,2.1vw,38px);margin-top:5px}
+.areas b{font:500 clamp(17px,1.8vw,34px)/1 "Helvetica Neue",Arial,sans-serif;letter-spacing:-.048em;display:block;white-space:nowrap}
+.areas small{display:block;color:#705966;margin-top:8px;font-size:12px}
+.rooms{border:1px solid #29102274;font-weight:510;font-size:12px;padding:0 16px;min-height:41px;margin-top:31px}
+.rooms:after{content:'→';font-size:18px}
+.pager{position:absolute;left:3.2%;bottom:32px;gap:16px;font-variant-numeric:tabular-nums}
+.pager b{font-weight:550;font-size:13px}
+.pager button,.sheet-title button{border:1px solid #38253354;width:39px;height:39px;padding:0;font:21px/1 Arial}
+.pager button:hover,.rooms:hover{background:#241821;color:#fff}
+.modes{background:#211b21;color:white;gap:3px;padding:6px;border-radius:29px;position:absolute;left:50%;bottom:28px;transform:translateX(-50%);box-shadow:0 4px 18px #3b263317}
+.modes button{min-width:76px;font-weight:510;font-size:12px;padding:0 15px}
+.modes button:hover{background:#ffffff20}
+.modes button[aria-pressed=true]{background:#ffdfed;color:#1b222e}
+.tools{position:absolute;right:3.2%;bottom:34px;gap:4px}
+.tools button{min-width:36px;font:19px/1.1 Arial}
+.tools button:nth-child(2){font:12px/1.1 Arial}
+.art{position:absolute;inset:11% 3.5% 13% 29%;display:grid;place-items:center;touch-action:none;cursor:grab;user-select:none;filter:drop-shadow(10px 24px 23px #48273624)}
+.art:active{cursor:grabbing}
+.art img{position:absolute;display:block;-webkit-user-drag:none;pointer-events:none}
+.art .full{width:100%;height:100%;object-fit:contain}
+.art .paper{background:#fffaf9;padding:2%;border-radius:8px}
+.stack{position:absolute}
+.layer{transition:transform .28s ease-out,filter .2s ease-out}
+.layer.other{filter:grayscale(.76) brightness(1.05) contrast(.86)}
+.layer.on{filter:drop-shadow(0 3px 2px #438bc453)}
+dialog{background:#fffafb;color:#201820;margin:auto 4% auto auto;border:0;border-radius:16px;padding:20px;box-shadow:0 8px 45px #3814301c;width:min(330px,90%);max-height:80dvh}
+dialog::backdrop{background:#3813241f}
+.sheet-title,.room{justify-content:space-between;gap:15px}
+.sheet-title{margin-bottom:15px;font-size:16px;overflow-wrap:anywhere}
+.room{border-top:1px solid #24182115;padding:11px 0;font-size:13px}
+.room span{overflow-wrap:anywhere}.room b{white-space:nowrap;font-weight:550}
+#warning{font-size:11px;margin-top:12px}
+[hidden]{display:none!important}
+@media(max-width:980px){
+  header{top:22px;gap:13px}header b{padding-left:12px;font-size:13px}header svg{width:86px}
+  .meta{left:4%}.caption{font-size:10px;gap:7px}.caption:before{width:14px}
+  .modes button{min-width:57px;padding:0 11px}.pager{gap:9px}
+  .art{left:32%}.tools button{padding:0 4px}
+}
+@media(max-width:760px){
+  header{top:18px;left:5%;right:5%;gap:10px}header svg{width:73px}header b{font-size:12px}header small{font-size:10px;flex:none;max-width:29%}
+  .meta{left:5%;top:12%;width:90%;transform:none}.caption{max-width:55%}
+  h1{font-size:clamp(30px,10.5vw,55px);max-width:49%;margin-top:5px}h1.long{font-size:clamp(19px,6.3vw,34px)}sup{font-size:11px}
+  .areas{position:absolute;right:0;top:16px}.areas b{font-size:clamp(13px,3.7vw,21px)}
+  .areas small{font-size:10px;margin-top:5px}
+  .rooms{margin:2px 0 0;padding:0;border:0;font-size:11px;min-height:26px}
+  .art{inset:29% 4% 21%}
+  .pager{left:5%;bottom:81px}.pager button{width:34px;height:34px;min-height:34px}
+  .tools{bottom:79px;right:5%}
+  .modes{bottom:18px;gap:0;padding:5px}.modes button{font-size:11px;min-width:0;padding:0 11px}
+}
+@media(max-width:355px){.modes button{padding-inline:7px}.caption{font-size:9px}.areas{gap:7px}}
+@media(max-height:600px) and (min-width:761px){header{top:16px}.art{inset:14% 5% 17% 30%}.rooms{margin-top:15px}.pager,.tools{bottom:16px}.modes{bottom:12px}h1{font-size:47px}}
+@media(max-width:760px) and (max-height:650px){.meta{top:13%}.art{inset:32% 5% 27%}.modes{bottom:9px}.tools,.pager{bottom:62px}}
+@media(prefers-reduced-motion:reduce){.layer{transition:none}}
+@page{size:A4 landscape;margin:0}
+@media print{body{print-color-adjust:exact}main{height:99vh}.modes,.pager,.tools,.rooms,dialog{display:none}}
+</style>
+</head>
+<body>
+<main>
+<header><!--BRAND--><b></b><small></small></header>
+<div class="art"><div class="stack"></div></div>
+<section class="meta"><div class="caption"></div><h1></h1><div class="areas"></div><button class="rooms"></button><div id="warning"></div></section>
+<div class="pager"><button>‹</button><b></b><button>›</button></div>
+<div class="modes"></div>
+<div class="tools"><button>−</button><button>100%</button><button>+</button></div>
+<dialog><div class="sheet-title"><strong></strong><button>×</button></div><div class="list"></div></dialog>
+</main>
+<script>
+'use strict';
+const data=/*SNAPSHOT*/;
+const $=q=>document.querySelector(q), t=key=>data.words[key]||key;
+const make=(tag,text)=>{const a=document.createElement(tag);a.textContent=text;return a};
+const pad=n=>String(n).padStart(2,'0');
+const stage=$('.art'),stack=$('.stack'),dialog=$('dialog'),count=data.items.length;
+let index=data.index,mode=0,zoom=1,x=0,y=0,start;
+document.title=data.project+' · BIMbo';
+document.documentElement.lang=data.lang;
+$('header b').textContent=data.project;
+$('header small').textContent=[data.phaseName,t('Revision ')+data.revision].filter(Boolean).join(' · ');
+if(data.missing)$('#warning').textContent=t('Missing assets')+' · '+data.missing;
+function bind(node,label,fn) {
+  node.title=label;node.setAttribute('aria-label',label);node.onclick=fn;
+}
+function shift(by){index=(index+count+by)%count;reset();draw()}
+function reset(){zoom=1;x=0;y=0;move()}
+function move(){stack.style.transform='translate('+x+'px,'+y+'px) scale('+zoom+')';$('.tools button:nth-child(2)').textContent=Math.round(zoom*100)+'%'}
+function enlarge(k){zoom=Math.max(.6,Math.min(4,zoom*k));move()}
+function picture(src,name){
+ const img=new Image();img.className=name;img.alt=data.items[index].full;img.draggable=false;img.src=src;stack.append(img);return img
+}
+function draw(){
+ const page=data.items[index];
+ if(!page.plan&&mode===2)mode=0;
+ $('.caption').textContent=page.caption+'   /   '+page.level.replace(' ','\u00a0');
+ $('h1').replaceChildren(page.title,make('sup',pad(index)));
+ $('h1').classList.toggle('long',page.title.length>7);
+ $('.areas').replaceChildren();
+ for(const [key,value] of [['Inside',page.inside],['Outside',page.outside]]){
+   if(!value)continue;
+   const node=make('div','');node.append(make('b',value),make('small',t(key)));$('.areas').append(node)
+ }
+ $('.rooms').hidden=!page.rooms.length;
+ $('.rooms').textContent=t('Room list');
+ $('.pager b').textContent=pad(index)+'   /   '+pad(count-1);
+ $('.pager').hidden=count<2;
+ const modes=$('.modes');modes.replaceChildren();
+ ['Cutaway','Facade','Floor plan','By floor'].forEach((label,i)=>{
+   if((i===2&&!page.plan)||(i===3&&count<2))return;
+   const item=make('button',t(label));item.setAttribute('aria-pressed',String(i===mode));
+   item.onclick=()=>{mode=i;reset();draw()};modes.append(item)
+ });
+ stack.replaceChildren();
+ const gap=mode===3?.43/Math.max(1,data.items[count-1].rank):0;
+ const depth=gap*data.items[count-1].rank;
+ const width=Math.min(stage.clientWidth,stage.clientHeight*data.aspect/(1+depth));
+ const art=mode===0||mode===3;
+ stack.style.width=(art?width:stage.clientWidth)+'px';
+ stack.style.height=(art?width/data.aspect:stage.clientHeight)+'px';
+ if(!art){picture(mode===1?data.facade:page.plan,mode===1?'full':'full paper');return}
+ function layer(p,i){
+   if(!p)return;
+   const image=picture(p.src,'layer '+(i===index?'on':'other'));
+   image.style.left=p.x*100+'%';image.style.top=(p.y+depth/2-gap*(i===-1?0:data.items[i].rank))*100+'%';
+   image.style.width=p.w*100+'%';image.style.height=p.h*100+'%';
+ }
+ layer(data.base,-1);data.plates.forEach(layer)
+}
+bind($('.pager button'),t('Previous storey'),()=>shift(-1));
+bind($('.pager button:last-child'),t('Next storey'),()=>shift(1));
+bind($('.tools button'),'−',()=>enlarge(.8));
+bind($('.tools button:nth-child(2)'),'100%',reset);
+bind($('.tools button:last-child'),'+',()=>enlarge(1.25));
+bind($('.rooms'),t('Room list'),()=>{
+ const page=data.items[index];$('.sheet-title strong').textContent=page.full;
+ $('.list').replaceChildren(...page.rooms.map(([name,value])=>{
+   const line=make('div','');line.className='room';line.append(make('span',name),make('b',value));return line
+ }));dialog.showModal()
+});
+bind($('.sheet-title button'),t('Close'),()=>dialog.close());
+dialog.onclick=e=>{if(e.target===dialog)dialog.close()};
+document.onkeydown=e=>{
+ if(dialog.open)return;
+ if(e.key==='ArrowRight'||e.key==='ArrowUp')shift(1);
+ if(e.key==='ArrowLeft'||e.key==='ArrowDown')shift(-1);
+ if(e.key==='0')reset()
+};
+stage.onwheel=e=>{e.preventDefault();enlarge(Math.exp(-Math.max(-110,Math.min(110,e.deltaY))*.002))};
+stage.onpointerdown=e=>{start=[e.clientX-x,e.clientY-y];stage.setPointerCapture(e.pointerId)};
+stage.onpointermove=e=>{if(start){x=e.clientX-start[0];y=e.clientY-start[1];move()}};
+stage.onlostpointercapture=()=>{start=null};
+new ResizeObserver(draw).observe(stage);
+draw();
+</script>
+</body>
+</html>
