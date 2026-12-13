@@ -73,7 +73,9 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
         )
         .route(
             "/factory/api/v1/repos/{slug}/branches",
-            get(routes::list_branches).post(routes::create_branch),
+            get(routes::list_branches)
+                .post(routes::create_branch)
+                .delete(routes::delete_branch),
         )
         .route(
             "/factory/api/v1/repos/{slug}/branches/reset",
@@ -119,6 +121,14 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
         .route(
             "/factory/api/v1/repos/{slug}/mrs/{number}",
             get(routes::get_mr),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/render-plan",
+            get(routes::get_mr_render_plan),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/status",
+            post(routes::set_mr_status),
         )
         .route(
             "/factory/api/v1/repos/{slug}/mrs/{number}/check",
@@ -275,6 +285,19 @@ mod tests {
             1
         );
 
+        // Check MR #2 starts completely green (all 4 gates pass!)
+        let (st, mr2_init) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/2",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mr2_init["latestGateRun"]["overallStatus"], "pass");
+        assert_eq!(mr2_init["evaluationMode"], "mergedResult");
+        assert!(mr2_init["mergeCheck"]["canMerge"].as_bool().unwrap());
+
         // Merge must be blocked while gates fail
         let (st, blocked) = send_json(
             &app,
@@ -320,7 +343,7 @@ mod tests {
         let main_doc = state.engine.get_snapshot("ws:jk-rechnoy:main").unwrap();
         assert!(main_doc.entities.contains_key("storey:3"));
 
-        // 5. MR #2 must still merge cleanly on top of updated main!
+        // 5. MR #2 must evaluate as mergedResult on top of updated main (no false Storey 3 deletions!)
         let (st, mr2_after) = send_json(
             &app,
             Method::GET,
@@ -329,7 +352,25 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(mr2_after["evaluationMode"], "mergedResult");
+        assert_eq!(mr2_after["diff"]["summary"]["deleted"], 0);
+        assert_eq!(mr2_after["latestGateRun"]["overallStatus"], "pass");
         assert!(mr2_after["mergeCheck"]["canMerge"].as_bool().unwrap());
+
+        // MR #2 merged render-plan includes Storey 3 from updated main!
+        let (st, mr2_plan) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/2/render-plan?side=head",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(mr2_plan["meshes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["storeyId"] == "storey:3"));
 
         let (st, merged2) = send_json(
             &app,
@@ -495,5 +536,334 @@ mod tests {
         assert_eq!(resolved_merge["detail"]["mr"]["status"], "merged");
         let main_doc = state.engine.get_snapshot("ws:jk-rechnoy:main").unwrap();
         assert_eq!(main_doc.entities["space:1_living_sw"].name(), "Гостиная Б");
+    }
+
+    #[tokio::test]
+    async fn merged_results_pipeline_catches_cross_branch_clash_e2e() {
+        let state = FactoryState::in_memory().unwrap();
+        let app = build_factory_router(state, FactoryServerConfig::default());
+
+        send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches",
+            Some(json!({ "name": "feat/new-column", "fromRef": "main" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches",
+            Some(json!({ "name": "feat/new-duct", "fromRef": "main" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Branch A adds column at [10.0, 6.0] on Storey 2 and merges cleanly.
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches/intent",
+            Some(json!({
+                "branch": "feat/new-column",
+                "commit": true,
+                "message": "add column on level 2",
+                "intent": {
+                    "type": "createColumn",
+                    "id": "col:cross_2",
+                    "storeyId": "storey:2",
+                    "typeId": "prof:col_400",
+                    "name": "Колонна К-2.Cross",
+                    "base": [10.0, 6.0],
+                    "span": { "mode": "fixed", "height": 2.75 }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, mr_col) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs",
+            Some(json!({
+                "title": "Add column K-2.Cross",
+                "sourceBranch": "feat/new-column",
+                "targetBranch": "main"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(mr_col["latestGateRun"]["overallStatus"], "pass");
+        let col_num = mr_col["mr"]["number"].as_u64().unwrap();
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/factory/api/v1/repos/jk-rechnoy/mrs/{col_num}/merge"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Branch B (from Commit 1, before column existed) routes duct through [10.0, 6.0, 4.6].
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches/intent",
+            Some(json!({
+                "branch": "feat/new-duct",
+                "commit": true,
+                "message": "route duct on level 2",
+                "intent": {
+                    "type": "batch",
+                    "items": [
+                        {
+                            "intent": {
+                                "type": "updateMepNode",
+                                "id": "mnode:1_riser",
+                                "kind": "elbow"
+                            }
+                        },
+                        {
+                            "intent": {
+                                "type": "createMepNode",
+                                "id": "mnode:2_riser",
+                                "systemId": "sys:hvac",
+                                "name": "Стояк Э2",
+                                "position": [14.5, 6.0, 4.6],
+                                "kind": "elbow",
+                                "storeyId": "storey:2"
+                            }
+                        },
+                        {
+                            "intent": {
+                                "type": "createMepNode",
+                                "id": "mnode:2_cross_end",
+                                "systemId": "sys:hvac",
+                                "name": "Ветка Э2 конец",
+                                "position": [7.0, 6.0, 4.6],
+                                "kind": "cap",
+                                "storeyId": "storey:2"
+                            }
+                        },
+                        {
+                            "intent": {
+                                "type": "createMepSegment",
+                                "id": "mseg:2_riser",
+                                "systemId": "sys:hvac",
+                                "name": "Стояк Э2",
+                                "kind": "duct",
+                                "typeId": "prof:duct",
+                                "startNodeId": "mnode:1_riser",
+                                "endNodeId": "mnode:2_riser"
+                            }
+                        },
+                        {
+                            "intent": {
+                                "type": "createMepSegment",
+                                "id": "mseg:2_cross",
+                                "systemId": "sys:hvac",
+                                "name": "Ветка Э2",
+                                "kind": "duct",
+                                "typeId": "prof:duct",
+                                "startNodeId": "mnode:2_riser",
+                                "endNodeId": "mnode:2_cross_end"
+                            }
+                        }
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Open MR for Branch B -> Merged Results pipeline MUST catch the cross-branch clash!
+        let (st, mr_duct) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs",
+            Some(json!({
+                "title": "Route duct on level 2",
+                "sourceBranch": "feat/new-duct",
+                "targetBranch": "main"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(mr_duct["evaluationMode"], "mergedResult");
+        assert_eq!(mr_duct["latestGateRun"]["overallStatus"], "fail");
+        assert!(!mr_duct["deltaClashes"]["newClashes"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(!mr_duct["mergeCheck"]["canMerge"].as_bool().unwrap());
+
+        let duct_num = mr_duct["mr"]["number"].as_u64().unwrap();
+        let (st, merge_err) = send_json(
+            &app,
+            Method::POST,
+            &format!("/factory/api/v1/repos/jk-rechnoy/mrs/{duct_num}/merge"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(merge_err["code"], "MERGE_BLOCKED_BY_GATES");
+    }
+
+    #[tokio::test]
+    async fn dirty_workspace_human_blocker_and_mr_lifecycle_e2e() {
+        let state = FactoryState::in_memory().unwrap();
+        let app = build_factory_router(state, FactoryServerConfig::default());
+
+        send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
+
+        // 1. Dirty workspace blocks apply-all-fixes on MR #1 unless reset.
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches/intent",
+            Some(json!({
+                "branch": "feat/level3-and-mep",
+                "commit": false,
+                "intent": { "type": "updateSpace", "id": "space:3_living", "name": "Черновик гостиной" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, mr1_dirty) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(mr1_dirty["sourceDirty"]["isDirty"].as_bool().unwrap());
+
+        let (st, dirty_err) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/apply-all-fixes",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(dirty_err["code"], "WORKSPACE_DIRTY");
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches/reset",
+            Some(json!({ "branch": "feat/level3-and-mep" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, fixed) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/apply-all-fixes",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(fixed["mergeCheck"]["canMerge"].as_bool().unwrap());
+
+        // 2. Duplicate open MR is rejected.
+        let (st, dup_err) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs",
+            Some(json!({
+                "title": "Duplicate",
+                "sourceBranch": "opt/spacious-apartments",
+                "targetBranch": "main"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(dup_err["code"], "ALREADY_EXISTS");
+
+        // 3. Human Blocker thread blocks MR #2 even when all CI gates are pass!
+        let (st, blocker_thread) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/2/threads",
+            Some(json!({
+                "title": "Стоп от ГИПа",
+                "body": "Уточнить инсоляцию гостиной",
+                "author": "gip-sergey",
+                "severity": "blocker"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let tid = blocker_thread["id"].as_str().unwrap().to_owned();
+
+        let (st, block_err) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/2/merge",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(block_err["code"], "MERGE_BLOCKED_BY_THREADS");
+
+        // Resolve blocker -> MR #2 becomes mergeable again.
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/factory/api/v1/repos/jk-rechnoy/mrs/2/threads/{tid}/resolve"),
+            Some(json!({ "resolved": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Close & reopen MR #2, then close & delete branch feat/level3-and-mep via DELETE /branches.
+        let (st, closed) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/2/status",
+            Some(json!({ "status": "closed" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(closed["mr"]["status"], "closed");
+
+        let (st, reopened) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/2/status",
+            Some(json!({ "status": "open" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(reopened["mr"]["status"], "open");
+        assert!(reopened["mergeCheck"]["canMerge"].as_bool().unwrap());
+
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/status",
+            Some(json!({ "status": "closed" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = send_json(
+            &app,
+            Method::DELETE,
+            "/factory/api/v1/repos/jk-rechnoy/branches",
+            Some(json!({ "branch": "feat/level3-and-mep" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
     }
 }

@@ -582,7 +582,7 @@ fn build_main_model() -> Result<BimboModel, FactoryApiError> {
         system_id: "sys:hvac".into(),
         name: "Узел стояка П1 Э1".into(),
         position: [14.5, 6.0, 2.45],
-        kind: MepNodeKind::Tee,
+        kind: MepNodeKind::Cap,
         storey_id: Some("storey:1".into()),
         port_ref: None,
         fitting_instance_id: None,
@@ -802,6 +802,16 @@ fn build_mr1_level3_arch(main_model: &BimboModel) -> Result<BimboModel, FactoryA
 
 fn build_mr1_level3_mep(arch_model: &BimboModel) -> Result<BimboModel, FactoryApiError> {
     let items = vec![
+        item(Intent::UpdateMepNode {
+            id: "mnode:1_riser".into(),
+            name: None,
+            position: None,
+            kind: Some(MepNodeKind::Elbow),
+            storey_id: None,
+            port_ref: None,
+            fitting_instance_id: None,
+            meta: None,
+        }),
         item(Intent::CreateMepNode {
             id: Some("mnode:3_riser".into()),
             system_id: "sys:hvac".into(),

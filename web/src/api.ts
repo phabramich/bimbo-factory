@@ -275,6 +275,8 @@ export interface MrDetailResponse {
   threads: ReviewThreadRecord[];
   mergeCheck: MergeCheckInfo;
   sourceWorkspaceDocId: string;
+  sourceDirty: DirtyStatus;
+  evaluationMode: string;
 }
 
 export interface RepoDetailResponse {
@@ -386,6 +388,26 @@ export const api = {
       body: JSON.stringify({ branch }),
     }),
 
+  deleteBranch: async (slug: string, branch: string): Promise<void> => {
+    const resp = await fetch(`/factory/api/v1/repos/${encodeURIComponent(slug)}/branches`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ branch }),
+    });
+    if (!resp.ok) {
+      let msg = `${resp.status} ${resp.statusText}`;
+      try {
+        const body = (await resp.json()) as { code?: string; message?: string };
+        if (body.message) {
+          msg = body.code ? `${body.code}: ${body.message}` : body.message;
+        }
+      } catch {
+        // ignore non-json error body
+      }
+      throw new Error(msg);
+    }
+  },
+
   createCommit: (slug: string, payload: { branch: string; message: string; author: string }) =>
     fetchJson<CommitRecord>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/commits`, {
       method: 'POST',
@@ -418,6 +440,18 @@ export const api = {
 
   getMr: (slug: string, num: number) =>
     fetchJson<MrDetailResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}`),
+
+  getMrRenderPlan: (slug: string, num: number, side: 'base' | 'head') =>
+    fetchJson<RenderPlan>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/render-plan?side=${side}&spaces=true&grid=true`,
+    ),
+
+  setMrStatus: (slug: string, num: number, status: 'open' | 'closed') =>
+    fetchJson<MrDetailResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status }),
+    }),
 
   checkMr: (slug: string, num: number) =>
     fetchJson<MrDetailResponse>(

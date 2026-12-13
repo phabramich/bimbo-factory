@@ -359,4 +359,85 @@ mod tests {
             .unwrap();
         assert_eq!(b_after.status, ThreadStatus::Resolved);
     }
+
+    #[test]
+    fn duplicate_mr_guard_status_toggle_branch_delete_and_ai_resolved() {
+        let mut store = VcsStore::open_in_memory().unwrap();
+        let m0 = base_model();
+        let (repo, _b, _c0) = store
+            .create_repo(
+                "lifecycle",
+                "Lifecycle",
+                "",
+                &m0,
+                "alice",
+                ActorType::Human,
+                None,
+            )
+            .unwrap();
+        store.create_branch(&repo, "feat/a", Some("main")).unwrap();
+        let mr = store
+            .create_mr(&repo.id, "First MR", "", "feat/a", "main", "alice")
+            .unwrap();
+
+        // Duplicate open MR is rejected.
+        let dup = store.create_mr(&repo.id, "Dup MR", "", "feat/a", "main", "alice");
+        assert!(matches!(dup, Err(VcsError::AlreadyExists(_))));
+
+        // Deleting branch with an open MR is rejected; protected main is rejected.
+        assert!(matches!(
+            store.delete_branch(&repo.id, "main"),
+            Err(VcsError::ProtectedBranch(_))
+        ));
+        assert!(matches!(
+            store.delete_branch(&repo.id, "feat/a"),
+            Err(VcsError::InvalidArgument(_))
+        ));
+
+        // AiReviewer resolved thread stays resolved on re-sync with identical body.
+        let ai_spec = NewBotThread {
+            bot_key: "aiReviewer:TEP_SUMMARY".into(),
+            source: ReviewSource::AiReviewer,
+            severity: ReviewSeverity::Suggestion,
+            title: "TEP Summary".into(),
+            rule_code: Some("AI_TEP_SUMMARY".into()),
+            anchor: ReviewAnchor::default(),
+            body: "All good".into(),
+            author: "product-ai".into(),
+            actor_type: ActorType::AiAgent,
+            suggested_intent: None,
+            suggested_fix_label: None,
+        };
+        store
+            .sync_bot_threads(&mr.id, std::slice::from_ref(&ai_spec))
+            .unwrap();
+        let ai_thread = store
+            .list_threads(&mr.id)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        store
+            .set_thread_status(&mr.id, &ai_thread.id, ThreadStatus::Resolved)
+            .unwrap();
+        store.sync_bot_threads(&mr.id, &[ai_spec]).unwrap();
+        let ai_after = store.get_thread(&mr.id, &ai_thread.id).unwrap();
+        assert_eq!(ai_after.status, ThreadStatus::Resolved);
+
+        // Close MR -> branch can be deleted; or reopen MR.
+        let closed = store
+            .set_mr_status(&repo.id, &mr.id, MergeRequestStatus::Closed)
+            .unwrap();
+        assert_eq!(closed.status, MergeRequestStatus::Closed);
+        let reopened = store
+            .set_mr_status(&repo.id, &mr.id, MergeRequestStatus::Open)
+            .unwrap();
+        assert_eq!(reopened.status, MergeRequestStatus::Open);
+
+        store
+            .set_mr_status(&repo.id, &mr.id, MergeRequestStatus::Closed)
+            .unwrap();
+        let deleted_ws = store.delete_branch(&repo.id, "feat/a").unwrap();
+        assert_eq!(deleted_ws, "ws:lifecycle:feat__a");
+    }
 }

@@ -697,6 +697,32 @@ impl VcsStore {
         self.get_branch(repo_id, branch_name)
     }
 
+    pub fn delete_branch(&mut self, repo_id: &str, branch_name: &str) -> Result<String, VcsError> {
+        let branch = self.get_branch(repo_id, branch_name)?;
+        if branch.protected {
+            return Err(VcsError::ProtectedBranch(format!(
+                "нельзя удалить защищённую ветку '{branch_name}'"
+            )));
+        }
+        let open_mrs = self.list_open_mrs_for_branch(repo_id, branch_name)?;
+        if !open_mrs.is_empty() {
+            return Err(VcsError::InvalidArgument(format!(
+                "нельзя удалить ветку '{branch_name}': есть открытые Merge Request ({})",
+                open_mrs.len()
+            )));
+        }
+        let ts = now_ms();
+        self.conn.execute(
+            "DELETE FROM branch WHERE repo_id = ?1 AND name = ?2",
+            params![repo_id, branch_name],
+        )?;
+        self.conn.execute(
+            "UPDATE repo SET updated_at_ms = ?1 WHERE id = ?2",
+            params![ts, repo_id],
+        )?;
+        Ok(branch.workspace_doc_id)
+    }
+
     pub fn resolve_ref(&self, repo_id: &str, reference: &str) -> Result<String, VcsError> {
         let trimmed = reference.trim();
         if trimmed.is_empty() {
@@ -755,6 +781,22 @@ impl VcsStore {
         }
         let source = self.get_branch(repo_id, source_branch)?;
         let target = self.get_branch(repo_id, target_branch)?;
+        let dup_num: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT number FROM merge_request
+                 WHERE repo_id = ?1 AND source_branch = ?2 AND target_branch = ?3 AND status = 'open'
+                 LIMIT 1",
+                params![repo_id, source.name, target.name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing_num) = dup_num {
+            return Err(VcsError::AlreadyExists(format!(
+                "открытый MR !{existing_num} для '{} -> {}' уже существует",
+                source.name, target.name
+            )));
+        }
         let ts = now_ms();
 
         let next_num: i64 = self.conn.query_row(
@@ -882,6 +924,50 @@ impl VcsStore {
              SET status = 'merged', merge_commit = ?1, updated_at_ms = ?2
              WHERE repo_id = ?3 AND id = ?4",
             params![merge_commit, ts, repo_id, mr_id],
+        )?;
+        let rec: Option<MergeRequestRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, repo_id, number, title, description, source_branch, target_branch,
+                        base_commit, head_commit, status, author, merge_commit, created_at_ms, updated_at_ms
+                 FROM merge_request WHERE id = ?1",
+                params![mr_id],
+                row_to_mr,
+            )
+            .optional()?;
+        rec.ok_or_else(|| VcsError::NotFound(format!("MR '{mr_id}' not found")))
+    }
+
+    pub fn set_mr_status(
+        &mut self,
+        repo_id: &str,
+        mr_id: &str,
+        status: MergeRequestStatus,
+    ) -> Result<MergeRequestRecord, VcsError> {
+        if status == MergeRequestStatus::Merged {
+            return Err(VcsError::InvalidArgument(
+                "use merge endpoint to mark MR as merged".to_owned(),
+            ));
+        }
+        let current: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM merge_request WHERE repo_id = ?1 AND id = ?2",
+                params![repo_id, mr_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let cur_raw =
+            current.ok_or_else(|| VcsError::NotFound(format!("MR '{mr_id}' not found")))?;
+        if cur_raw == MergeRequestStatus::Merged.as_str() {
+            return Err(VcsError::InvalidArgument(
+                "нельзя изменить статус уже слитого MR".to_owned(),
+            ));
+        }
+        let ts = now_ms();
+        self.conn.execute(
+            "UPDATE merge_request SET status = ?1, updated_at_ms = ?2 WHERE repo_id = ?3 AND id = ?4",
+            params![status.as_str(), ts, repo_id, mr_id],
         )?;
         let rec: Option<MergeRequestRecord> = self
             .conn
@@ -1291,15 +1377,36 @@ impl VcsStore {
                 .map(serde_json::to_string)
                 .transpose()?;
             if let Some((thread_id, prev_status)) = existing_by_key.get(&spec.bot_key) {
+                let first_comment: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT id, body FROM review_comment WHERE thread_id = ?1 ORDER BY created_at_ms ASC, rowid ASC LIMIT 1",
+                        params![thread_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let body_unchanged = first_comment
+                    .as_ref()
+                    .is_some_and(|(_, prev_body)| prev_body == &spec.body);
+                let next_status = if spec.source == ReviewSource::AiReviewer
+                    && prev_status == "resolved"
+                    && body_unchanged
+                {
+                    "resolved"
+                } else {
+                    "open"
+                };
+
                 tx.execute(
                     "UPDATE review_thread
-                     SET source = ?1, severity = ?2, status = 'open', title = ?3, rule_code = ?4,
-                         anchor_json = ?5, suggested_intent_json = ?6, suggested_fix_label = ?7,
-                         applied_commit = NULL, updated_at_ms = ?8
-                     WHERE id = ?9",
+                     SET source = ?1, severity = ?2, status = ?3, title = ?4, rule_code = ?5,
+                         anchor_json = ?6, suggested_intent_json = ?7, suggested_fix_label = ?8,
+                         applied_commit = CASE WHEN ?3 = 'open' THEN NULL ELSE applied_commit END,
+                         updated_at_ms = ?9
+                     WHERE id = ?10",
                     params![
                         spec.source.as_str(),
                         spec.severity.as_str(),
+                        next_status,
                         spec.title,
                         spec.rule_code,
                         anchor_json,
@@ -1309,15 +1416,10 @@ impl VcsStore {
                         thread_id
                     ],
                 )?;
-                let first_comment: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT id, body FROM review_comment WHERE thread_id = ?1 ORDER BY created_at_ms ASC, rowid ASC LIMIT 1",
-                        params![thread_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
                 if let Some((cid, prev_body)) = first_comment {
-                    if prev_body != spec.body || prev_status == "resolved" {
+                    if prev_body != spec.body
+                        || (next_status == "open" && prev_status == "resolved")
+                    {
                         tx.execute(
                             "UPDATE review_comment SET body = ?1 WHERE id = ?2",
                             params![spec.body, cid],

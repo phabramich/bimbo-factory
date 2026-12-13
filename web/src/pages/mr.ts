@@ -73,13 +73,17 @@ export async function renderMrPage(
   let headPlan: RenderPlan;
   let headCommitInfo: CommitDetailResponse;
 
-  const loadAll = async () => {
-    detail = await api.getMr(slug, mrNumber);
+  const refreshPlans = async () => {
     [basePlan, headPlan, headCommitInfo] = await Promise.all([
-      api.getCommitRenderPlan(slug, detail.mr.baseCommit),
-      api.getCommitRenderPlan(slug, detail.mr.headCommit),
+      api.getMrRenderPlan(slug, mrNumber, 'base'),
+      api.getMrRenderPlan(slug, mrNumber, 'head'),
       api.getCommit(slug, detail.mr.headCommit),
     ]);
+  };
+
+  const loadAll = async () => {
+    detail = await api.getMr(slug, mrNumber);
+    await refreshPlans();
   };
 
   try {
@@ -117,14 +121,19 @@ export async function renderMrPage(
     const gates = detail.latestGateRun?.gates ?? [];
     const tep = detail.tepDiff;
     const isMerged = detail.mr.status === 'merged';
+    const isClosed = detail.mr.status === 'closed';
     const hasConflicts = detail.mergeCheck.conflicts.length > 0;
     const allConflictsChosen = detail.mergeCheck.conflicts.every(
       (c) => conflictChoices[c.entityId] !== undefined,
     );
     const blockingGateFailed = gates.some((g) => g.blocking && g.status === 'fail');
+    const blockingHumanThread = detail.threads.some(
+      (t) => t.source === 'human' && t.status === 'open' && t.severity === 'blocker',
+    );
     const mergeReady =
       detail.mr.status === 'open' &&
       !blockingGateFailed &&
+      !blockingHumanThread &&
       (!hasConflicts || allConflictsChosen);
 
     root.innerHTML = `
@@ -133,9 +142,10 @@ export async function renderMrPage(
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span class="mono badge badge-muted">!${detail.mr.number}</span>
             <h1 class="page-title" style="font-size:20px;">${esc(detail.mr.title)}</h1>
-            <span class="badge ${isMerged ? 'badge-info' : detail.mergeCheck.canMerge ? 'badge-pass' : 'badge-warn'}">
-              ${isMerged ? 'Merged' : detail.mergeCheck.canMerge ? 'Ready to Merge' : 'Review / Blocked'}
+            <span class="badge ${isMerged ? 'badge-info' : isClosed ? 'badge-muted' : detail.mergeCheck.canMerge ? 'badge-pass' : 'badge-warn'}">
+              ${isMerged ? 'Merged' : isClosed ? 'Closed' : detail.mergeCheck.canMerge ? 'Ready to Merge' : 'Review / Blocked'}
             </span>
+            <span class="badge badge-muted mono">${esc(detail.evaluationMode)}</span>
           </div>
           <p class="page-subtitle">
             <span class="mono">${esc(detail.mr.sourceBranch)}</span> (${esc(detail.mr.headCommit.slice(0, 8))})
@@ -146,7 +156,7 @@ export async function renderMrPage(
         <div class="actions-row">
           <button class="btn" id="btn-recheck">↻ Перезапустить CI + AI</button>
           ${
-            !isMerged && openFixesCount > 0
+            detail.mr.status === 'open' && openFixesCount > 0
               ? `<button class="btn btn-amber" id="btn-apply-all">⚡ Применить все AI-фиксы (${openFixesCount})</button>`
               : ''
           }
@@ -155,6 +165,13 @@ export async function renderMrPage(
           </a>
           ${
             !isMerged
+              ? `<button class="btn" id="btn-toggle-status">
+                   ${isClosed ? 'Переоткрыть MR' : 'Закрыть MR'}
+                 </button>`
+              : ''
+          }
+          ${
+            detail.mr.status === 'open'
               ? `<button class="btn btn-emerald" id="btn-merge" ${mergeReady ? '' : 'disabled'} title="${esc(detail.mergeCheck.blockedReasons.join(' | '))}">
                    Merge в ${esc(detail.mr.targetBranch)}
                  </button>`
@@ -162,6 +179,16 @@ export async function renderMrPage(
           }
         </div>
       </div>
+
+      ${
+        !isMerged && detail.sourceDirty.isDirty
+          ? `<div class="card" style="padding:10px 14px;margin-bottom:10px;background:var(--amber-bg);border-color:#fde68a;color:#92400e;font-size:13px;">
+               <b>В 3D Studio есть незакоммиченные правки ветки ${esc(detail.mr.sourceBranch)}:</b>
+               +${detail.sourceDirty.added} ~${detail.sourceDirty.modified} -${detail.sourceDirty.deleted} (rev ${detail.sourceDirty.liveRevision}).
+               Закоммитьте их на странице ветки, чтобы обновить MR и разблокировать авто-фиксы.
+             </div>`
+          : ''
+      }
 
       ${
         !isMerged && detail.mergeCheck.blockedReasons.length > 0
@@ -350,7 +377,6 @@ export async function renderMrPage(
     root.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         viewMode = btn.dataset.vmode as DiffViewMode;
-        vp.setSceneData(basePlan, headPlan, detail.diff);
         vp.setViewMode(viewMode);
         root.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
           b.classList.toggle('btn-primary', b.dataset.vmode === viewMode);
@@ -396,12 +422,20 @@ export async function renderMrPage(
     root.querySelector('#btn-recheck')?.addEventListener('click', async () => {
       try {
         detail = await api.checkMr(slug, mrNumber);
-        [basePlan, headPlan, headCommitInfo] = await Promise.all([
-          api.getCommitRenderPlan(slug, detail.mr.baseCommit),
-          api.getCommitRenderPlan(slug, detail.mr.headCommit),
-          api.getCommit(slug, detail.mr.headCommit),
-        ]);
+        await refreshPlans();
         ctx.toast('Гейты CI + AI перепроверены');
+        renderPage();
+      } catch (err) {
+        ctx.toast(String(err), true);
+      }
+    });
+
+    root.querySelector('#btn-toggle-status')?.addEventListener('click', async () => {
+      const nextStatus = detail.mr.status === 'closed' ? 'open' : 'closed';
+      try {
+        detail = await api.setMrStatus(slug, mrNumber, nextStatus);
+        await refreshPlans();
+        ctx.toast(nextStatus === 'closed' ? `MR !${mrNumber} закрыт` : `MR !${mrNumber} переоткрыт`);
         renderPage();
       } catch (err) {
         ctx.toast(String(err), true);
@@ -411,11 +445,7 @@ export async function renderMrPage(
     root.querySelector('#btn-apply-all')?.addEventListener('click', async () => {
       try {
         detail = await api.applyAllFixes(slug, mrNumber);
-        [basePlan, headPlan, headCommitInfo] = await Promise.all([
-          api.getCommitRenderPlan(slug, detail.mr.baseCommit),
-          api.getCommitRenderPlan(slug, detail.mr.headCommit),
-          api.getCommit(slug, detail.mr.headCommit),
-        ]);
+        await refreshPlans();
         ctx.toast('Все AI-фиксы применены в ветку, гейты обновлены');
         renderPage();
       } catch (err) {
@@ -430,11 +460,7 @@ export async function renderMrPage(
           conflictResolutions: conflictChoices,
         });
         detail = res.detail;
-        [basePlan, headPlan, headCommitInfo] = await Promise.all([
-          api.getCommitRenderPlan(slug, detail.mr.baseCommit),
-          api.getCommitRenderPlan(slug, detail.mr.headCommit),
-          api.getCommit(slug, detail.mr.headCommit),
-        ]);
+        await refreshPlans();
         ctx.toast(`MR !${mrNumber} успешно слит в ${detail.mr.targetBranch}!`);
         renderPage();
       } catch (err) {
@@ -605,11 +631,7 @@ export async function renderMrPage(
           const tid = btn.dataset.fixThread ?? '';
           try {
             detail = await api.applyThreadFix(slug, mrNumber, tid);
-            [basePlan, headPlan, headCommitInfo] = await Promise.all([
-              api.getCommitRenderPlan(slug, detail.mr.baseCommit),
-              api.getCommitRenderPlan(slug, detail.mr.headCommit),
-              api.getCommit(slug, detail.mr.headCommit),
-            ]);
+            await refreshPlans();
             ctx.toast('Авто-фикс применён и проверен гейтами');
             renderPage();
           } catch (err) {

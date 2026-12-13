@@ -214,7 +214,8 @@ export async function renderRepoPage(
                     }
                     ${
                       !b.protected
-                        ? `<button class="btn btn-sm" data-mr-branch="${esc(b.name)}">Открыть MR</button>`
+                        ? `<button class="btn btn-sm" data-mr-branch="${esc(b.name)}">Открыть MR</button>
+                           <button class="btn btn-sm" style="color:var(--red);" data-delete-branch="${esc(b.name)}">Удалить</button>`
                         : ''
                     }
                   </div>
@@ -255,6 +256,19 @@ export async function renderRepoPage(
 
     el.querySelectorAll<HTMLButtonElement>('[data-mr-branch]').forEach((btn) => {
       btn.addEventListener('click', () => openMrModal(btn.dataset.mrBranch ?? ''));
+    });
+
+    el.querySelectorAll<HTMLButtonElement>('[data-delete-branch]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const bname = btn.dataset.deleteBranch ?? '';
+        try {
+          await api.deleteBranch(slug, bname);
+          ctx.toast(`Ветка ${bname} удалена`);
+          await renderRepoPage(root, slug, ctx, 'branches');
+        } catch (err) {
+          ctx.toast(String(err), true);
+        }
+      });
     });
   };
 

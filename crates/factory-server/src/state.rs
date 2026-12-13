@@ -1,16 +1,31 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bimbo_engine::{BimEngine, CommitMetadata, CommitResult};
-use bimbo_schema::{collect_touched_ids, BimboModel};
+use bimbo_schema::{collect_touched_ids, BimboModel, ValidationError};
 use bimbo_server::WsHub;
 use factory_gates::run_mr_pipeline;
 use factory_vcs::{
-    diff_models, model_diff_to_patch, DirtyStatus, MergeRequestRecord, VcsError, VcsStore,
+    diff_models, find_lca, model_diff_to_patch, three_way_merge, DirtyStatus, MergeConflict,
+    MergeOutcome, MergeRequestRecord, MergeRequestStatus, VcsError, VcsStore,
 };
 use uuid::Uuid;
 
 use crate::error::FactoryApiError;
+
+#[derive(Clone, Debug)]
+pub struct MrEvalContext {
+    pub mr: MergeRequestRecord,
+    pub source_workspace_doc_id: String,
+    pub base_model: BimboModel,
+    pub eval_head_model: BimboModel,
+    pub eval_head_label: String,
+    pub lca_commit: Option<String>,
+    pub conflicts: Vec<MergeConflict>,
+    pub merge_validation_errors: Vec<ValidationError>,
+    pub evaluation_mode: String,
+}
 
 #[derive(Clone)]
 pub struct FactoryState {
@@ -146,30 +161,120 @@ impl FactoryState {
         }
     }
 
+    /// Resolves the comparison pair (`base_model` -> `eval_head_model`) for an MR.
+    /// Open MRs with no 3-way conflicts evaluate the Merged Result (`target` -> `three_way_merge(lca, target, source)`)
+    /// so cross-branch clashes are caught and changes in `target` never appear as spurious deletions.
+    pub fn resolve_mr_models(
+        &self,
+        repo_id: &str,
+        mr_number: u64,
+        sync_refs: bool,
+    ) -> Result<MrEvalContext, FactoryApiError> {
+        let mut vcs = self.lock_vcs()?;
+        let mut mr = vcs.get_mr_by_number(repo_id, mr_number)?;
+        let src_branch = vcs.get_branch(repo_id, &mr.source_branch)?;
+        let tgt_branch = vcs.get_branch(repo_id, &mr.target_branch)?;
+
+        if mr.status != MergeRequestStatus::Open {
+            let base_model = vcs.load_model(repo_id, &mr.base_commit)?;
+            let head_hash = mr
+                .merge_commit
+                .as_deref()
+                .unwrap_or(&mr.head_commit)
+                .to_owned();
+            let eval_head_model = vcs.load_model(repo_id, &head_hash)?;
+            return Ok(MrEvalContext {
+                source_workspace_doc_id: src_branch.workspace_doc_id,
+                base_model,
+                eval_head_model,
+                eval_head_label: head_hash,
+                lca_commit: find_lca(&vcs, repo_id, &mr.base_commit, &mr.head_commit)?,
+                conflicts: Vec::new(),
+                merge_validation_errors: Vec::new(),
+                evaluation_mode: if mr.status == MergeRequestStatus::Merged {
+                    "historicalMerge".to_owned()
+                } else {
+                    "closedSnapshot".to_owned()
+                },
+                mr,
+            });
+        }
+
+        if sync_refs
+            && (mr.base_commit != tgt_branch.head_commit
+                || mr.head_commit != src_branch.head_commit)
+        {
+            mr = vcs.sync_mr_refs(
+                repo_id,
+                &mr.id,
+                &tgt_branch.head_commit,
+                &src_branch.head_commit,
+            )?;
+        }
+
+        let target_model = vcs.load_model(repo_id, &tgt_branch.head_commit)?;
+        let source_model = vcs.load_model(repo_id, &src_branch.head_commit)?;
+        let lca_commit = find_lca(
+            &vcs,
+            repo_id,
+            &tgt_branch.head_commit,
+            &src_branch.head_commit,
+        )?;
+        let lca_model = match &lca_commit {
+            Some(h) => vcs.load_model(repo_id, h)?,
+            None => BimboModel::empty_site("site:main", "Site"),
+        };
+
+        match three_way_merge(&lca_model, &target_model, &source_model, &BTreeMap::new())? {
+            MergeOutcome::Clean { model: merged } => Ok(MrEvalContext {
+                source_workspace_doc_id: src_branch.workspace_doc_id,
+                base_model: target_model,
+                eval_head_model: merged,
+                eval_head_label: src_branch.head_commit,
+                lca_commit,
+                conflicts: Vec::new(),
+                merge_validation_errors: Vec::new(),
+                evaluation_mode: "mergedResult".to_owned(),
+                mr,
+            }),
+            MergeOutcome::Conflicts { conflicts } => Ok(MrEvalContext {
+                source_workspace_doc_id: src_branch.workspace_doc_id,
+                base_model: lca_model,
+                eval_head_model: source_model,
+                eval_head_label: src_branch.head_commit,
+                lca_commit,
+                conflicts,
+                merge_validation_errors: Vec::new(),
+                evaluation_mode: "conflictFallback".to_owned(),
+                mr,
+            }),
+            MergeOutcome::ValidationFailed { errors } => Ok(MrEvalContext {
+                source_workspace_doc_id: src_branch.workspace_doc_id,
+                base_model: lca_model,
+                eval_head_model: source_model,
+                eval_head_label: src_branch.head_commit,
+                lca_commit,
+                conflicts: Vec::new(),
+                merge_validation_errors: errors,
+                evaluation_mode: "conflictFallback".to_owned(),
+                mr,
+            }),
+        }
+    }
+
     pub fn run_and_store_gates_for_mr(
         &self,
         repo_id: &str,
         mr_number: u64,
     ) -> Result<MergeRequestRecord, FactoryApiError> {
-        let (mr, base_model, head_model, standards) = {
-            let mut vcs = self.lock_vcs()?;
-            let mut mr = vcs.get_mr_by_number(repo_id, mr_number)?;
-            let src = vcs.get_branch(repo_id, &mr.source_branch)?;
-            let tgt = vcs.get_branch(repo_id, &mr.target_branch)?;
-            if mr.base_commit != tgt.head_commit || mr.head_commit != src.head_commit {
-                mr = vcs.sync_mr_refs(repo_id, &mr.id, &tgt.head_commit, &src.head_commit)?;
-            }
-            let base_model = vcs.load_model(repo_id, &mr.base_commit)?;
-            let head_model = vcs.load_model(repo_id, &mr.head_commit)?;
-            let standards = vcs.get_standards(repo_id)?;
-            (mr, base_model, head_model, standards)
-        };
+        let ctx = self.resolve_mr_models(repo_id, mr_number, true)?;
+        let standards = self.lock_vcs()?.get_standards(repo_id)?;
 
         let out = run_mr_pipeline(
-            &base_model,
-            &head_model,
-            Some(mr.base_commit.clone()),
-            mr.head_commit.clone(),
+            &ctx.base_model,
+            &ctx.eval_head_model,
+            Some(ctx.mr.base_commit.clone()),
+            ctx.eval_head_label.clone(),
             &standards,
         )?;
 
@@ -181,18 +286,18 @@ impl FactoryState {
         {
             let mut vcs = self.lock_vcs()?;
             vcs.save_gate_run(
-                &mr.id,
-                &mr.base_commit,
-                &mr.head_commit,
+                &ctx.mr.id,
+                &ctx.mr.base_commit,
+                &ctx.mr.head_commit,
                 out.overall_status,
                 &out.gates,
                 &tep_val,
                 &clash_val,
             )?;
-            vcs.sync_bot_threads(&mr.id, &out.bot_threads)?;
+            vcs.sync_bot_threads(&ctx.mr.id, &out.bot_threads)?;
         }
 
-        Ok(mr)
+        Ok(ctx.mr)
     }
 
     pub fn refresh_open_mrs_for_branch(

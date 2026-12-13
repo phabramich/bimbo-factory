@@ -101,6 +101,12 @@ pub struct ResetBranchRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeleteBranchRequest {
+    pub branch: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BranchIntentRequest {
     pub branch: String,
     pub intent: Intent,
@@ -170,6 +176,21 @@ pub struct RenderQuery {
     pub openings: Option<bool>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MrRenderPlanQuery {
+    pub side: Option<String>,
+    pub spaces: Option<bool>,
+    pub grid: Option<bool>,
+    pub openings: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMrStatusRequest {
+    pub status: MergeRequestStatus,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitDetailResponse {
@@ -224,6 +245,8 @@ pub struct MrDetailResponse {
     pub threads: Vec<ReviewThreadRecord>,
     pub merge_check: MergeCheckInfo,
     pub source_workspace_doc_id: String,
+    pub source_dirty: DirtyStatus,
+    pub evaluation_mode: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -264,6 +287,8 @@ pub struct ResolveThreadRequest {
 pub struct ApplyFixRequest {
     #[serde(default)]
     pub actor: Option<String>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -299,69 +324,29 @@ fn build_mr_detail(
     slug: &str,
     number: u64,
 ) -> Result<MrDetailResponse, FactoryApiError> {
-    let (
-        repo,
-        mr,
-        latest_gate_run,
-        threads,
-        base_model,
-        head_model,
-        target_model,
-        source_model,
-        lca_commit,
-        lca_model,
-        source_workspace_doc_id,
-    ) = {
+    let repo = state.lock_vcs()?.get_repo_by_slug(slug)?;
+    let ctx = state.resolve_mr_models(&repo.id, number, false)?;
+    let (latest_gate_run, threads) = {
         let vcs = state.lock_vcs()?;
-        let repo = vcs.get_repo_by_slug(slug)?;
-        let mr = vcs.get_mr_by_number(&repo.id, number)?;
-        let latest_gate_run = vcs.latest_gate_run(&mr.id)?;
-        let threads = vcs.list_threads(&mr.id)?;
-        let base_model = vcs.load_model(&repo.id, &mr.base_commit)?;
-        let head_model = vcs.load_model(&repo.id, &mr.head_commit)?;
-        let src_branch = vcs.get_branch(&repo.id, &mr.source_branch)?;
-        let tgt_branch = vcs.get_branch(&repo.id, &mr.target_branch)?;
-        let target_model = vcs.load_model(&repo.id, &tgt_branch.head_commit)?;
-        let source_model = vcs.load_model(&repo.id, &src_branch.head_commit)?;
-        let lca_commit = find_lca(
-            &vcs,
-            &repo.id,
-            &tgt_branch.head_commit,
-            &src_branch.head_commit,
-        )?;
-        let lca_model = match &lca_commit {
-            Some(h) => vcs.load_model(&repo.id, h)?,
-            None => BimboModel::empty_site("site:main", "Site"),
-        };
-        (
-            repo,
-            mr,
-            latest_gate_run,
-            threads,
-            base_model,
-            head_model,
-            target_model,
-            source_model,
-            lca_commit,
-            lca_model,
-            src_branch.workspace_doc_id,
-        )
+        let latest_gate_run = vcs.latest_gate_run(&ctx.mr.id)?;
+        let threads = vcs.list_threads(&ctx.mr.id)?;
+        (latest_gate_run, threads)
     };
+    let source_dirty =
+        state.branch_dirty_status(&repo.id, &ctx.mr.head_commit, &ctx.source_workspace_doc_id)?;
 
     let diff = diff_models(
-        &base_model,
-        &head_model,
-        Some(mr.base_commit.clone()),
-        mr.head_commit.clone(),
+        &ctx.base_model,
+        &ctx.eval_head_model,
+        Some(ctx.mr.base_commit.clone()),
+        ctx.eval_head_label.clone(),
     )?;
-    let tep_diff = compute_tep_diff(&base_model, &head_model);
-    let delta_clashes = compute_delta_clashes(&base_model, &head_model);
+    let tep_diff = compute_tep_diff(&ctx.base_model, &ctx.eval_head_model);
+    let delta_clashes = compute_delta_clashes(&ctx.base_model, &ctx.eval_head_model);
 
     let mut blocked_reasons = Vec::new();
-    let mut conflicts = Vec::new();
-
-    if mr.status != MergeRequestStatus::Open {
-        blocked_reasons.push(format!("MR уже находится в статусе {:?}", mr.status));
+    if ctx.mr.status != MergeRequestStatus::Open {
+        blocked_reasons.push(format!("MR уже находится в статусе {:?}", ctx.mr.status));
     }
     match &latest_gate_run {
         None => blocked_reasons.push("Гейты проверки ещё не запускались".to_owned()),
@@ -374,25 +359,38 @@ fn build_mr_detail(
         }
     }
 
-    match three_way_merge(&lca_model, &target_model, &source_model, &BTreeMap::new())? {
-        MergeOutcome::Clean { .. } => {}
-        MergeOutcome::Conflicts { conflicts: c } => {
-            blocked_reasons.push(format!("Обнаружены 3-way конфликты ({})", c.len()));
-            conflicts = c;
-        }
-        MergeOutcome::ValidationFailed { errors } => {
-            blocked_reasons.push(format!(
-                "Объединённая модель не проходит валидацию ({} ошибок)",
-                errors.len()
-            ));
-        }
+    let open_human_blockers = threads
+        .iter()
+        .filter(|t| {
+            t.source == ReviewSource::Human
+                && t.status == ThreadStatus::Open
+                && t.severity == ReviewSeverity::Blocker
+        })
+        .count();
+    if open_human_blockers > 0 {
+        blocked_reasons.push(format!(
+            "Есть открытые Blocker-замечания ревьюверов ({open_human_blockers})"
+        ));
     }
 
-    let can_merge = mr.status == MergeRequestStatus::Open && blocked_reasons.is_empty();
+    if !ctx.conflicts.is_empty() {
+        blocked_reasons.push(format!(
+            "Обнаружены 3-way конфликты ({})",
+            ctx.conflicts.len()
+        ));
+    }
+    if !ctx.merge_validation_errors.is_empty() {
+        blocked_reasons.push(format!(
+            "Объединённая модель не проходит валидацию ({} ошибок)",
+            ctx.merge_validation_errors.len()
+        ));
+    }
+
+    let can_merge = ctx.mr.status == MergeRequestStatus::Open && blocked_reasons.is_empty();
 
     Ok(MrDetailResponse {
         repo,
-        mr,
+        mr: ctx.mr,
         latest_gate_run,
         diff,
         tep_diff,
@@ -400,11 +398,13 @@ fn build_mr_detail(
         threads,
         merge_check: MergeCheckInfo {
             can_merge,
-            lca_commit,
-            conflicts,
+            lca_commit: ctx.lca_commit,
+            conflicts: ctx.conflicts,
             blocked_reasons,
         },
-        source_workspace_doc_id,
+        source_workspace_doc_id: ctx.source_workspace_doc_id,
+        source_dirty,
+        evaluation_mode: ctx.evaluation_mode,
     })
 }
 
@@ -572,6 +572,20 @@ pub async fn reset_branch_workspace(
     };
     state.sync_workspace_to_model(&branch.workspace_doc_id, &head_model, "reset")?;
     Ok(Json(build_branch_view(&state, &repo_id, branch)?))
+}
+
+pub async fn delete_branch(
+    State(state): State<FactoryState>,
+    Path(slug): Path<String>,
+    Json(req): Json<DeleteBranchRequest>,
+) -> Result<StatusCode, FactoryApiError> {
+    let ws_doc_id = {
+        let mut vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        vcs.delete_branch(&repo.id, &req.branch)?
+    };
+    let _ = state.engine.delete_document(&ws_doc_id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn apply_intent_to_branch(
@@ -987,6 +1001,44 @@ pub async fn check_mr(
     Ok(Json(build_mr_detail(&state, &slug, number)?))
 }
 
+pub async fn get_mr_render_plan(
+    State(state): State<FactoryState>,
+    Path((slug, number)): Path<(String, u64)>,
+    Query(query): Query<MrRenderPlanQuery>,
+) -> Result<Json<RenderPlan>, FactoryApiError> {
+    let repo_id = state.lock_vcs()?.get_repo_by_slug(&slug)?.id;
+    let ctx = state.resolve_mr_models(&repo_id, number, false)?;
+    let model = match query.side.as_deref() {
+        Some("base") => &ctx.base_model,
+        _ => &ctx.eval_head_model,
+    };
+    let opts = RenderPlanOptions {
+        include_spaces: query.spaces.unwrap_or(true),
+        include_openings: query.openings.unwrap_or(true),
+        include_grid: query.grid.unwrap_or(true),
+        ..RenderPlanOptions::default()
+    };
+    Ok(Json(build_render_plan(model, &opts)))
+}
+
+pub async fn set_mr_status(
+    State(state): State<FactoryState>,
+    Path((slug, number)): Path<(String, u64)>,
+    Json(req): Json<SetMrStatusRequest>,
+) -> Result<Json<MrDetailResponse>, FactoryApiError> {
+    let repo_id = {
+        let mut vcs = state.lock_vcs()?;
+        let repo = vcs.get_repo_by_slug(&slug)?;
+        let mr = vcs.get_mr_by_number(&repo.id, number)?;
+        vcs.set_mr_status(&repo.id, &mr.id, req.status)?;
+        repo.id
+    };
+    if req.status == MergeRequestStatus::Open {
+        state.run_and_store_gates_for_mr(&repo_id, number)?;
+    }
+    Ok(Json(build_mr_detail(&state, &slug, number)?))
+}
+
 pub async fn create_mr_thread(
     State(state): State<FactoryState>,
     Path((slug, number)): Path<(String, u64)>,
@@ -1052,9 +1104,8 @@ pub async fn apply_thread_fix(
     Path((slug, number, thread_id)): Path<(String, u64, String)>,
     req: Option<Json<ApplyFixRequest>>,
 ) -> Result<Json<MrDetailResponse>, FactoryApiError> {
-    let actor = req
-        .and_then(|r| r.0.actor)
-        .unwrap_or_else(|| "ai-autofix-bot".to_owned());
+    let body = req.map(|r| r.0).unwrap_or_default();
+    let actor = body.actor.unwrap_or_else(|| "ai-autofix-bot".to_owned());
     let (repo_id, mr, branch, thread, head_model) = {
         let vcs = state.lock_vcs()?;
         let repo = vcs.get_repo_by_slug(&slug)?;
@@ -1071,6 +1122,20 @@ pub async fn apply_thread_fix(
             "MR_NOT_OPEN",
             "Невозможно применить фикс к закрытому/слитому MR",
         ));
+    }
+
+    let dirty =
+        state.branch_dirty_status(&repo_id, &branch.head_commit, &branch.workspace_doc_id)?;
+    if dirty.is_dirty && !body.force {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "WORKSPACE_DIRTY",
+            format!(
+                "В рабочей области ветки '{}' есть незакоммиченные правки в 3D Studio (+{} ~{} -{}). Закоммитьте или сбросьте их перед применением авто-фикса.",
+                branch.name, dirty.added, dirty.modified, dirty.deleted
+            ),
+        )
+        .with_details(json!(dirty)));
     }
 
     let intent_val = thread.suggested_intent.ok_or_else(|| {
@@ -1128,9 +1193,8 @@ pub async fn apply_all_fixes(
     Path((slug, number)): Path<(String, u64)>,
     req: Option<Json<ApplyFixRequest>>,
 ) -> Result<Json<MrDetailResponse>, FactoryApiError> {
-    let actor = req
-        .and_then(|r| r.0.actor)
-        .unwrap_or_else(|| "ai-autofix-bot".to_owned());
+    let body = req.map(|r| r.0).unwrap_or_default();
+    let actor = body.actor.unwrap_or_else(|| "ai-autofix-bot".to_owned());
     let (repo_id, mr, branch, threads, mut working_model) = {
         let vcs = state.lock_vcs()?;
         let repo = vcs.get_repo_by_slug(&slug)?;
@@ -1147,6 +1211,20 @@ pub async fn apply_all_fixes(
             "MR_NOT_OPEN",
             "Невозможно применить фиксы к закрытому/слитому MR",
         ));
+    }
+
+    let dirty =
+        state.branch_dirty_status(&repo_id, &branch.head_commit, &branch.workspace_doc_id)?;
+    if dirty.is_dirty && !body.force {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "WORKSPACE_DIRTY",
+            format!(
+                "В рабочей области ветки '{}' есть незакоммиченные правки в 3D Studio (+{} ~{} -{}). Закоммитьте или сбросьте их перед применением авто-фиксов.",
+                branch.name, dirty.added, dirty.modified, dirty.deleted
+            ),
+        )
+        .with_details(json!(dirty)));
     }
 
     let mut applied_thread_ids = Vec::new();
@@ -1232,13 +1310,22 @@ pub async fn merge_mr(
     let repo_id = state.lock_vcs()?.get_repo_by_slug(&slug)?.id;
     state.run_and_store_gates_for_mr(&repo_id, number)?;
 
-    let (mr, src_branch, tgt_branch, latest_gate) = {
+    let (mr, src_branch, tgt_branch, latest_gate, open_human_blockers) = {
         let vcs = state.lock_vcs()?;
         let mr = vcs.get_mr_by_number(&repo_id, number)?;
         let src_branch = vcs.get_branch(&repo_id, &mr.source_branch)?;
         let tgt_branch = vcs.get_branch(&repo_id, &mr.target_branch)?;
         let latest_gate = vcs.latest_gate_run(&mr.id)?;
-        (mr, src_branch, tgt_branch, latest_gate)
+        let open_human_blockers = vcs
+            .list_threads(&mr.id)?
+            .into_iter()
+            .filter(|t| {
+                t.source == ReviewSource::Human
+                    && t.status == ThreadStatus::Open
+                    && t.severity == ReviewSeverity::Blocker
+            })
+            .count();
+        (mr, src_branch, tgt_branch, latest_gate, open_human_blockers)
     };
 
     if mr.status != MergeRequestStatus::Open {
@@ -1246,6 +1333,14 @@ pub async fn merge_mr(
             StatusCode::CONFLICT,
             "MR_NOT_OPEN",
             format!("MR !{number} уже имеет статус {:?}", mr.status),
+        ));
+    }
+
+    if open_human_blockers > 0 {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "MERGE_BLOCKED_BY_THREADS",
+            format!("Слияние заблокировано: есть открытые Blocker-замечания ревьюверов ({open_human_blockers})"),
         ));
     }
 

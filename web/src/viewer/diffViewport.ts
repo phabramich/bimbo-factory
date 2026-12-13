@@ -39,6 +39,7 @@ export class DiffViewport {
   private readonly ghostGroup = new THREE.Group();
   private readonly deletedGroup = new THREE.Group();
   private readonly contextGroup = new THREE.Group();
+  private readonly headOnlyGroup = new THREE.Group();
   private readonly baseOnlyGroup = new THREE.Group();
   private readonly linesGroup = new THREE.Group();
   private readonly highlightGroup = new THREE.Group();
@@ -104,6 +105,7 @@ export class DiffViewport {
 
     this.scene.add(
       this.contextGroup,
+      this.headOnlyGroup,
       this.baseOnlyGroup,
       this.ghostGroup,
       this.deletedGroup,
@@ -149,7 +151,13 @@ export class DiffViewport {
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(ndc, this.camera);
     const targets: THREE.Object3D[] = [];
-    for (const grp of [this.addedGroup, this.modifiedGroup, this.contextGroup, this.baseOnlyGroup]) {
+    for (const grp of [
+      this.addedGroup,
+      this.modifiedGroup,
+      this.contextGroup,
+      this.headOnlyGroup,
+      this.baseOnlyGroup,
+    ]) {
       if (grp.visible) {
         targets.push(grp);
       }
@@ -176,12 +184,18 @@ export class DiffViewport {
     this.renderer.domElement.style.cursor = enabled ? 'crosshair' : 'grab';
   }
 
-  setSceneData(basePlan: RenderPlan, headPlan: RenderPlan, diff: SemanticDiff): void {
+  setSceneData(
+    basePlan: RenderPlan,
+    headPlan: RenderPlan,
+    diff: SemanticDiff,
+    preserveCamera = false,
+  ): void {
     this.clearGroup(this.addedGroup);
     this.clearGroup(this.modifiedGroup);
     this.clearGroup(this.ghostGroup);
     this.clearGroup(this.deletedGroup);
     this.clearGroup(this.contextGroup);
+    this.clearGroup(this.headOnlyGroup);
     this.clearGroup(this.baseOnlyGroup);
     this.clearGroup(this.linesGroup);
     this.clearGroup(this.highlightGroup);
@@ -194,15 +208,13 @@ export class DiffViewport {
 
     for (const m of headPlan.meshes) {
       this.headMeshesById.set(m.entityId, m);
+      this.headOnlyGroup.add(this.buildMeshObject(m, m.color, Math.min(m.opacity, 0.95), false));
       if (addedIds.has(m.entityId)) {
         this.addedGroup.add(this.buildMeshObject(m, '#16a34a', 0.94, false));
       } else if (modifiedIds.has(m.entityId)) {
         this.modifiedGroup.add(this.buildMeshObject(m, '#f59e0b', 0.94, false));
       } else {
-        const useOriginal = this.viewMode !== 'diff';
-        const color = useOriginal ? m.color : '#cbd5e1';
-        const opacity = useOriginal ? Math.min(m.opacity, 0.95) : Math.min(m.opacity, 0.3);
-        this.contextGroup.add(this.buildMeshObject(m, color, opacity, !useOriginal));
+        this.contextGroup.add(this.buildMeshObject(m, '#cbd5e1', Math.min(m.opacity, 0.3), true));
       }
     }
 
@@ -234,7 +246,9 @@ export class DiffViewport {
     }
     this.worldBox = box;
     this.applyVisibility();
-    this.fitAll();
+    if (!preserveCamera) {
+      this.fitAll();
+    }
   }
 
   private buildMeshObject(
@@ -339,6 +353,7 @@ export class DiffViewport {
       this.ghostGroup,
       this.deletedGroup,
       this.contextGroup,
+      this.headOnlyGroup,
       this.baseOnlyGroup,
     ]) {
       grp.traverse((obj) => {
@@ -365,13 +380,15 @@ export class DiffViewport {
       this.deletedGroup.visible = true;
       this.ghostGroup.visible = this.showGhost;
       this.contextGroup.visible = this.showContext;
+      this.headOnlyGroup.visible = false;
       this.baseOnlyGroup.visible = false;
     } else if (this.viewMode === 'head') {
-      this.addedGroup.visible = true;
-      this.modifiedGroup.visible = true;
+      this.addedGroup.visible = false;
+      this.modifiedGroup.visible = false;
       this.deletedGroup.visible = false;
       this.ghostGroup.visible = false;
-      this.contextGroup.visible = true;
+      this.contextGroup.visible = false;
+      this.headOnlyGroup.visible = true;
       this.baseOnlyGroup.visible = false;
     } else {
       this.addedGroup.visible = false;
@@ -379,6 +396,7 @@ export class DiffViewport {
       this.deletedGroup.visible = false;
       this.ghostGroup.visible = false;
       this.contextGroup.visible = false;
+      this.headOnlyGroup.visible = false;
       this.baseOnlyGroup.visible = true;
     }
   }

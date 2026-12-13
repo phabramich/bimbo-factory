@@ -523,7 +523,7 @@ pub fn run_ai_review(
         tep.efficiency_k1.delta,
         func_summary,
         if recommendations.is_empty() {
-            "критических замечаний нет, модель соответствует стандартам и готова к проверке человеком и merge."
+            "критических замечаний нет, модель соответствует стандартам и готова к проверке человеком и merge"
                 .to_owned()
         } else {
             recommendations.join("; ")
