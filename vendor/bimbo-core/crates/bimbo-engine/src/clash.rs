@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use bimbo_schema::{
     Aabb3, BimboModel, ComponentCategory, ConnectorSpecs, Curve2, Curve3, Entity, EntityId,
     FootingGeometry, HostPlacement, MepDomain, MepNodeEntity, MepNodeKind, MepSegmentEntity,
-    MepSegmentKind, MepSystemEntity, MepSystemSpecs, ModelIndex, OpeningPlacement, Placement2,
-    Placement3, Point2, Point3, Polygon2, PortRef, Profile2, SectionJustify, WallEntity,
+    MepSegmentKind, MepSystemEntity, MepSystemSpecs, ModelIndex, OpeningEntity, OpeningPlacement,
+    Placement2, Placement3, Point2, Point3, Polygon2, PortRef, Profile2, SectionJustify,
+    StairEntity, StairPart, WallEntity,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,9 @@ pub enum ClashKind {
     MepStructural,
     MepArchitectural,
     MepMep,
+    StructuralArchitectural,
+    ArchitecturalArchitectural,
+    StructuralStructural,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -202,6 +206,25 @@ fn electrical_port_load(index: &ModelIndex<'_>, port: &PortRef) -> Option<f64> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StructuralKind {
+    Wall,
+    Slab,
+    Column,
+    Member { is_lintel: bool },
+    Footing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchKind {
+    Wall,
+    Slab,
+    Stair { z_min_mm: i64, z_max_mm: i64 },
+    Opening,
+    Instance { is_free: bool },
+    Other,
+}
+
 #[derive(Clone, Debug)]
 enum ElementRole {
     MepSegment {
@@ -213,8 +236,8 @@ enum ElementRole {
     MepInstance {
         hosted_seg_id: Option<EntityId>,
     },
-    Structural,
-    Architectural,
+    Structural(StructuralKind),
+    Architectural(ArchKind),
 }
 
 impl ElementRole {
@@ -378,38 +401,56 @@ pub fn detect_clashes(model: &BimboModel, clearance_m: f64) -> Vec<ClashReport> 
     let mut candidates = Vec::new();
 
     for (i, item_a) in items.iter().enumerate() {
-        if !item_a.role.is_mep() {
-            continue;
-        }
-        let query_box = expand_aabb(&item_a.aabb, clearance + EPS);
+        let pad = if item_a.role.is_mep() {
+            clearance + EPS
+        } else {
+            EPS
+        };
+        let query_box = expand_aabb(&item_a.aabb, pad);
         candidates.clear();
         bvh.query(&query_box, &mut candidates);
+        candidates.sort_unstable();
+        candidates.dedup();
 
         for &j in &candidates {
-            let item_b = &items[j];
-            if item_b.role.is_mep() && j <= i {
+            if j <= i {
                 continue;
             }
+            let item_b = &items[j];
+            let Some((kind, pair_clearance, min_pen)) =
+                classify_clash_pair(item_a, item_b, clearance)
+            else {
+                continue;
+            };
             if is_intentional_connection(&item_a.role, &item_a.id, &item_b.role, &item_b.id) {
                 continue;
             }
             let Some((penetration_m, point)) =
-                narrow_phase(&item_a.shape, &item_b.shape, clearance)
+                narrow_phase(&item_a.shape, &item_b.shape, pair_clearance)
             else {
                 continue;
             };
-            if penetration_m <= 1e-5 {
+            if penetration_m <= min_pen {
                 continue;
             }
-            let kind = match (&item_a.role, &item_b.role) {
-                (_, ElementRole::Structural) => ClashKind::MepStructural,
-                (_, ElementRole::Architectural) => ClashKind::MepArchitectural,
-                _ => ClashKind::MepMep,
-            };
-            let (entity_a, entity_b) = if item_b.role.is_mep() && item_b.id < item_a.id {
-                (item_b.id.clone(), item_a.id.clone())
-            } else {
-                (item_a.id.clone(), item_b.id.clone())
+            let (entity_a, entity_b) = match kind {
+                ClashKind::MepStructural | ClashKind::MepArchitectural => {
+                    if item_a.role.is_mep() {
+                        (item_a.id.clone(), item_b.id.clone())
+                    } else {
+                        (item_b.id.clone(), item_a.id.clone())
+                    }
+                }
+                ClashKind::StructuralArchitectural => {
+                    if matches!(item_a.role, ElementRole::Structural(_)) {
+                        (item_a.id.clone(), item_b.id.clone())
+                    } else {
+                        (item_b.id.clone(), item_a.id.clone())
+                    }
+                }
+                ClashKind::MepMep
+                | ClashKind::ArchitecturalArchitectural
+                | ClashKind::StructuralStructural => (item_a.id.clone(), item_b.id.clone()),
             };
             reports.push(ClashReport {
                 kind,
@@ -428,6 +469,85 @@ pub fn detect_clashes(model: &BimboModel, clearance_m: f64) -> Vec<ClashReport> 
             .then_with(|| a.entity_b.cmp(&b.entity_b))
     });
     reports
+}
+
+fn classify_clash_pair(
+    a: &ClashItem,
+    b: &ClashItem,
+    clearance: f64,
+) -> Option<(ClashKind, f64, f64)> {
+    match (&a.role, &b.role) {
+        (r1, r2) if r1.is_mep() && r2.is_mep() => Some((ClashKind::MepMep, clearance, 1e-5)),
+        (r, ElementRole::Structural(_)) | (ElementRole::Structural(_), r) if r.is_mep() => {
+            Some((ClashKind::MepStructural, clearance, 1e-5))
+        }
+        (r, ElementRole::Architectural(ak)) | (ElementRole::Architectural(ak), r) if r.is_mep() => {
+            if *ak == ArchKind::Opening {
+                None
+            } else {
+                Some((ClashKind::MepArchitectural, clearance, 1e-5))
+            }
+        }
+        (
+            ElementRole::Structural(StructuralKind::Column),
+            ElementRole::Structural(StructuralKind::Column),
+        ) => Some((ClashKind::StructuralStructural, 0.0, 0.02)),
+        (
+            ElementRole::Structural(
+                StructuralKind::Column | StructuralKind::Member { is_lintel: false },
+            ),
+            ElementRole::Architectural(ArchKind::Opening),
+        )
+        | (
+            ElementRole::Architectural(ArchKind::Opening),
+            ElementRole::Structural(
+                StructuralKind::Column | StructuralKind::Member { is_lintel: false },
+            ),
+        ) => Some((ClashKind::StructuralArchitectural, 0.0, 0.01)),
+        (
+            ElementRole::Structural(StructuralKind::Column | StructuralKind::Member { .. }),
+            ElementRole::Architectural(ArchKind::Stair { .. }),
+        )
+        | (
+            ElementRole::Architectural(ArchKind::Stair { .. }),
+            ElementRole::Structural(StructuralKind::Column | StructuralKind::Member { .. }),
+        ) => Some((ClashKind::StructuralArchitectural, 0.0, 0.02)),
+        (
+            ElementRole::Structural(StructuralKind::Slab)
+            | ElementRole::Architectural(ArchKind::Slab),
+            ElementRole::Architectural(ArchKind::Stair { z_min_mm, z_max_mm }),
+        ) => stair_slab_clash(b, a, *z_min_mm, *z_max_mm),
+        (
+            ElementRole::Architectural(ArchKind::Stair { z_min_mm, z_max_mm }),
+            ElementRole::Structural(StructuralKind::Slab)
+            | ElementRole::Architectural(ArchKind::Slab),
+        ) => stair_slab_clash(a, b, *z_min_mm, *z_max_mm),
+        (
+            ElementRole::Architectural(ArchKind::Instance { is_free: true }),
+            ElementRole::Structural(StructuralKind::Wall),
+        )
+        | (
+            ElementRole::Structural(StructuralKind::Wall),
+            ElementRole::Architectural(ArchKind::Instance { is_free: true }),
+        ) => Some((ClashKind::ArchitecturalArchitectural, 0.0, 0.05)),
+        _ => None,
+    }
+}
+
+fn stair_slab_clash(
+    _stair: &ClashItem,
+    slab: &ClashItem,
+    z_min_mm: i64,
+    z_max_mm: i64,
+) -> Option<(ClashKind, f64, f64)> {
+    let z_min = (z_min_mm as f64) * 0.001;
+    let z_max = (z_max_mm as f64) * 0.001;
+    // Ignore slabs only meeting the stair bottom/top landing elevation.
+    if slab.aabb.min[2] < z_max - 0.15 && slab.aabb.max[2] > z_min + 0.15 {
+        Some((ClashKind::ArchitecturalArchitectural, 0.0, 0.02))
+    } else {
+        None
+    }
 }
 
 fn is_intentional_connection(
@@ -604,7 +724,9 @@ fn build_clash_items(index: &ModelIndex<'_>, model: &BimboModel) -> Vec<ClashIte
                 let role = if is_mep {
                     ElementRole::MepInstance { hosted_seg_id }
                 } else {
-                    ElementRole::Architectural
+                    ElementRole::Architectural(ArchKind::Instance {
+                        is_free: matches!(fi.placement, HostPlacement::Free { .. }),
+                    })
                 };
                 items.push(ClashItem {
                     id: fi.id.clone(),
@@ -619,9 +741,9 @@ fn build_clash_items(index: &ModelIndex<'_>, model: &BimboModel) -> Vec<ClashIte
                 };
                 let wall_shape = build_wall_shape(index, entity, wall);
                 let role = if wall.structural {
-                    ElementRole::Structural
+                    ElementRole::Structural(StructuralKind::Wall)
                 } else {
-                    ElementRole::Architectural
+                    ElementRole::Architectural(ArchKind::Wall)
                 };
                 items.push(ClashItem {
                     id: wall.id.clone(),
@@ -630,15 +752,29 @@ fn build_clash_items(index: &ModelIndex<'_>, model: &BimboModel) -> Vec<ClashIte
                     shape: wall_shape,
                 });
             }
+            Entity::Opening(op) => {
+                if op.kind == bimbo_schema::OpeningKind::Void {
+                    continue;
+                }
+                let Some((aabb, obb)) = build_opening_obb(index, op) else {
+                    continue;
+                };
+                items.push(ClashItem {
+                    id: op.id.clone(),
+                    role: ElementRole::Architectural(ArchKind::Opening),
+                    aabb,
+                    shape: PhysicalShape::Obbs(vec![obb]),
+                });
+            }
             Entity::Slab(slab) => {
                 let Some(aabb) = index.world_aabb(slab.id.as_str()) else {
                     continue;
                 };
                 let slab_shape = build_slab_shape(index, slab);
                 let role = if slab.structural {
-                    ElementRole::Structural
+                    ElementRole::Structural(StructuralKind::Slab)
                 } else {
-                    ElementRole::Architectural
+                    ElementRole::Architectural(ArchKind::Slab)
                 };
                 items.push(ClashItem {
                     id: slab.id.clone(),
@@ -653,9 +789,9 @@ fn build_clash_items(index: &ModelIndex<'_>, model: &BimboModel) -> Vec<ClashIte
                 };
                 let obb = build_column_obb(index, entity, col);
                 let role = if col.structural {
-                    ElementRole::Structural
+                    ElementRole::Structural(StructuralKind::Column)
                 } else {
-                    ElementRole::Architectural
+                    ElementRole::Architectural(ArchKind::Other)
                 };
                 items.push(ClashItem {
                     id: col.id.clone(),
@@ -671,7 +807,9 @@ fn build_clash_items(index: &ModelIndex<'_>, model: &BimboModel) -> Vec<ClashIte
                 let obbs = build_member_obbs(index, mem);
                 items.push(ClashItem {
                     id: mem.id.clone(),
-                    role: ElementRole::Structural,
+                    role: ElementRole::Structural(StructuralKind::Member {
+                        is_lintel: matches!(mem.role, bimbo_schema::MemberRole::Lintel),
+                    }),
                     aabb,
                     shape: if obbs.is_empty() {
                         PhysicalShape::Aabb(aabb)
@@ -685,29 +823,40 @@ fn build_clash_items(index: &ModelIndex<'_>, model: &BimboModel) -> Vec<ClashIte
                     continue;
                 };
                 let shape = match &foot.geometry {
-                    FootingGeometry::Point { .. } | FootingGeometry::Polygon { .. } => {
-                        PhysicalShape::Aabb(aabb)
-                    }
-                    FootingGeometry::Strip { .. } => PhysicalShape::Aabb(aabb),
+                    FootingGeometry::Point { .. }
+                    | FootingGeometry::Polygon { .. }
+                    | FootingGeometry::Strip { .. } => PhysicalShape::Aabb(aabb),
                 };
                 items.push(ClashItem {
                     id: foot.id.clone(),
-                    role: ElementRole::Structural,
+                    role: ElementRole::Structural(StructuralKind::Footing),
                     aabb,
                     shape,
                 });
             }
-            Entity::Roof(_)
-            | Entity::CurtainWall(_)
-            | Entity::Stair(_)
-            | Entity::Ramp(_)
-            | Entity::Railing(_) => {
+            Entity::Stair(stair) => {
+                let Some(aabb) = index.world_aabb(stair.id.as_str()) else {
+                    continue;
+                };
+                let (obbs, z_min_mm, z_max_mm) = build_stair_obbs(index, stair, &aabb);
+                items.push(ClashItem {
+                    id: stair.id.clone(),
+                    role: ElementRole::Architectural(ArchKind::Stair { z_min_mm, z_max_mm }),
+                    aabb,
+                    shape: if obbs.is_empty() {
+                        PhysicalShape::Aabb(aabb)
+                    } else {
+                        PhysicalShape::Obbs(obbs)
+                    },
+                });
+            }
+            Entity::Roof(_) | Entity::CurtainWall(_) | Entity::Ramp(_) | Entity::Railing(_) => {
                 let Some(aabb) = index.world_aabb(entity.id()) else {
                     continue;
                 };
                 items.push(ClashItem {
                     id: entity.id().to_owned(),
-                    role: ElementRole::Architectural,
+                    role: ElementRole::Architectural(ArchKind::Other),
                     aabb,
                     shape: PhysicalShape::Aabb(aabb),
                 });
@@ -901,6 +1050,131 @@ impl ModelIndexCompat for ModelIndex<'_> {
     fn storey_placement_for_compat(&self, entity_id: &str) -> Placement2 {
         storey_placement_for(self, entity_id)
     }
+}
+
+fn build_opening_obb(index: &ModelIndex<'_>, op: &OpeningEntity) -> Option<(Aabb3, Obb3)> {
+    let OpeningPlacement::Wall {
+        offset_along_axis,
+        sill_height,
+        width,
+        height,
+    } = op.placement
+    else {
+        return None;
+    };
+    let Some(Entity::Wall(wall)) = op.parent.as_deref().and_then(|pid| index.get(pid)) else {
+        return None;
+    };
+    let placement = storey_placement_for(index, wall.id.as_str());
+    let thickness = assembly_thickness(index, &wall.type_id);
+    let (y_min, y_max) = wall.cross_axis_span(thickness);
+    let y_mid = 0.5 * (y_min + y_max);
+    let z_base = placement.position[2] + wall.base_offset;
+    let s_mid = offset_along_axis + 0.5 * width;
+    let p_world = transform_point2(wall.curve.point_at_distance(s_mid), &placement);
+    let u_loc = wall.curve.tangent_at_distance(s_mid);
+    let (sr, cr) = placement.rotation_z.sin_cos();
+    let u = [u_loc[0] * cr - u_loc[1] * sr, u_loc[0] * sr + u_loc[1] * cr];
+    let n = [-u[1], u[0]];
+    let obb = Obb3 {
+        center: [
+            p_world[0] + n[0] * y_mid,
+            p_world[1] + n[1] * y_mid,
+            z_base + sill_height + 0.5 * height,
+        ],
+        axes: [[u[0], u[1], 0.0], [n[0], n[1], 0.0], [0.0, 0.0, 1.0]],
+        half: [0.5 * width, 0.5 * (y_max - y_min), 0.5 * height],
+    };
+    let aabb = index
+        .world_aabb(op.id.as_str())
+        .unwrap_or_else(|| Aabb3::from_point(obb.center));
+    Some((aabb, obb))
+}
+
+fn build_stair_obbs(
+    index: &ModelIndex<'_>,
+    stair: &StairEntity,
+    fallback: &Aabb3,
+) -> (Vec<Obb3>, i64, i64) {
+    let placement = storey_placement_for(index, stair.id.as_str());
+    let base_z = stair.base_offset;
+    let waist = match index.get(&stair.type_id) {
+        Some(Entity::StairType(st)) => st.waist_thickness,
+        _ => 0.18,
+    };
+    let mut obbs = Vec::new();
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for part in &stair.parts {
+        match part {
+            StairPart::Flight {
+                path,
+                width,
+                start_z,
+                end_z,
+                ..
+            } => {
+                let z0 = placement.position[2] + base_z + start_z.min(*end_z);
+                let z1 = placement.position[2] + base_z + start_z.max(*end_z);
+                z_min = z_min.min(z0);
+                z_max = z_max.max(z1);
+                let pts = path.sample_polyline(0.25);
+                let n_segs = pts.len().saturating_sub(1);
+                for (k, pair) in pts.windows(2).enumerate() {
+                    let f0 = if n_segs > 0 {
+                        (k as f64) / (n_segs as f64)
+                    } else {
+                        0.0
+                    };
+                    let f1 = if n_segs > 0 {
+                        ((k + 1) as f64) / (n_segs as f64)
+                    } else {
+                        1.0
+                    };
+                    let za = base_z + start_z + (end_z - start_z) * f0 + 0.5 * waist;
+                    let zb = base_z + start_z + (end_z - start_z) * f1 + 0.5 * waist;
+                    let a = transform_point3([pair[0][0], pair[0][1], za], &placement);
+                    let b = transform_point3([pair[1][0], pair[1][1], zb], &placement);
+                    if let Some(obb) = beam_segment_obb(a, b, 0.5 * width, 0.5 * waist, 0.0, 0.0) {
+                        obbs.push(obb);
+                    }
+                }
+            }
+            StairPart::Landing {
+                geometry,
+                elevation_z,
+                thickness,
+            } => {
+                let t = thickness.unwrap_or(waist);
+                let z_top = placement.position[2] + base_z + elevation_z;
+                z_min = z_min.min(z_top - t);
+                z_max = z_max.max(z_top);
+                if let Some(b2) = geometry.aabb2() {
+                    let c_loc = [0.5 * (b2.min[0] + b2.max[0]), 0.5 * (b2.min[1] + b2.max[1])];
+                    let c_w = transform_point2(c_loc, &placement);
+                    let (sy, cy) = placement.rotation_z.sin_cos();
+                    obbs.push(Obb3 {
+                        center: [c_w[0], c_w[1], z_top - 0.5 * t],
+                        axes: [[cy, sy, 0.0], [-sy, cy, 0.0], [0.0, 0.0, 1.0]],
+                        half: [
+                            0.5 * (b2.max[0] - b2.min[0]),
+                            0.5 * (b2.max[1] - b2.min[1]),
+                            0.5 * t,
+                        ],
+                    });
+                }
+            }
+        }
+    }
+    if !z_min.is_finite() || !z_max.is_finite() {
+        z_min = fallback.min[2];
+        z_max = fallback.max[2];
+    }
+    (
+        obbs,
+        (z_min * 1000.0).round() as i64,
+        (z_max * 1000.0).round() as i64,
+    )
 }
 
 fn build_column_obb(
@@ -1120,14 +1394,58 @@ fn narrow_phase(a: &PhysicalShape, b: &PhysicalShape, clearance: f64) -> Option<
             obbs_vs_slab(obbs, slab, clearance)
         }
         (PhysicalShape::Obbs(obbs), PhysicalShape::CapsuleChain { points, radius }) => {
-            narrow_phase(
-                &PhysicalShape::CapsuleChain {
-                    points: points.clone(),
-                    radius: *radius,
-                },
-                &PhysicalShape::Obbs(obbs.clone()),
-                clearance,
-            )
+            let mut best: Option<(f64, Point3)> = None;
+            for seg in points.windows(2) {
+                for obb in obbs {
+                    if let Some((pen, pt)) = segment_vs_obb(seg[0], seg[1], *radius, obb, clearance)
+                    {
+                        if best.is_none_or(|(bp, _)| pen > bp) {
+                            best = Some((pen, pt));
+                        }
+                    }
+                }
+            }
+            best
+        }
+        (PhysicalShape::Aabb(aabb), PhysicalShape::CapsuleChain { points, radius }) => {
+            let obb = aabb_to_obb(aabb);
+            let mut best: Option<(f64, Point3)> = None;
+            for seg in points.windows(2) {
+                if let Some((pen, pt)) = segment_vs_obb(seg[0], seg[1], *radius, &obb, clearance) {
+                    if best.is_none_or(|(bp, _)| pen > bp) {
+                        best = Some((pen, pt));
+                    }
+                }
+            }
+            best
+        }
+        (
+            PhysicalShape::Wall { segments, openings },
+            PhysicalShape::CapsuleChain { points, radius },
+        ) => capsule_vs_wall(points, *radius, segments, openings, clearance),
+        (PhysicalShape::Slab(slab), PhysicalShape::CapsuleChain { points, radius }) => {
+            capsule_vs_slab(points, *radius, slab, clearance)
+        }
+        (PhysicalShape::Aabb(aabb), PhysicalShape::Obbs(obbs)) => {
+            let ob = aabb_to_obb(aabb);
+            let mut best: Option<(f64, Point3)> = None;
+            for oa in obbs {
+                if let Some((pen, pt)) = obb_vs_obb(oa, &ob, clearance) {
+                    if best.is_none_or(|(bp, _)| pen > bp) {
+                        best = Some((pen, pt));
+                    }
+                }
+            }
+            best
+        }
+        (PhysicalShape::Wall { segments, openings }, PhysicalShape::Obbs(obbs)) => {
+            obbs_vs_wall(obbs, segments, openings, clearance)
+        }
+        (PhysicalShape::Slab(slab), PhysicalShape::Obbs(obbs)) => {
+            obbs_vs_slab(obbs, slab, clearance)
+        }
+        (PhysicalShape::Aabb(a), PhysicalShape::Aabb(b)) => {
+            obb_vs_obb(&aabb_to_obb(a), &aabb_to_obb(b), clearance)
         }
         _ => None,
     }
@@ -1669,4 +1987,238 @@ fn midpoint3(a: Point3, b: Point3) -> Point3 {
         0.5 * (a[1] + b[1]),
         0.5 * (a[2] + b[2]),
     ]
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use bimbo_schema::{
+        AssemblyTypeEntity, AssemblyUsage, BuildingEntity, BuildingKind, ColumnEntity, EntityMeta,
+        JoinPolicy, LayerRole, MaterialCategory, MaterialEntity, MaterialLayer, OpeningKind,
+        OpeningOperation, OpeningTypeEntity, ProfileTypeEntity, ProfileUsage, Region2, SlabEntity,
+        SlabKind, StairConstruction, StairTypeEntity, StoreyEntity, StoreyKind, VerticalSpan,
+        WallAlignment,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn detects_column_door_stair_slab_and_column_column_clashes() {
+        let mut model = BimboModel::empty_site("site:1", "Site");
+        let entities = vec![
+            Entity::Material(MaterialEntity {
+                id: "mat:c".into(),
+                name: "C".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                category: MaterialCategory::Concrete,
+                color: "#CCCCCC".into(),
+                opacity: 1.0,
+                density_kg_m3: None,
+                thermal_conductivity_wmk: None,
+                fire_class: None,
+                strength_grade: None,
+            }),
+            Entity::AssemblyType(AssemblyTypeEntity {
+                id: "asm:w".into(),
+                name: "W".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                usage: AssemblyUsage::Wall,
+                layers: vec![MaterialLayer {
+                    material_id: "mat:c".into(),
+                    thickness: 0.2,
+                    role: LayerRole::Structure,
+                }],
+                fire_rating: None,
+                acoustic_rw_db: None,
+            }),
+            Entity::AssemblyType(AssemblyTypeEntity {
+                id: "asm:s".into(),
+                name: "S".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                usage: AssemblyUsage::Slab,
+                layers: vec![MaterialLayer {
+                    material_id: "mat:c".into(),
+                    thickness: 0.2,
+                    role: LayerRole::Structure,
+                }],
+                fire_rating: None,
+                acoustic_rw_db: None,
+            }),
+            Entity::ProfileType(ProfileTypeEntity {
+                id: "prof:col".into(),
+                name: "Col400".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                usage: ProfileUsage::Structural,
+                profile: Profile2::Rect {
+                    width: 0.4,
+                    height: 0.4,
+                },
+                material_id: "mat:c".into(),
+                roughness_m: None,
+                insulation_material_id: None,
+            }),
+            Entity::OpeningType(OpeningTypeEntity {
+                id: "ot:d".into(),
+                name: "D".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                kind: OpeningKind::Door,
+                default_width: 1.0,
+                default_height: 2.1,
+                default_sill: 0.0,
+                operation: OpeningOperation::SingleSwing,
+                frame_material_id: None,
+                panel_material_id: None,
+                family_type_id: None,
+                fire_rating: None,
+                u_value_wm2k: None,
+                acoustic_rw_db: None,
+            }),
+            Entity::StairType(StairTypeEntity {
+                id: "st:t".into(),
+                name: "St".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                construction: StairConstruction::Monolithic,
+                min_tread: 0.28,
+                max_riser: 0.18,
+                waist_thickness: 0.2,
+                material_id: "mat:c".into(),
+                default_railing_profile_id: None,
+            }),
+            Entity::Building(BuildingEntity {
+                id: "b:1".into(),
+                name: "B".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                placement: Placement2::default(),
+                kind: BuildingKind::Residential,
+            }),
+            Entity::Storey(StoreyEntity {
+                id: "storey:1".into(),
+                name: "L1".into(),
+                parent: Some("b:1".into()),
+                meta: EntityMeta::default(),
+                elevation: 0.0,
+                height: 3.0,
+                kind: StoreyKind::Ground,
+            }),
+            Entity::Wall(WallEntity {
+                id: "wall:1".into(),
+                name: "W1".into(),
+                parent: Some("storey:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:w".into(),
+                curve: Curve2::line([0.0, 0.0], [10.0, 0.0]),
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                alignment: WallAlignment::Center,
+                structural: false,
+                room_bounding: true,
+                join_policy: JoinPolicy::Auto,
+                slant_rad: 0.0,
+            }),
+            Entity::Opening(OpeningEntity {
+                id: "open:door".into(),
+                name: "Door".into(),
+                parent: Some("wall:1".into()),
+                meta: EntityMeta::default(),
+                kind: OpeningKind::Door,
+                type_id: Some("ot:d".into()),
+                placement: OpeningPlacement::Wall {
+                    offset_along_axis: 2.0,
+                    sill_height: 0.0,
+                    width: 1.0,
+                    height: 2.1,
+                },
+                flip_facing: false,
+                flip_hand: false,
+            }),
+            // Column blocking door + duplicated column
+            Entity::Column(ColumnEntity {
+                id: "col:1".into(),
+                name: "Col 1".into(),
+                parent: Some("storey:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "prof:col".into(),
+                base: [2.5, 0.0],
+                top_delta: Some([0.0, 0.0]),
+                rotation_z: 0.0,
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                structural: true,
+                room_bounding: true,
+            }),
+            Entity::Column(ColumnEntity {
+                id: "col:2".into(),
+                name: "Col 2".into(),
+                parent: Some("storey:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "prof:col".into(),
+                base: [2.55, 0.0],
+                top_delta: Some([0.0, 0.0]),
+                rotation_z: 0.0,
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                structural: true,
+                room_bounding: true,
+            }),
+            // Stair intersected mid-flight by slab
+            Entity::Stair(StairEntity {
+                id: "stair:1".into(),
+                name: "Stair 1".into(),
+                parent: Some("storey:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "st:t".into(),
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                parts: vec![StairPart::Flight {
+                    path: Curve2::line([4.0, 5.0], [9.0, 5.0]),
+                    width: 1.2,
+                    riser_count: 16,
+                    start_z: 0.0,
+                    end_z: 3.0,
+                }],
+            }),
+            Entity::Slab(SlabEntity {
+                id: "slab:mid".into(),
+                name: "Mid Slab".into(),
+                parent: Some("storey:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:s".into(),
+                kind: SlabKind::Floor,
+                geometry: Region2::polygon(
+                    vec![[5.0, 4.0], [8.0, 4.0], [8.0, 6.0], [5.0, 6.0]],
+                    Vec::new(),
+                ),
+                elevation_offset: 1.6,
+                slope: None,
+                structural: true,
+            }),
+        ];
+        for e in entities {
+            model.entities.insert(e.id().to_owned(), Arc::new(e));
+        }
+
+        let clashes = detect_clashes(&model, 0.0);
+        assert!(clashes
+            .iter()
+            .any(|c| c.kind == ClashKind::StructuralStructural
+                && c.entity_a == "col:1"
+                && c.entity_b == "col:2"));
+        assert!(clashes
+            .iter()
+            .any(|c| c.kind == ClashKind::StructuralArchitectural
+                && ((c.entity_a == "col:1" && c.entity_b == "open:door")
+                    || (c.entity_a == "open:door" && c.entity_b == "col:1"))));
+        assert!(clashes
+            .iter()
+            .any(|c| c.kind == ClashKind::ArchitecturalArchitectural
+                && ((c.entity_a == "slab:mid" && c.entity_b == "stair:1")
+                    || (c.entity_a == "stair:1" && c.entity_b == "slab:mid"))));
+    }
 }

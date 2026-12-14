@@ -905,3 +905,49 @@ body:has(.edit-dialog.review[open]) .tool-dock {visibility:hidden}
 .showcase-tools .btn:last-child {color:white;background:#202025;}
 .showcase-tools .glyph {width:16px;height:16px;}
 @media(max-width:740px){.showcase-tools span { display:none; }}
+.factory-bridge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  font-size: 12px;
+  background: #ffffffeb;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(8px);
+}
+.factory-bridge .fb-branch {
+  font-family: ui-monospace, Menlo, monospace;
+  font-weight: 600;
+}
+.factory-bridge .fb-dirty {
+  color: #b45309;
+  font-weight: 600;
+}
+.factory-bridge .fb-ro {
+  color: var(--muted);
+}
+.factory-bridge .fb-btn {
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.factory-bridge .fb-btn.primary {
+  background: #111827;
+  color: #fff;
+  border-color: #111827;
+}
+.factory-bridge a {
+  color: var(--muted);
+  text-decoration: none;
+  font-weight: 500;
+}
+.factory-bridge a:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}

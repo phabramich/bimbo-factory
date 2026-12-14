@@ -6,9 +6,10 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bimbo_engine::{
-    coordination_report, dependent_entity_ids, BimEngine, ChangeSet, CommitMetadata, CommitResult,
-    CoordinationReport, DocumentSummary, DocumentSummaryView, EngineError, EntityQuery,
-    InspectOptions, InspectResult, MepSystemTrace, QuantityReport, QueryResult, RevisionRecord,
+    coordination_report, dependent_entity_ids, evaluate_norms, BimEngine, ChangeSet,
+    CommitMetadata, CommitResult, CoordinationReport, DocumentSummary, DocumentSummaryView,
+    EngineError, EntityQuery, InspectOptions, InspectResult, MepSystemTrace, NormsConfig,
+    NormsReport, QuantityReport, QueryResult, RevisionRecord,
 };
 use bimbo_intents::{
     check_model, compile_intent, intent_json_schema, CompiledIntent, IntentError, UuidIdGenerator,
@@ -638,6 +639,7 @@ pub async fn get_storey_svg(
         show_grid: query.grid.unwrap_or(defaults.show_grid),
         show_spaces: query.spaces.unwrap_or(defaults.show_spaces),
         show_labels: query.labels.unwrap_or(defaults.show_labels),
+        drafting: query.style.as_deref() == Some("drafting"),
     };
     let svg = if query.working.unwrap_or(false) {
         bimbo_render_plan::svg::render_working_plan(
@@ -786,6 +788,14 @@ pub async fn get_quantities(
         .engine
         .compute_quantities(&doc_id, query.phase_id.as_deref())?;
     Ok(Json(report))
+}
+
+pub async fn get_norms(
+    State(state): State<ServerState>,
+    Path(doc_id): Path<String>,
+) -> Result<Json<NormsReport>, ApiError> {
+    let snapshot = state.engine.get_snapshot(&doc_id)?;
+    Ok(Json(evaluate_norms(&snapshot, &NormsConfig::default())))
 }
 
 pub async fn export_glb(

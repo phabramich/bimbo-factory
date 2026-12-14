@@ -561,13 +561,15 @@ export function buildShell(root: HTMLElement) {
   const svgHeader = el('div', 'modal-header surface');
   const svgStoreySelect = el('select');
   const layers = action(tx('Plan layers'), 'storey', tx('Layers'));
+  const svgDrafting = action('Чертёжный вид', 'plan', 'Чертёж');
+  svgDrafting.setAttribute('aria-pressed', 'false');
   const planFit = action(tx('Fit plan'), 'fit');
   const scope = el('span', 'plan-scope');
   const svgExport = action(tx('Save SVG'), 'download', tx('Save SVG'));
   const svgSystem = choice(tx('Plan systems'), []);
   const zoomIn = action(tx('Zoom in on plan'), 'plus');
   const zoomOut = action(tx('Zoom out of plan'), 'minus');
-  svgHeader.append(svgStoreySelect, scope, layers, svgSystem, zoomOut, zoomIn, planFit, svgExport);
+  svgHeader.append(svgStoreySelect, scope, layers, svgDrafting, svgSystem, zoomOut, zoomIn, planFit, svgExport);
   const svgBody = el('div', 'modal-body');
   svgBackdrop.append(svgHeader, svgBody);
   const setPlanOpen = (open: boolean) => {
@@ -639,8 +641,10 @@ export function buildShell(root: HTMLElement) {
     resetView,
     svgSystem,
     svgExport,
+    svgDrafting,
     zoomIn,
     zoomOut,
+    topbar,
     docSelect,
     refreshDocsBtn,
     wsDot,

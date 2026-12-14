@@ -78,9 +78,91 @@ const groups: Record<string, string> = {
   windows: 'Окна и фонари',
   voids: 'Проёмы',
   materials: 'Материалы',
+  structure: 'Конструкции',
+  envelope: 'Оболочка и кровля',
+  circulation: 'Лестницы и пандусы',
+  mep: 'Инженерные сети',
   equipment: 'Семейства',
   spaces: 'Помещения',
 };
+
+interface NormFindingItem {
+  domain: string;
+  ruleCode: string;
+  status: string;
+  title: string;
+  message: string;
+  entityIds: string[];
+  storeyId?: string | null;
+  measured?: number | null;
+  limit?: number | null;
+}
+
+interface NormsReport {
+  overallStatus: string;
+  insolation: { requiredContinuousMinutes: number; windows: { status: string }[] };
+  keo: { spaces: { status: string; keoPct: number }[] };
+  fire: { checkedEgressSpaces: number; maxTravelDistanceM: number; status: string };
+  parking: { checkedStalls: number; checkedRamps: number; status: string };
+  findings: NormFindingItem[];
+}
+
+function normsView(host: HTMLElement, rep: NormsReport, open: Open) {
+  const statusLabel: Record<string, string> = {
+    pass: 'Норма',
+    warn: 'Предупр.',
+    fail: 'Нарушение',
+    notApplicable: 'Н/П',
+  };
+  const grid = add(host, 'div', '', 'bd-norms-grid');
+  const insolFail = rep.insolation.windows.filter((w) => w.status === 'fail').length;
+  const keoFail = rep.keo.spaces.filter((s) => s.status === 'fail').length;
+  const cards: [string, string, string][] = [
+    ['Инсоляция', `${rep.insolation.windows.length - insolFail} / ${rep.insolation.windows.length}`, insolFail ? 'fail' : 'pass'],
+    ['КЕО (СП 52)', `${rep.keo.spaces.length - keoFail} / ${rep.keo.spaces.length}`, keoFail ? 'fail' : 'pass'],
+    ['Пожарная (СП 1)', `Путь ${rep.fire.maxTravelDistanceM.toFixed(1)} м`, rep.fire.status],
+    ['Паркинг (СП 113)', `${rep.parking.checkedStalls} м/м · ${rep.parking.checkedRamps} рамп`, rep.parking.status],
+  ];
+  for (const [title, val, st] of cards) {
+    const c = add(grid, 'div', '', 'bd-norm-card');
+    add(c, 'small', title);
+    add(c, 'strong', val);
+    add(c, 'span', statusLabel[st] ?? st, 'bd-badge ' + st);
+  }
+  const bar = add(host, 'div', '', 'bd-tools');
+  const sev = select(bar, 'Статус', [
+    ['', 'Все проверки'],
+    ['fail', 'Нарушения'],
+    ['warn', 'Предупреждения'],
+  ]);
+  const q = input(bar, 'Поиск', '');
+  q.placeholder = 'Код, помещение, ID…';
+  const summary = add(bar, 'strong');
+  const t = table(host, ['Раздел', 'Код', 'Статус', 'Проверка', 'Замер / Норма', '']);
+  const drawTable = () => {
+    const query = q.value.trim().toLowerCase();
+    const list = rep.findings.filter(
+      (f) =>
+        (!sev.value || f.status === sev.value) &&
+        (!query || [f.domain, f.ruleCode, f.title, f.message, ...f.entityIds].join(' ').toLowerCase().includes(query)),
+    );
+    summary.textContent = `${list.length} из ${rep.findings.length}`;
+    t.replaceChildren();
+    for (const f of list.slice(0, 200)) {
+      const val = f.measured !== undefined && f.measured !== null
+        ? `${f.measured}${f.limit !== undefined && f.limit !== null ? ' / ' + f.limit : ''}`
+        : '—';
+      const cell = row(t, [f.domain, f.ruleCode, statusLabel[f.status] ?? f.status, f.title + ' — ' + f.message, val]);
+      const eid = f.entityIds[0];
+      if (eid) {
+        button(cell, 'Связи', () => open.impact(eid));
+        if (open.select) button(cell, 'В модели', () => open.select?.(eid));
+      }
+    }
+  };
+  sev.onchange = q.oninput = drawTable;
+  drawTable();
+}
 const reasons: Record<string, string> = {
   owner: 'Вложенность',
   type: 'Тип',
@@ -195,6 +277,7 @@ enum Mode {
   Rank = 'rank',
   Vertical = 'vertical',
   Schedules = 'schedules',
+  Norms = 'norms',
   Impact = 'impact',
 }
 const modes: Record<Mode, string> = {
@@ -202,6 +285,7 @@ const modes: Record<Mode, string> = {
   [Mode.Rank]: 'Сходство этажей',
   [Mode.Vertical]: 'Вертикали',
   [Mode.Schedules]: 'Ведомости',
+  [Mode.Norms]: 'Нормы',
   [Mode.Impact]: 'Связи',
 };
 
@@ -304,6 +388,27 @@ export function openDesign(o: Options) {
           to = t.value;
           refresh();
         };
+        button(filters, '⇄', () => {
+          const prev = from;
+          from = to;
+          to = prev;
+          refresh();
+        }).title = 'Поменять этажи местами';
+        const idx = metadata.head.findIndex((l) => l.id === from);
+        const prevLvl = idx > 0 ? metadata.head[idx - 1] : undefined;
+        if (prevLvl) {
+          button(filters, '−1 эт.', () => {
+            to = prevLvl.id;
+            refresh();
+          });
+        }
+        const nextLvl = idx >= 0 ? metadata.head[idx + 1] : undefined;
+        if (nextLvl) {
+          button(filters, '+1 эт.', () => {
+            to = nextLvl.id;
+            refresh();
+          });
+        }
       }
       const l = select(
         filters,
@@ -401,6 +506,7 @@ export function openDesign(o: Options) {
       }
       if (mode === Mode.Schedules)
         schedule(body, (data as { rows: Schedule[] }).rows, actions, metadata.head);
+      if (mode === Mode.Norms) normsView(body, data as NormsReport, actions);
       if (mode === Mode.Rank) {
         add(
           body,

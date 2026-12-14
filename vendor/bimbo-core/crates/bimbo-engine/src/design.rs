@@ -12,7 +12,9 @@ mod plan;
 mod schedules;
 pub use impact::impact;
 use plan::Plans;
-pub use schedules::{schedule_csv, schedule_rows, ScheduleRow};
+pub use schedules::{
+    filter_schedule_rows, schedule_csv, schedule_rows, ScheduleFilter, ScheduleRow,
+};
 
 fn invalid(s: &str) -> EngineError {
     EngineError::InvalidArgument(s.to_owned())
@@ -30,6 +32,12 @@ pub struct DesignQuery {
     pub layer: String,
     pub phase_id: Option<String>,
     pub tolerance_mm: Option<f64>,
+    pub schedule_group: Option<String>,
+    pub schedule_level: Option<String>,
+    pub schedule_search: Option<String>,
+    pub grouped: bool,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Default, PartialEq)]
@@ -42,6 +50,7 @@ pub enum Action {
     Rank,
     Vertical,
     Schedules,
+    Norms,
 }
 
 /// Retrieve either or both sides of a comparison from one continuous log tail.
@@ -144,7 +153,32 @@ pub fn analyze(
             }
             Ok(json!({"before":old,"after":new}))
         }
-        Action::Schedules => Ok(json!({"rows":schedule_rows(head,q.phase_id.as_deref())})),
+        Action::Schedules => {
+            let raw = schedule_rows(head, q.phase_id.as_deref());
+            let has_filter = q.schedule_group.is_some()
+                || q.schedule_level.is_some()
+                || q.schedule_search.is_some()
+                || q.grouped
+                || q.offset.is_some()
+                || q.limit.is_some();
+            if !has_filter {
+                return Ok(json!({"total": raw.len(), "rows": raw}));
+            }
+            let filter = ScheduleFilter {
+                group: q.schedule_group.clone(),
+                level: q.schedule_level.clone(),
+                search: q.schedule_search.clone(),
+                grouped: q.grouped,
+                offset: q.offset,
+                limit: q.limit,
+            };
+            let (rows, total) = filter_schedule_rows(raw, &filter);
+            Ok(json!({"total": total, "rows": rows}))
+        }
+        Action::Norms => {
+            let report = crate::norms::evaluate_norms(head, &crate::norms::NormsConfig::default());
+            serde_json::to_value(&report).map_err(|e| EngineError::Storage(e.to_string()))
+        }
         _ => {
             let plans = Plans::new(head, q);
             let tol = mm / 1000. + 1e-9;

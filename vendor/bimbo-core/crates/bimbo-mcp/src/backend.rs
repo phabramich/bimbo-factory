@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bimbo_engine::{
-    coordination_report, BimEngine, ClashReport, CommitMetadata, CommitResult, CoordinationReport,
-    DocumentSummary, DocumentSummaryView, EngineError, EntityQuery, InspectOptions, InspectResult,
-    MepSystemTrace, QuantityReport, QueryResult, RejectCode,
+    coordination_report, evaluate_norms, BimEngine, ClashReport, CommitMetadata, CommitResult,
+    CoordinationReport, DocumentSummary, DocumentSummaryView, EngineError, EntityQuery,
+    InspectOptions, InspectResult, MepSystemTrace, NormsConfig, NormsReport, QuantityReport,
+    QueryResult, RejectCode,
 };
 use bimbo_intents::{
     check_model, compile_intent, intent_json_schema, CompiledIntent, Diagnostic, IdGenerator,
@@ -308,6 +309,7 @@ pub trait McpBackend: Send {
         doc_id: &str,
         as_of_phase_id: Option<&str>,
     ) -> Result<CoordinationReport, BackendError>;
+    fn check_norms(&self, doc_id: &str) -> Result<NormsReport, BackendError>;
     fn render_storey_svg(
         &self,
         doc_id: &str,
@@ -498,6 +500,11 @@ impl McpBackend for LocalBackend {
     ) -> Result<CoordinationReport, BackendError> {
         let snapshot = self.engine.get_snapshot(doc_id)?;
         Ok(coordination_report(&snapshot, as_of_phase_id)?)
+    }
+
+    fn check_norms(&self, doc_id: &str) -> Result<NormsReport, BackendError> {
+        let snapshot = self.engine.get_snapshot(doc_id)?;
+        Ok(evaluate_norms(&snapshot, &NormsConfig::default()))
     }
 
     fn render_storey_svg(
@@ -818,6 +825,12 @@ impl McpBackend for HttpBackend {
         Self::parse_response_json(resp)
     }
 
+    fn check_norms(&self, doc_id: &str) -> Result<NormsReport, BackendError> {
+        let path = format!("/api/v1/docs/{}/norms", encode_path_segment(doc_id));
+        let resp = self.agent.get(&self.url(&path)).call();
+        Self::parse_response_json(resp)
+    }
+
     fn render_storey_svg(
         &self,
         doc_id: &str,
@@ -839,6 +852,14 @@ impl McpBackend for HttpBackend {
             .query("grid", if opts.show_grid { "true" } else { "false" })
             .query("spaces", if opts.show_spaces { "true" } else { "false" })
             .query("labels", if opts.show_labels { "true" } else { "false" })
+            .query(
+                "style",
+                if opts.drafting {
+                    "drafting"
+                } else {
+                    "standard"
+                },
+            )
             .call();
         Self::parse_response_text(resp)
     }

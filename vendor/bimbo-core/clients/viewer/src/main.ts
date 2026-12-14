@@ -140,6 +140,16 @@ function bootstrap(): void {
   let activeRenderRevision: number | null = null;
   let activeRenderOptionsKey: string | null = null;
 
+  let factoryBaselineRev: number | null = null;
+  let updateFactoryBridge = () => {};
+
+  const factoryParams = new URLSearchParams(location.search);
+  const fRepo = factoryParams.get('repo');
+  const fBranch = factoryParams.get('branch');
+  const fMr = factoryParams.get('mr');
+  const fReadonly = factoryParams.get('readonly') === '1';
+
+  let draftingMode = false;
   let editing = false;
   let editingSelection: string | null = null;
   let local = { revision: -1, undo: 0, redo: 0 };
@@ -1227,6 +1237,8 @@ function bootstrap(): void {
         schedules.tab = report?.rooms.length ? Tab.Rooms : report?.equipment.length ? Tab.Equipment : Tab.Tree;
       }
       ui.revBadge.textContent = tx('Revision ') + plan.revision;
+      if (factoryBaselineRev === null) factoryBaselineRev = plan.revision;
+      updateFactoryBridge();
       document.title = summary.name + ' · BIMbo';
       ui.empty.hidden = Object.keys(summary.countsByType).length > 1;
       ui.visualize.disabled = !ui.empty.hidden;
@@ -1323,7 +1335,7 @@ function bootstrap(): void {
     ui.visualize.disabled = true;
     ui.edition.disabled = ui.explode.disabled = true;
     loadViews(nextDocId);
-    ui.editMode.disabled=!nextDocId;
+    ui.editMode.disabled = !nextDocId || fReadonly;
     const url = new URL(location.href);
     if (nextDocId) url.searchParams.set('doc', nextDocId);
     else url.searchParams.delete('doc');
@@ -1560,6 +1572,7 @@ function bootstrap(): void {
         working: true, phase: state.phaseFilter,
         width: 1200, height: 920, grid: true, spaces: true,
         labels: true,
+        style: draftingMode ? 'drafting' : undefined,
       });
       if (seq !== planSeq || docId !== state.docId) return;
       const parsed = new DOMParser().parseFromString(svgText, 'image/svg+xml');
@@ -1740,6 +1753,11 @@ function bootstrap(): void {
     if (!ui.svgBackdrop.classList.contains('open')) openSvgModal();
   };
   ui.svgCloseBtn.onclick = () => { ui.setPlanOpen(false); renderInspector(); };
+  ui.svgDrafting.onclick = () => {
+    draftingMode = !draftingMode;
+    ui.svgDrafting.setAttribute('aria-pressed', String(draftingMode));
+    void loadStoreySvgIntoModal();
+  };
   ui.svgStoreySelect.addEventListener('change', () => {
     sheet.scale(0);
     void loadStoreySvgIntoModal();
@@ -1750,11 +1768,11 @@ function bootstrap(): void {
   };
   ui.stopTool.onclick = () => sdkHandle?.sdk.setActiveTool('select');
   function setEditing(on: boolean) {
-    editing = on && Boolean(state.docId);
+    editing = on && Boolean(state.docId) && !fReadonly;
     ui.shell.classList.toggle('is-editing', editing);
     viewport.setShowGrid(state.showGrid);
     ui.editMode.setAttribute('aria-pressed', String(editing));
-    ui.editMode.disabled = !state.docId;
+    ui.editMode.disabled = !state.docId || fReadonly;
     const label = editing ? tx('Done editing') : tx('Edit model');
     ui.editMode.setAttribute('aria-label', label);
     ui.editMode.title = editing
@@ -1769,6 +1787,78 @@ function bootstrap(): void {
     menu.refresh();
   }
   ui.editMode.onclick = () => setEditing(!editing);
+
+  if (fRepo && fBranch) {
+    const bridge = el('div', 'factory-bridge');
+    ui.topbar.append(bridge);
+    const baseFactory = `/#/repos/${encodeURIComponent(fRepo)}`;
+    const backHref = fMr ? `${baseFactory}/mr/${encodeURIComponent(fMr)}` : `${baseFactory}/branches`;
+
+    const doCreateBranch = async () => {
+      const suggested = `feat/from-${fBranch.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+      const name = window.prompt('Имя новой ветки от ' + fBranch, suggested)?.trim();
+      if (!name) return;
+      try {
+        const res = await fetch(`/factory/api/v1/repos/${encodeURIComponent(fRepo)}/branches`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, from: fBranch }),
+        });
+        if (!res.ok) throw Error(await res.text());
+        const created = (await res.json()) as { studioDocId: string; name: string };
+        const nextUrl = new URL(location.href);
+        nextUrl.searchParams.set('doc', created.studioDocId);
+        nextUrl.searchParams.set('branch', created.name);
+        nextUrl.searchParams.delete('readonly');
+        location.href = nextUrl.toString();
+      } catch (err) {
+        showToast('Не удалось создать ветку · ' + (err instanceof Error ? err.message : String(err)));
+      }
+    };
+
+    const doCommit = async () => {
+      const msg = window.prompt('Сообщение коммита в ветку ' + fBranch, 'Правки из Studio')?.trim();
+      if (!msg) return;
+      try {
+        const res = await fetch(`/factory/api/v1/repos/${encodeURIComponent(fRepo)}/branches/commit`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ branch: fBranch, author: 'architect', message: msg }),
+        });
+        if (!res.ok) throw Error(await res.text());
+        factoryBaselineRev = state.revision;
+        updateFactoryBridge();
+        showToast(`Закоммичено в ${fBranch}`);
+      } catch (err) {
+        showToast('Ошибка коммита · ' + (err instanceof Error ? err.message : String(err)));
+      }
+    };
+
+    updateFactoryBridge = () => {
+      bridge.replaceChildren();
+      bridge.append(el('span', 'fb-branch', `${fRepo} · ${fBranch}`));
+      if (fReadonly) {
+        bridge.append(el('span', 'fb-ro', 'Только чтение'));
+        const forkBtn = el('button', 'fb-btn primary', 'Создать ветку');
+        forkBtn.onclick = () => void doCreateBranch();
+        bridge.append(forkBtn);
+      } else {
+        const base = factoryBaselineRev;
+        const dirty = base !== null && state.revision > base;
+        if (dirty && base !== null) {
+          bridge.append(el('span', 'fb-dirty', `Есть правки (+${state.revision - base})`));
+        }
+        const commitBtn = el('button', dirty ? 'fb-btn primary' : 'fb-btn', 'Закоммитить');
+        commitBtn.onclick = () => void doCommit();
+        bridge.append(commitBtn);
+      }
+      const link = document.createElement('a');
+      link.href = backHref;
+      link.textContent = fMr ? `MR !${fMr} →` : 'Factory →';
+      bridge.append(link);
+    };
+    updateFactoryBridge();
+  }
 
   async function requestDeletion(id: string) {
     const b = sdkHandle?.sdk;

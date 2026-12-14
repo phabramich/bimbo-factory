@@ -352,8 +352,9 @@ fn draw_plan(
             MassForm::Freeform { .. } => {}
         }
     }
+    let drafting = opts.drafting;
     let mut vp = SvgViewport::from_bounds(bounds, opts);
-    if detailed {
+    if detailed || drafting {
         // Reserve sheet space in pixels even for very large buildings.
         let w = vp.width_px;
         let h = vp.height_px;
@@ -373,6 +374,22 @@ fn draw_plan(
         w = vp.width_px as u32,
         h = vp.height_px as u32,
     );
+
+    if drafting {
+        svg.push_str(
+            r##"  <defs>
+    <pattern id="hatch-struct" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="#F1F5F9"/>
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#111827" stroke-width="1.2"/>
+    </pattern>
+    <pattern id="hatch-part" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+      <rect width="10" height="10" fill="#FAFAFA"/>
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#475569" stroke-width="0.7"/>
+    </pattern>
+  </defs>
+"##,
+        );
+    }
 
     let _ = writeln!(
         svg,
@@ -520,11 +537,24 @@ fn draw_plan(
             let ring = wall.footprint_ring(thickness, 0.02);
             let pts = format_ring_points(&ring, &vp);
             if !pts.is_empty() {
-                let _ = writeln!(
-                    svg,
-                    r##"    <polygon data-entity-id="{id}" points="{pts}" fill="#2C3038" stroke="#111827" stroke-width="0.8"/>"##,
-                    id = escape_xml(&wall.id),
-                );
+                if drafting {
+                    let (fill, sw) = if wall.structural {
+                        ("url(#hatch-struct)", "2.2")
+                    } else {
+                        ("url(#hatch-part)", "1.3")
+                    };
+                    let _ = writeln!(
+                        svg,
+                        r##"    <polygon data-entity-id="{id}" points="{pts}" fill="{fill}" stroke="#111111" stroke-width="{sw}"/>"##,
+                        id = escape_xml(&wall.id),
+                    );
+                } else {
+                    let _ = writeln!(
+                        svg,
+                        r##"    <polygon data-entity-id="{id}" points="{pts}" fill="#2C3038" stroke="#111827" stroke-width="0.8"/>"##,
+                        id = escape_xml(&wall.id),
+                    );
+                }
             }
             if detailed {
                 layer_bands(&mut svg, &index, wall, &vp);
@@ -743,12 +773,24 @@ fn draw_plan(
         let _ = writeln!(svg, "  </g>");
     }
 
-    if detailed {
+    if detailed || drafting {
         dimensions(&mut svg, &index, &walls, &grid_axes, bounds, &vp);
     }
-    // 10. Title bar & scale bar
-    render_title_bar(&mut svg, storey, model.revision, vp.width_px);
-    render_scale_bar(&mut svg, &vp);
+    if drafting {
+        let true_north = index
+            .entities_of_type(EntityType::Site)
+            .first()
+            .and_then(|s| match s {
+                Entity::Site(site) => site.world.as_ref().map(|w| w.true_north_rad),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        render_drafting_chrome(&mut svg, storey, model.revision, &vp, true_north);
+    } else {
+        // 10. Title bar & scale bar
+        render_title_bar(&mut svg, storey, model.revision, vp.width_px);
+        render_scale_bar(&mut svg, &vp);
+    }
 
     svg.push_str("</svg>");
     Ok(svg)
@@ -2083,6 +2125,71 @@ fn render_scale_bar(svg: &mut String, vp: &SvgViewport) {
     let _ = writeln!(svg, "  </g>");
 }
 
+fn render_drafting_chrome(
+    svg: &mut String,
+    storey: &StoreyEntity,
+    revision: u64,
+    vp: &SvgViewport,
+    true_north_rad: f64,
+) {
+    let w = vp.width_px.max(200.0);
+    let h = vp.height_px.max(160.0);
+    // Double CAD sheet border
+    let _ = writeln!(
+        svg,
+        r##"  <g id="drafting-frame" pointer-events="none">
+    <rect x="6" y="6" width="{ow:.1}" height="{oh:.1}" fill="none" stroke="#111827" stroke-width="1.6"/>
+    <rect x="11" y="11" width="{iw:.1}" height="{ih:.1}" fill="none" stroke="#111827" stroke-width="0.7"/>
+  </g>"##,
+        ow = w - 12.0,
+        oh = h - 12.0,
+        iw = w - 22.0,
+        ih = h - 22.0,
+    );
+
+    // North arrow (top-left inside sheet border)
+    let rot_deg = -true_north_rad.to_degrees();
+    let _ = writeln!(
+        svg,
+        r##"  <g id="north-arrow" pointer-events="none" transform="translate(38 42) rotate({rot_deg:.1})">
+    <circle cx="0" cy="0" r="14" fill="#FFFFFF" stroke="#111827" stroke-width="0.9"/>
+    <polygon points="0,-11 4.5,6 0,2 -4.5,6" fill="#111827"/>
+    <text x="0" y="-16" text-anchor="middle" font-family="sans-serif" font-size="9" font-weight="700" fill="#111827">С</text>
+  </g>"##,
+    );
+
+    // Compact bottom-right GOST-style title block
+    let sw = 270.0_f64.min(w - 30.0);
+    let sh = 46.0_f64;
+    let sx = w - 11.0 - sw;
+    let sy = h - 11.0 - sh;
+    // Approximate paper scale assuming ~3.78 px per mm on screen
+    let ratio = ((1000.0 * 3.78) / vp.scale.max(1.0)).round().max(1.0);
+    let _ = writeln!(
+        svg,
+        r##"  <g id="drafting-stamp" pointer-events="none" font-family="sans-serif" fill="#111827">
+    <rect x="{sx:.1}" y="{sy:.1}" width="{sw:.1}" height="{sh:.1}" fill="#FFFFFF" stroke="#111827" stroke-width="1.2"/>
+    <line x1="{sx:.1}" y1="{y2:.1}" x2="{rx:.1}" y2="{y2:.1}" stroke="#111827" stroke-width="0.7"/>
+    <line x1="{vx:.1}" y1="{sy:.1}" x2="{vx:.1}" y2="{by:.1}" stroke="#111827" stroke-width="0.7"/>
+    <text x="{tx1:.1}" y="{ty1:.1}" font-size="11" font-weight="700">{name}</text>
+    <text x="{tx1:.1}" y="{ty2:.1}" font-size="9" fill="#374151">Отм. {elev:+.3} м · rev {revision}</text>
+    <text x="{tx2:.1}" y="{ty1:.1}" text-anchor="middle" font-size="9" font-weight="600">План</text>
+    <text x="{tx2:.1}" y="{ty2:.1}" text-anchor="middle" font-size="9" fill="#374151">1:{ratio:.0}</text>
+  </g>"##,
+        rx = sx + sw,
+        by = sy + sh,
+        y2 = sy + 24.0,
+        vx = sx + sw - 64.0,
+        tx1 = sx + 8.0,
+        tx2 = sx + sw - 32.0,
+        ty1 = sy + 16.0,
+        ty2 = sy + 38.0,
+        name = escape_xml(&storey.name),
+        elev = storey.elevation,
+    );
+    render_scale_bar(svg, vp);
+}
+
 pub(crate) fn escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -2099,6 +2206,7 @@ pub(crate) fn escape_xml(input: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -2123,5 +2231,95 @@ mod tests {
             assert!(!point_in_polygon(polygon_label_anchor(&poly.outer), &poly));
             assert!(point_in_polygon(room_label_anchor(&poly), &poly));
         }
+    }
+
+    #[test]
+    fn drafting_svg_contains_hatches_dimensions_north_arrow_and_stamp() {
+        use bimbo_schema::{
+            AssemblyTypeEntity, AssemblyUsage, BuildingEntity, BuildingKind, Curve2, EntityMeta,
+            JoinPolicy, LayerRole, MaterialCategory, MaterialEntity, MaterialLayer, Placement2,
+            StoreyKind, VerticalSpan, WallAlignment,
+        };
+        use std::sync::Arc;
+
+        let mut m = BimboModel::empty_site("site:1", "Site");
+        for e in [
+            Entity::Material(MaterialEntity {
+                id: "mat:c".into(),
+                name: "Concrete".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                category: MaterialCategory::Concrete,
+                color: "#CCC".into(),
+                opacity: 1.0,
+                density_kg_m3: None,
+                thermal_conductivity_wmk: None,
+                fire_class: None,
+                strength_grade: None,
+            }),
+            Entity::AssemblyType(AssemblyTypeEntity {
+                id: "asm:w".into(),
+                name: "W200".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                usage: AssemblyUsage::Wall,
+                layers: vec![MaterialLayer {
+                    material_id: "mat:c".into(),
+                    thickness: 0.2,
+                    role: LayerRole::Structure,
+                }],
+                fire_rating: None,
+                acoustic_rw_db: None,
+            }),
+            Entity::Building(BuildingEntity {
+                id: "b:1".into(),
+                name: "B".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                placement: Placement2::default(),
+                kind: BuildingKind::Residential,
+            }),
+            Entity::Storey(StoreyEntity {
+                id: "st:1".into(),
+                name: "Этаж 1".into(),
+                parent: Some("b:1".into()),
+                meta: EntityMeta::default(),
+                elevation: 0.0,
+                height: 3.0,
+                kind: StoreyKind::Ground,
+            }),
+            Entity::Wall(WallEntity {
+                id: "w:1".into(),
+                name: "W1".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:w".into(),
+                curve: Curve2::line([0.0, 0.0], [6.0, 0.0]),
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                alignment: WallAlignment::Center,
+                structural: true,
+                room_bounding: true,
+                join_policy: JoinPolicy::Auto,
+                slant_rad: 0.0,
+            }),
+        ] {
+            m.entities.insert(e.id().to_owned(), Arc::new(e));
+        }
+        let svg = render_storey_svg(
+            &m,
+            "st:1",
+            &SvgOptions {
+                drafting: true,
+                ..SvgOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(svg.contains(r#"id="hatch-struct""#));
+        assert!(svg.contains(r#"fill="url(#hatch-struct)""#));
+        assert!(svg.contains(r#"id="drafting-frame""#));
+        assert!(svg.contains(r#"id="north-arrow""#));
+        assert!(svg.contains(r#"id="drafting-stamp""#));
+        assert!(svg.contains(r#"id="dimensions""#));
     }
 }
