@@ -1,12 +1,12 @@
 export type ActorType = 'human' | 'aiAgent' | 'pipeline';
 export type GateStatus = 'pass' | 'warn' | 'fail';
 export type MergeRequestStatus = 'open' | 'merged' | 'closed';
-export type ReviewSource = 'ciClash' | 'ciStandard' | 'aiReviewer' | 'human';
+export type ReviewSource = 'ciClash' | 'ciStandard' | 'ciNorm' | 'aiReviewer' | 'human';
 export type ReviewSeverity = 'blocker' | 'warning' | 'suggestion' | 'info';
 export type ThreadStatus = 'open' | 'resolved';
 export type ConflictKind = 'modifyModify' | 'modifyDelete' | 'addAdd';
 export type ConflictChoice = 'takeOurs' | 'takeTheirs' | 'delete';
-export type ArtifactKind = 'ifc43' | 'glb' | 'quantities' | 'storeySvg' | 'roomsCsv' | 'scheduleCsv' | 'manifest' | 'model' | 'asset';
+export type ArtifactKind = 'ifc43' | 'glb' | 'quantities' | 'storeySvg' | 'roomsCsv' | 'scheduleCsv' | 'normsReport' | 'normsCsv' | 'manifest' | 'model' | 'asset';
 export type FamilyKind = 'static' | 'parametric';
 export type FamilyParamType = 'number' | 'integer' | 'boolean';
 
@@ -46,6 +46,7 @@ export interface BranchView {
   name: string;
   headCommit: string;
   workspaceDocId: string;
+  studioDocId?: string;
   protected: boolean;
   createdAtMs: number;
   updatedAtMs: number;
@@ -69,6 +70,91 @@ export interface CommitRecord {
   createdAtMs: number;
 }
 
+export interface RuleWaiver {
+  id: string;
+  ruleCode: string;
+  entityId?: string | null;
+  reason: string;
+  approvedBy: string;
+  expiresAtMs?: number | null;
+  createdAtMs: number;
+}
+
+export interface NormsGateConfig {
+  enabled: boolean;
+  blockOnRegressions: boolean;
+  blockOnBaseline: boolean;
+  config?: Record<string, unknown>;
+}
+
+export type OpeningTaskStatus = 'pending' | 'approved' | 'rejected' | 'applied';
+
+export interface OpeningTaskRecord {
+  id: string;
+  repoId: string;
+  mrNumber: number;
+  mepEntityId: string;
+  hostEntityId: string;
+  hostKind: string;
+  storeyId?: string | null;
+  point: Point3;
+  widthM: number;
+  heightM: number;
+  marginM: number;
+  status: OpeningTaskStatus;
+  createdBy: string;
+  decidedBy?: string | null;
+  comment?: string | null;
+  appliedOpeningId?: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface SyncBranchResponse {
+  status: 'upToDate' | 'synced' | 'conflicts';
+  branch: BranchView;
+  commit?: CommitRecord | null;
+  conflicts: MergeConflict[];
+}
+
+export interface NormFindingItem {
+  domain: string;
+  ruleCode: string;
+  severity: 'pass' | 'warn' | 'fail';
+  title: string;
+  message: string;
+  entityIds: string[];
+  storeyId?: string | null;
+  point?: Point3 | null;
+  measured?: number | null;
+  limit?: number | null;
+}
+
+export interface NormsReport {
+  overallStatus: 'pass' | 'warn' | 'fail';
+  insolation: {
+    windows: Array<{ status: string }>;
+    passingWindows?: number;
+    failingWindows?: number;
+  };
+  keo: {
+    spaces: Array<{ status: string }>;
+    passingSpaces?: number;
+    failingSpaces?: number;
+  };
+  fire: {
+    corridorsChecked?: number;
+    findings: unknown[];
+  };
+  parking: {
+    stallCount?: number;
+    accessibleCount?: number;
+    findings: unknown[];
+  };
+  findings: NormFindingItem[];
+  triangleCount: number;
+}
+
 export interface StandardsConfig {
   minStoreyHeightM: number;
   maxStoreyHeightM: number;
@@ -78,6 +164,11 @@ export interface StandardsConfig {
   requireMepConnected: boolean;
   includeSoftDiagnostics: boolean;
   blockOnSoftDiagnostics: boolean;
+  clearanceM?: number;
+  worseningClashThresholdM?: number;
+  blockOnlyNewStandardViolations?: boolean;
+  waivers?: RuleWaiver[];
+  norms?: NormsGateConfig;
 }
 
 export interface MergeRequestRecord {
@@ -248,6 +339,7 @@ export interface ClashReport {
 
 export interface DeltaClashReport {
   newClashes: ClashReport[];
+  worsenedClashes?: ClashReport[];
   resolvedClashes: ClashReport[];
   existingClashes: ClashReport[];
   baseTotal: number;
@@ -588,6 +680,37 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
 
+  listWaivers: (slug: string) =>
+    fetchJson<RuleWaiver[]>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/standards/waivers`),
+
+  addWaiver: (
+    slug: string,
+    payload: { ruleCode: string; entityId?: string | null; reason: string; approvedBy?: string },
+  ) =>
+    fetchJson<RuleWaiver[]>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/standards/waivers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteWaiver: (slug: string, waiverId: string) =>
+    fetchJson<RuleWaiver[]>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/standards/waivers/${encodeURIComponent(waiverId)}`,
+      { method: 'DELETE' },
+    ),
+
+  syncBranch: (slug: string, payload: { branch: string; target?: string; author?: string }) =>
+    fetchJson<SyncBranchResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/branches/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getCommitNorms: (slug: string, hashOrRef: string) =>
+    fetchJson<NormsReport>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/commits/${encodeURIComponent(hashOrRef)}/norms`,
+    ),
+
   createBranch: (slug: string, payload: { name: string; fromRef: string; fromWorkspaceRevision?: number }) =>
     fetchJson<BranchView>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/branches`, {
       method: 'POST',
@@ -771,6 +894,46 @@ export const api = {
       },
     ),
 
+  listOpeningTasks: (slug: string, num: number) =>
+    fetchJson<OpeningTaskRecord[]>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/opening-tasks`,
+    ),
+
+  generateOpeningTasks: (slug: string, num: number, payload: { marginM?: number; actor?: string } = {}) =>
+    fetchJson<OpeningTaskRecord[]>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/opening-tasks/generate`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  decideOpeningTask: (
+    slug: string,
+    num: number,
+    taskId: string,
+    payload: { status: OpeningTaskStatus; decidedBy?: string; comment?: string },
+  ) =>
+    fetchJson<OpeningTaskRecord>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/opening-tasks/${encodeURIComponent(taskId)}/decision`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  applyOpeningTasks: (slug: string, num: number, payload: { actor?: string; commit?: boolean } = {}) =>
+    fetchJson<{ appliedCount: number; tasks: OpeningTaskRecord[]; commit?: CommitRecord | null }>(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/opening-tasks/apply`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
   mergeMr: (
     slug: string,
     num: number,
@@ -905,6 +1068,14 @@ export const api = {
     ),
 };
 
-export function studioUrl(docId: string): string {
-  return `/studio/?doc=${encodeURIComponent(docId)}&lang=ru`;
+export function studioUrl(
+  docId: string,
+  opts?: { repo?: string; branch?: string; mr?: number; readonly?: boolean },
+): string {
+  const qs = new URLSearchParams({ doc: docId, lang: 'ru' });
+  if (opts?.repo) qs.set('repo', opts.repo);
+  if (opts?.branch) qs.set('branch', opts.branch);
+  if (opts?.mr !== undefined) qs.set('mr', String(opts.mr));
+  if (opts?.readonly) qs.set('readonly', '1');
+  return `/studio/?${qs.toString()}`;
 }

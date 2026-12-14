@@ -445,9 +445,12 @@ export async function renderRepoPage(
       if (branch.protected) return '';
       // The server protects both sides of any open request from deletion.
       const linked = open.filter((mr) => mr.sourceBranch === branch.name || mr.targetBranch === branch.name);
-      const actions = linked.map((mr) =>
-        `<a class="btn btn-sm" href="#/repos/${encSlug}/mr/${mr.number}" title="${esc(mr.title)}">MR !${mr.number}</a>`,
-      );
+      const actions = [
+        `<button class="btn btn-sm" data-sync-branch="${esc(branch.name)}">Подтянуть ${esc(detail.repo.defaultBranch)}</button>`,
+        ...linked.map((mr) =>
+          `<a class="btn btn-sm" href="#/repos/${encSlug}/mr/${mr.number}" title="${esc(mr.title)}">MR !${mr.number}</a>`,
+        ),
+      ];
       if (!linked.some((mr) => mr.sourceBranch === branch.name && mr.targetBranch === detail.repo.defaultBranch)) {
         actions.push(`<button class="btn btn-sm" data-mr-branch="${esc(branch.name)}">Создать MR</button>`);
       }
@@ -504,7 +507,7 @@ export async function renderRepoPage(
                 </td>
                 <td>
                   <div class="actions-row" style="gap:6px;">
-                    <a class="btn btn-sm" href="${studioUrl(b.workspaceDocId)}" target="_blank" rel="noreferrer">
+                    <a class="btn btn-sm" href="${studioUrl(b.studioDocId ?? b.workspaceDocId, { repo: slug, branch: b.name, readonly: b.protected })}" target="_blank" rel="noreferrer">
                       В Studio ↗
                     </a>
                     ${
@@ -563,6 +566,21 @@ export async function renderRepoPage(
 
     mainEl.querySelectorAll<HTMLButtonElement>('[data-mr-branch]').forEach((btn) => {
       btn.addEventListener('click', () => openMrModal(btn.dataset.mrBranch ?? ''));
+    });
+
+    mainEl.querySelectorAll<HTMLButtonElement>('[data-sync-branch]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const bname = btn.dataset.syncBranch ?? '';
+        try {
+          const res = await api.syncBranch(slug, { branch: bname, target: detail.repo.defaultBranch });
+          if (res.status === 'upToDate') ctx.toast(`Ветка ${bname} уже актуальна`);
+          else if (res.status === 'synced') ctx.toast(`Изменения ${detail.repo.defaultBranch} подтянуты в ${bname}`);
+          else ctx.toast(`Конфликты при синхронизации (${res.conflicts.length})`, true);
+          await renderRepoPage(root, slug, ctx, 'branches');
+        } catch (err) {
+          ctx.toast(String(err), true);
+        }
+      });
     });
 
     mainEl.querySelectorAll<HTMLButtonElement>('[data-delete-branch]').forEach((btn) => {
@@ -962,15 +980,60 @@ export async function renderRepoPage(
           <input type="checkbox" id="std-soft-block" ${s.blockOnSoftDiagnostics ? 'checked' : ''} />
           <span>Блокировать merge по мягким проверкам</span>
         </label>
+        <label style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="std-norms-enabled" ${s.norms?.enabled !== false ? 'checked' : ''} />
+          <span>Проверять инженерные нормы (инсоляция · КЕО · пожарка · паркинг)</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" id="std-norms-block" ${s.norms?.blockOnRegressions ? 'checked' : ''} />
+          <span>Блокировать merge при регрессиях норм</span>
+        </label>
       </div>
       <div class="actions-row" style="margin-top:16px;">
         <button class="btn btn-primary" id="btn-save-standards">Сохранить и перепроверить MR</button>
       </div>
+      ${
+        (s.waivers?.length ?? 0) > 0
+          ? `<div style="margin-top:24px;">
+               <h3 style="font-size:14.5px;margin-bottom:8px;">Активные исключения (Waivers)</h3>
+               <div class="table-wrap">
+                 <table class="table">
+                   <thead><tr><th>Правило</th><th>Сущность</th><th>Причина</th><th>Согласовал</th><th></th></tr></thead>
+                   <tbody>
+                     ${s.waivers!.map((w) => `
+                       <tr>
+                         <td class="mono">${esc(w.ruleCode)}</td>
+                         <td class="mono">${w.entityId ? esc(w.entityId) : 'Все'}</td>
+                         <td>${esc(w.reason)}</td>
+                         <td>${esc(w.approvedBy)}</td>
+                         <td><button class="btn btn-sm" data-del-waiver="${esc(w.id)}">Удалить</button></td>
+                       </tr>
+                     `).join('')}
+                   </tbody>
+                 </table>
+               </div>
+             </div>`
+          : ''
+      }
     </div>
   `;
 
+  mainEl.querySelectorAll<HTMLButtonElement>('[data-del-waiver]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const wid = btn.dataset.delWaiver ?? '';
+      try {
+        await api.deleteWaiver(slug, wid);
+        ctx.toast('Исключение удалено, MR перепроверены');
+        await renderRepoPage(root, slug, ctx, 'standards');
+      } catch (err) {
+        ctx.toast(String(err), true);
+      }
+    });
+  });
+
   mainEl.querySelector('#btn-save-standards')?.addEventListener('click', async () => {
     const next: StandardsConfig = {
+      ...s,
       minStoreyHeightM: Number(mainEl.querySelector<HTMLInputElement>('#std-min-h')?.value ?? 2.7),
       maxStoreyHeightM: Number(mainEl.querySelector<HTMLInputElement>('#std-max-h')?.value ?? 4.5),
       minCorridorWidthM: Number(mainEl.querySelector<HTMLInputElement>('#std-corr-w')?.value ?? 1.4),
@@ -985,6 +1048,12 @@ export async function renderRepoPage(
       requireMepConnected: mainEl.querySelector<HTMLInputElement>('#std-mep')?.checked ?? true,
       includeSoftDiagnostics: mainEl.querySelector<HTMLInputElement>('#std-soft')?.checked ?? true,
       blockOnSoftDiagnostics: mainEl.querySelector<HTMLInputElement>('#std-soft-block')?.checked ?? false,
+      norms: {
+        enabled: mainEl.querySelector<HTMLInputElement>('#std-norms-enabled')?.checked ?? true,
+        blockOnRegressions: mainEl.querySelector<HTMLInputElement>('#std-norms-block')?.checked ?? false,
+        blockOnBaseline: s.norms?.blockOnBaseline ?? false,
+        config: s.norms?.config,
+      },
     };
     try {
       await api.putStandards(slug, next);

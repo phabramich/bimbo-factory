@@ -254,6 +254,10 @@ pub fn diff_models(
                 });
             }
             (Some(b_ent), Some(h_ent)) => {
+                if Arc::ptr_eq(b_ent, h_ent) || b_ent.as_ref() == h_ent.as_ref() {
+                    unchanged_ids.push(id);
+                    continue;
+                }
                 let (b_hash, _) = canonical_entity_hash(b_ent)?;
                 let (h_hash, _) = canonical_entity_hash(h_ent)?;
                 if b_hash == h_hash {

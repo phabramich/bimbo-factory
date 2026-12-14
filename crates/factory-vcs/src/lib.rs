@@ -20,8 +20,9 @@ pub use model::{
     CommitRecord, ConflictChoice, ConflictKind, DirtyStatus, EvaluatedFamily, FamilyKind,
     FamilyParamDef, FamilyParamType, FamilyRecord, GateResult, GateRunRecord, GateStatus,
     LibraryMaterialSpec, MergeConflict, MergeOutcome, MergeRequestRecord, MergeRequestStatus,
-    NewBotThread, RepoPipelineRun, RepoRecord, RepoSummary, ReviewAnchor, ReviewComment,
-    ReviewSeverity, ReviewSource, ReviewThreadRecord, StandardsConfig, ThreadStatus,
+    NewBotThread, NormsGateConfig, OpeningTaskRecord, OpeningTaskStatus, RepoPipelineRun,
+    RepoRecord, RepoSummary, ReviewAnchor, ReviewComment, ReviewSeverity, ReviewSource,
+    ReviewThreadRecord, RuleWaiver, StandardsConfig, ThreadStatus,
 };
 pub use store::{validate_branch_name, validate_slug, workspace_doc_id, VcsStore};
 
@@ -778,5 +779,246 @@ mod tests {
         assert_eq!(store.count_families().unwrap(), 2);
         let loaded = store.get_family("param-kitchen-module").unwrap();
         assert_eq!(loaded.kind, FamilyKind::Parametric);
+    }
+
+    #[test]
+    fn three_way_merge_updates_bound_space_and_parametric_template_evaluates() {
+        use bimbo_schema::{
+            BuildingEntity, BuildingKind, Curve2, Entity, EntityMeta, JoinPolicy, MaterialCategory,
+            MaterialEntity, Placement2, Polygon2, SpaceEntity, SpaceFunction, StoreyEntity,
+            StoreyKind, VerticalSpan, WallAlignment, WallEntity,
+        };
+        use serde_json::json;
+
+        let mut base = BimboModel::empty_site("site:m", "Site");
+        for e in [
+            Entity::Material(MaterialEntity {
+                id: "mat:c".into(),
+                name: "Conc".into(),
+                parent: Some("site:m".into()),
+                meta: EntityMeta::default(),
+                category: MaterialCategory::Concrete,
+                color: "#CCCCCC".into(),
+                opacity: 1.0,
+                density_kg_m3: None,
+                thermal_conductivity_wmk: None,
+                fire_class: None,
+                strength_grade: None,
+            }),
+            Entity::AssemblyType(AssemblyTypeEntity {
+                id: "asm:w".into(),
+                name: "W".into(),
+                parent: Some("site:m".into()),
+                meta: EntityMeta::default(),
+                usage: AssemblyUsage::Wall,
+                layers: vec![MaterialLayer {
+                    material_id: "mat:c".into(),
+                    thickness: 0.2,
+                    role: LayerRole::Structure,
+                }],
+                fire_rating: None,
+                acoustic_rw_db: None,
+            }),
+            Entity::Building(BuildingEntity {
+                id: "b:1".into(),
+                name: "B".into(),
+                parent: Some("site:m".into()),
+                meta: EntityMeta::default(),
+                placement: Placement2::default(),
+                kind: BuildingKind::Residential,
+            }),
+            Entity::Storey(StoreyEntity {
+                id: "st:1".into(),
+                name: "L1".into(),
+                parent: Some("b:1".into()),
+                meta: EntityMeta::default(),
+                elevation: 0.0,
+                height: 3.0,
+                kind: StoreyKind::Ground,
+            }),
+            Entity::Wall(WallEntity {
+                id: "w:s".into(),
+                name: "S".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:w".into(),
+                curve: Curve2::line([0.0, 0.0], [5.0, 0.0]),
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                alignment: WallAlignment::Center,
+                structural: true,
+                room_bounding: true,
+                join_policy: JoinPolicy::Auto,
+                slant_rad: 0.0,
+            }),
+            Entity::Wall(WallEntity {
+                id: "w:e".into(),
+                name: "E".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:w".into(),
+                curve: Curve2::line([5.0, 0.0], [5.0, 4.0]),
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                alignment: WallAlignment::Center,
+                structural: true,
+                room_bounding: true,
+                join_policy: JoinPolicy::Auto,
+                slant_rad: 0.0,
+            }),
+            Entity::Wall(WallEntity {
+                id: "w:n".into(),
+                name: "N".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:w".into(),
+                curve: Curve2::line([5.0, 4.0], [0.0, 4.0]),
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                alignment: WallAlignment::Center,
+                structural: true,
+                room_bounding: true,
+                join_policy: JoinPolicy::Auto,
+                slant_rad: 0.0,
+            }),
+            Entity::Wall(WallEntity {
+                id: "w:w".into(),
+                name: "W".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:w".into(),
+                curve: Curve2::line([0.0, 4.0], [0.0, 0.0]),
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                alignment: WallAlignment::Center,
+                structural: true,
+                room_bounding: true,
+                join_policy: JoinPolicy::Auto,
+                slant_rad: 0.0,
+            }),
+            Entity::Space(SpaceEntity {
+                id: "sp:1".into(),
+                name: "Room".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                number: Some("101".into()),
+                function: SpaceFunction::Living,
+                geometry: bimbo_schema::Region2::Polygon(Polygon2 {
+                    outer: vec![[0.1, 0.1], [4.9, 0.1], [4.9, 3.9], [0.1, 3.9]],
+                    holes: Vec::new(),
+                }),
+                base_offset: 0.0,
+                height: 3.0,
+                unheated: false,
+                boundary_walls: vec![],
+            }),
+        ] {
+            base.entities.insert(e.id().to_owned(), Arc::new(e));
+        }
+        let sp = match base.entities.get("sp:1").unwrap().as_ref() {
+            Entity::Space(s) => s.clone(),
+            _ => panic!("expected Entity::Space"),
+        };
+        let mut bound_sp = sp;
+        bound_sp.boundary_walls = bimbo_schema::boundary::bind(&base, &bound_sp).unwrap();
+        base.entities
+            .insert("sp:1".into(), Arc::new(Entity::Space(bound_sp)));
+
+        // Ours moves north wall up to y=5; theirs leaves walls untouched and adds another space or renames Room
+        let mut ours = base.clone();
+        if let Entity::Wall(mut wn) = ours.entities.get("w:n").unwrap().as_ref().clone() {
+            wn.curve = Curve2::line([5.0, 5.0], [0.0, 5.0]);
+            ours.entities
+                .insert("w:n".into(), Arc::new(Entity::Wall(wn)));
+        }
+        let mut theirs = base.clone();
+        if let Entity::Wall(mut we) = theirs.entities.get("w:e").unwrap().as_ref().clone() {
+            we.curve = Curve2::line([5.0, 0.0], [5.0, 5.0]);
+            theirs
+                .entities
+                .insert("w:e".into(), Arc::new(Entity::Wall(we)));
+        }
+        if let Entity::Wall(mut ww) = theirs.entities.get("w:w").unwrap().as_ref().clone() {
+            ww.curve = Curve2::line([0.0, 5.0], [0.0, 0.0]);
+            theirs
+                .entities
+                .insert("w:w".into(), Arc::new(Entity::Wall(ww)));
+        }
+        let outcome = three_way_merge(&base, &ours, &theirs, &BTreeMap::new()).unwrap();
+        let MergeOutcome::Clean { model: merged } = outcome else {
+            panic!("expected clean merge, got: {outcome:?}");
+        };
+        let merged_sp = match merged.entities.get("sp:1").unwrap().as_ref() {
+            Entity::Space(s) => s,
+            _ => panic!("expected Entity::Space"),
+        };
+        // Width 4.8 * height 4.8 = 23.04 m² after re-resolving bound walls!
+        assert!(
+            (merged_sp.geometry.area() - 23.04).abs() < 1e-4,
+            "area={}",
+            merged_sp.geometry.area()
+        );
+
+        // Parametric template evaluation test
+        let fam = FamilyRecord {
+            id: "fam:box-gen".into(),
+            slug: "box-gen".into(),
+            name: "Параметрический шкаф".into(),
+            description: "Тест".into(),
+            category: bimbo_schema::ComponentCategory::Casework,
+            hosting: bimbo_schema::HostingMode::Floor,
+            kind: FamilyKind::Parametric,
+            version: "1.0.0".into(),
+            ifc_class_hint: None,
+            tags: vec![],
+            asset_sha256: None,
+            params_schema: vec![
+                FamilyParamDef {
+                    key: "w".into(),
+                    label: "Ширина".into(),
+                    param_type: FamilyParamType::Number,
+                    unit: Some("м".into()),
+                    min: Some(0.5),
+                    max: Some(3.0),
+                    step: Some(0.1),
+                    default_value: json!(1.2),
+                    description: "".into(),
+                },
+                FamilyParamDef {
+                    key: "plinth".into(),
+                    label: "Цоколь".into(),
+                    param_type: FamilyParamType::Boolean,
+                    unit: None,
+                    min: None,
+                    max: None,
+                    step: None,
+                    default_value: json!(true),
+                    description: "".into(),
+                },
+            ],
+            definition: json!({
+                "generator": "parametric_template_v1",
+                "template": {
+                    "boxes": [
+                        {
+                            "min": [{"linear": {"param": "w", "scale": -0.5}}, 0.0, 0.1],
+                            "max": [{"linear": {"param": "w", "scale": 0.5}}, 0.6, 2.0]
+                        },
+                        {
+                            "when": "plinth",
+                            "min": [{"linear": {"param": "w", "scale": -0.5}}, 0.05, 0.0],
+                            "max": [{"linear": {"param": "w", "scale": 0.5}}, 0.55, 0.1]
+                        }
+                    ]
+                }
+            }),
+            created_by: "test".into(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let mut p = BTreeMap::new();
+        p.insert("w".into(), json!(2.0));
+        let eval = evaluate_family(&fam, &p).unwrap();
+        assert!((eval.bbox.max[0] - eval.bbox.min[0] - 2.0).abs() < 1e-6);
     }
 }

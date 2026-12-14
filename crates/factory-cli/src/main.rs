@@ -1,3 +1,5 @@
+mod mcp;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -95,6 +97,13 @@ enum Command {
         number: u64,
         #[arg(long, default_value = "lead-architect")]
         author: String,
+    },
+    /// Run Factory MCP JSON-RPC 2.0 server over stdio
+    Mcp {
+        /// Optional local Factory data directory (runs embedded without HTTP server).
+        /// When omitted, forwards calls to --server.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
 }
 
@@ -206,7 +215,7 @@ fn run_remote(server: &str, cmd: Command) -> Result<(), String> {
             &format!("{base}/factory/api/v1/repos/{slug}/mrs/{number}/merge"),
             Some(json!({ "author": author })),
         )?,
-        Command::Serve { .. } => return Ok(()),
+        Command::Serve { .. } | Command::Mcp { .. } => return Ok(()),
     };
     let pretty = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
     println!("{pretty}");
@@ -291,6 +300,13 @@ fn main() -> ExitCode {
             });
             if let Err(err) = res {
                 eprintln!("server error: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Command::Mcp { data_dir } => {
+            if let Err(err) = mcp::run_stdio(data_dir, &cli.server) {
+                eprintln!("mcp error: {err}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS

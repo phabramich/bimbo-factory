@@ -103,6 +103,44 @@ pub struct DirtyStatus {
     pub live_revision: u64,
 }
 
+fn default_worsening_threshold_m() -> f64 {
+    0.02
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleWaiver {
+    pub id: String,
+    pub rule_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<EntityId>,
+    pub reason: String,
+    pub approved_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NormsGateConfig {
+    pub enabled: bool,
+    pub block_on_regressions: bool,
+    pub block_on_baseline: bool,
+    pub config: bimbo_engine::NormsConfig,
+}
+
+impl Default for NormsGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            block_on_regressions: true,
+            block_on_baseline: false,
+            config: bimbo_engine::NormsConfig::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StandardsConfig {
@@ -114,6 +152,16 @@ pub struct StandardsConfig {
     pub require_mep_connected: bool,
     pub include_soft_diagnostics: bool,
     pub block_on_soft_diagnostics: bool,
+    #[serde(default)]
+    pub clearance_m: f64,
+    #[serde(default = "default_worsening_threshold_m")]
+    pub worsening_clash_threshold_m: f64,
+    #[serde(default)]
+    pub block_only_new_standard_violations: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waivers: Vec<RuleWaiver>,
+    #[serde(default)]
+    pub norms: NormsGateConfig,
 }
 
 impl Default for StandardsConfig {
@@ -132,8 +180,70 @@ impl Default for StandardsConfig {
             require_mep_connected: true,
             include_soft_diagnostics: true,
             block_on_soft_diagnostics: false,
+            clearance_m: 0.0,
+            worsening_clash_threshold_m: default_worsening_threshold_m(),
+            block_only_new_standard_violations: false,
+            waivers: Vec::new(),
+            norms: NormsGateConfig::default(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OpeningTaskStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Applied,
+}
+
+impl OpeningTaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Applied => "applied",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(Self::Pending),
+            "approved" => Some(Self::Approved),
+            "rejected" => Some(Self::Rejected),
+            "applied" => Some(Self::Applied),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpeningTaskRecord {
+    pub id: String,
+    pub repo_id: String,
+    pub mr_number: u64,
+    pub mep_entity_id: EntityId,
+    pub host_entity_id: EntityId,
+    pub host_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storey_id: Option<EntityId>,
+    pub point: [f64; 3],
+    pub width_m: f64,
+    pub height_m: f64,
+    pub margin_m: f64,
+    pub status: OpeningTaskStatus,
+    pub created_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_opening_id: Option<EntityId>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +362,7 @@ pub struct RepoPipelineRun {
 pub enum ReviewSource {
     CiClash,
     CiStandard,
+    CiNorm,
     AiReviewer,
     Human,
 }
@@ -261,6 +372,7 @@ impl ReviewSource {
         match self {
             Self::CiClash => "ciClash",
             Self::CiStandard => "ciStandard",
+            Self::CiNorm => "ciNorm",
             Self::AiReviewer => "aiReviewer",
             Self::Human => "human",
         }
@@ -270,6 +382,7 @@ impl ReviewSource {
         match s {
             "ciClash" => Some(Self::CiClash),
             "ciStandard" => Some(Self::CiStandard),
+            "ciNorm" => Some(Self::CiNorm),
             "aiReviewer" => Some(Self::AiReviewer),
             "human" => Some(Self::Human),
             _ => None,
@@ -440,6 +553,8 @@ pub enum ArtifactKind {
     Ifc43,
     Glb,
     Quantities,
+    NormsReport,
+    NormsCsv,
     StoreySvg,
     RoomsCsv,
     ScheduleCsv,
@@ -454,6 +569,8 @@ impl ArtifactKind {
             Self::Ifc43 => "ifc43",
             Self::Glb => "glb",
             Self::Quantities => "quantities",
+            Self::NormsReport => "normsReport",
+            Self::NormsCsv => "normsCsv",
             Self::StoreySvg => "storeySvg",
             Self::ScheduleCsv => "scheduleCsv",
             Self::RoomsCsv => "roomsCsv",
@@ -468,6 +585,8 @@ impl ArtifactKind {
             "ifc43" => Some(Self::Ifc43),
             "glb" => Some(Self::Glb),
             "quantities" => Some(Self::Quantities),
+            "normsReport" => Some(Self::NormsReport),
+            "normsCsv" => Some(Self::NormsCsv),
             "storeySvg" => Some(Self::StoreySvg),
             "scheduleCsv" => Some(Self::ScheduleCsv),
             "roomsCsv" => Some(Self::RoomsCsv),

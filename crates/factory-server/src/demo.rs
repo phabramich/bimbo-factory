@@ -1029,9 +1029,9 @@ pub fn seed_demo_repo(
         ActorType::Human,
         Some("Базовая 2-этажная секция ЖК Речной (соответствует стандарту)"),
     )?;
-    state
-        .lock_vcs()?
-        .put_standards(&repo.id, &StandardsConfig::default())?;
+    let mut std_cfg = StandardsConfig::default();
+    std_cfg.norms.block_on_regressions = false;
+    state.lock_vcs()?.put_standards(&repo.id, &std_cfg)?;
     state.sync_workspace_to_model(&main_branch.workspace_doc_id, &main_model, "architect-core")?;
     state.build_and_store_artifacts(
         &repo.id,

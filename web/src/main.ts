@@ -44,7 +44,7 @@ const REPO_SECTIONS = new Set<RepoSection>([
   'standards',
 ]);
 
-const MR_TABS = new Set<MrTab>(['overview', 'pipelines', 'diff', 'conflicts', 'artifacts', '3d']);
+const MR_TABS = new Set<MrTab>(['overview', 'pipelines', 'diff', 'openings', 'conflicts', 'artifacts', '3d']);
 
 const context: PageContext = {
   navigate: (hash: string) => {

@@ -1,10 +1,14 @@
+use std::collections::BTreeSet;
+
+use bimbo_engine::norms::NormsReport;
 use bimbo_schema::{validate_model, BimboModel, ModelIndex};
 use serde_json::json;
 
 use crate::ai_review::{
     run_ai_review, suggest_mep_clash_fix, suggest_standard_fix, AiReviewOutput,
 };
-use crate::clashes::{compute_delta_clashes, DeltaClashReport};
+use crate::clashes::{compute_delta_clashes_with_config, DeltaClashReport};
+use crate::norms::evaluate_norms_gate;
 use crate::standards::{evaluate_standards, StandardFinding};
 use crate::tep::{compute_tep_diff, TepDiff};
 use factory_vcs::{
@@ -20,6 +24,7 @@ pub struct PipelineOutput {
     pub tep_diff: TepDiff,
     pub delta_clashes: DeltaClashReport,
     pub standards_findings: Vec<StandardFinding>,
+    pub norms_report: NormsReport,
     pub ai_review: AiReviewOutput,
     pub bot_threads: Vec<NewBotThread>,
 }
@@ -34,7 +39,7 @@ pub fn run_mr_pipeline(
     let head_index = ModelIndex::build(head);
     let diff = diff_models(base, head, base_commit, head_commit)?;
     let tep_diff = compute_tep_diff(base, head);
-    let delta_clashes = compute_delta_clashes(base, head);
+    let delta_clashes = compute_delta_clashes_with_config(base, head, standards);
     let schema_res = validate_model(head);
     let standards_findings = evaluate_standards(head, &diff, standards);
     let ai_review = run_ai_review(
@@ -115,9 +120,10 @@ pub fn run_mr_pipeline(
         }
     };
 
-    // Gate 2: Delta 3D BVH Clashes
+    // Gate 2: Delta 3D BVH Clashes (including worsened clashes)
     let new_clash_count = delta_clashes.new_clashes.len();
-    let clash_status = if new_clash_count > standards.max_new_clashes {
+    let worsened_clash_count = delta_clashes.worsened_clashes.len();
+    let clash_status = if new_clash_count > standards.max_new_clashes || worsened_clash_count > 0 {
         GateStatus::Fail
     } else {
         GateStatus::Pass
@@ -127,7 +133,7 @@ pub fn run_mr_pipeline(
         name: "3D BVH Delta Clashes".to_owned(),
         status: clash_status,
         blocking: true,
-        summary: if new_clash_count == 0 {
+        summary: if new_clash_count == 0 && worsened_clash_count == 0 {
             format!(
                 "Новых коллизий: 0 (исправлено: {}, фоновых: {})",
                 delta_clashes.resolved_clashes.len(),
@@ -135,7 +141,7 @@ pub fn run_mr_pipeline(
             )
         } else {
             format!(
-                "Новых коллизий: {new_clash_count} (допустимо ≤ {})",
+                "Новых: {new_clash_count}, ухудшившихся: {worsened_clash_count} (допустимо ≤ {})",
                 standards.max_new_clashes
             )
         },
@@ -264,7 +270,25 @@ pub fn run_mr_pipeline(
 
     bot_threads.extend(ai_review.threads.clone());
 
-    let gates = vec![schema_gate, clash_gate, standards_gate, ai_gate];
+    // Gate 5: Russian Developer Engineering Norms (Insolation, KEO, Fire Egress, Parking)
+    let std_rule_keys: BTreeSet<String> = standards_findings
+        .iter()
+        .flat_map(|f| {
+            f.entity_ids
+                .iter()
+                .map(|id| format!("{}:{id}", f.rule_code))
+        })
+        .collect();
+    let norms_out = evaluate_norms_gate(base, head, standards, &std_rule_keys);
+    bot_threads.extend(norms_out.bot_threads);
+
+    let gates = vec![
+        schema_gate,
+        clash_gate,
+        standards_gate,
+        ai_gate,
+        norms_out.gate,
+    ];
     let overall_status = if gates
         .iter()
         .any(|g| g.blocking && g.status == GateStatus::Fail)
@@ -283,6 +307,7 @@ pub fn run_mr_pipeline(
         tep_diff,
         delta_clashes,
         standards_findings,
+        norms_report: norms_out.report,
         ai_review,
         bot_threads,
     })

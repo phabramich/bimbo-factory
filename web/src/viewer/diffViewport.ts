@@ -6,6 +6,39 @@ import type { Aabb3, InstanceMeshRef, Point3, RenderMesh, RenderPlan, ReviewSeve
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
 export type DiffViewMode = 'diff' | 'head' | 'base';
+export type ClipAxis = 'x' | 'y' | 'z';
+export type DisciplineKey = 'arch' | 'struct' | 'mep' | 'spaces';
+
+export interface SelectedEntityInfo {
+  entityId: string;
+  entityType: string;
+  name: string;
+  point: Point3;
+}
+
+export interface MeasureResult {
+  points: Point3[];
+  dist3d?: number;
+  distXY?: number;
+  distZ?: number;
+}
+
+function classifyDiscipline(entityType: string): DisciplineKey {
+  const t = entityType.toLowerCase();
+  if (t.includes('space') || t.includes('zone')) return 'spaces';
+  if (t.includes('mep')) return 'mep';
+  if (
+    t === 'column' ||
+    t === 'beam' ||
+    t === 'foundation' ||
+    t === 'footing' ||
+    t === 'brace' ||
+    t === 'truss'
+  ) {
+    return 'struct';
+  }
+  return 'arch';
+}
 
 export interface ViewportPin {
   id: string;
@@ -40,6 +73,7 @@ export class DiffViewport {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly controls: OrbitControls;
   private readonly clipPlane: THREE.Plane;
+  private clipAxis: ClipAxis = 'z';
   private clipEnabled = false;
 
   private readonly addedGroup = new THREE.Group();
@@ -51,11 +85,19 @@ export class DiffViewport {
   private readonly baseOnlyGroup = new THREE.Group();
   private readonly linesGroup = new THREE.Group();
   private readonly highlightGroup = new THREE.Group();
+  private readonly measureGroup = new THREE.Group();
+  private gridHelper: THREE.GridHelper | null = null;
 
   private viewMode: DiffViewMode = 'diff';
   private showGhost = true;
   private showContext = true;
   private showPins = true;
+  private disciplineVis: Record<DisciplineKey, boolean> = {
+    arch: true,
+    struct: true,
+    mep: true,
+    spaces: true,
+  };
 
   private pins: ViewportPin[] = [];
   private pinElements: Array<{ pin: ViewportPin; el: HTMLButtonElement; line: HTMLElement }> = [];
@@ -66,6 +108,10 @@ export class DiffViewport {
 
   private placePinMode = false;
   private onPlacePin: ((point: Point3, entityId: string | null) => void) | null = null;
+  private measureMode = false;
+  private measurePoints: Point3[] = [];
+  private onMeasure: ((res: MeasureResult) => void) | null = null;
+  private onSelectEntity: ((info: SelectedEntityInfo | null) => void) | null = null;
   private pointerDownPos = { x: 0, y: 0 };
 
   private highlighted: string[] = [];
@@ -113,6 +159,7 @@ export class DiffViewport {
     const grid = new THREE.GridHelper(60, 60, 0xcbd5e1, 0xe2e8f0);
     grid.rotation.x = Math.PI / 2;
     grid.position.z = -0.02;
+    this.gridHelper = grid;
     this.scene.add(grid);
 
     this.scene.add(
@@ -125,6 +172,7 @@ export class DiffViewport {
       this.addedGroup,
       this.linesGroup,
       this.highlightGroup,
+      this.measureGroup,
     );
 
     this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
@@ -149,9 +197,6 @@ export class DiffViewport {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
-    if (!this.placePinMode || !this.onPlacePin) {
-      return;
-    }
     const dist = Math.hypot(e.clientX - this.pointerDownPos.x, e.clientY - this.pointerDownPos.y);
     if (dist > 5) {
       return;
@@ -177,17 +222,76 @@ export class DiffViewport {
       }
     }
     const hits = raycaster.intersectObjects(targets, true);
-    // Edges and geometry hidden by the current cut cannot receive pins.
-    const hit = hits.find(h => h.object instanceof THREE.Mesh &&
-      (!this.clipEnabled || this.clipPlane.distanceToPoint(h.point) >= 0));
-    if (hit) {
-      const entityId = (hit.object.userData?.entityId as string | undefined) ?? null;
-      const pt: Point3 = [
-        Math.round(hit.point.x * 100) / 100,
-        Math.round(hit.point.y * 100) / 100,
-        Math.round(hit.point.z * 100) / 100,
-      ];
-      this.onPlacePin(pt, entityId);
+    // Edges and geometry hidden by discipline filter or current cut cannot be picked.
+    const hit = hits.find(
+      (h) =>
+        h.object instanceof THREE.Mesh &&
+        h.object.visible &&
+        (!this.clipEnabled || this.clipPlane.distanceToPoint(h.point) >= 0),
+    );
+
+    if (this.placePinMode && this.onPlacePin) {
+      if (hit) {
+        const entityId = (hit.object.userData?.entityId as string | undefined) ?? null;
+        const pt: Point3 = [
+          Math.round(hit.point.x * 100) / 100,
+          Math.round(hit.point.y * 100) / 100,
+          Math.round(hit.point.z * 100) / 100,
+        ];
+        this.onPlacePin(pt, entityId);
+      }
+      return;
+    }
+
+    if (this.measureMode && this.onMeasure) {
+      if (hit) {
+        const pt: Point3 = [
+          Math.round(hit.point.x * 1000) / 1000,
+          Math.round(hit.point.y * 1000) / 1000,
+          Math.round(hit.point.z * 1000) / 1000,
+        ];
+        if (this.measurePoints.length >= 2) this.measurePoints = [];
+        this.measurePoints.push(pt);
+        this.rebuildMeasureOverlay();
+        if (this.measurePoints.length === 1) {
+          this.onMeasure({ points: [...this.measurePoints] });
+        } else {
+          const [a, b] = this.measurePoints;
+          const dx = b[0] - a[0];
+          const dy = b[1] - a[1];
+          const dz = b[2] - a[2];
+          this.onMeasure({
+            points: [...this.measurePoints],
+            dist3d: Math.hypot(dx, dy, dz),
+            distXY: Math.hypot(dx, dy),
+            distZ: Math.abs(dz),
+          });
+        }
+      }
+      return;
+    }
+
+    if (this.onSelectEntity) {
+      if (hit) {
+        const ud = hit.object.userData ?? {};
+        const entityId = String(ud.entityId ?? '');
+        const entityType = String(ud.entityType ?? '');
+        const name = String(ud.name ?? entityId);
+        if (entityId) this.highlightEntities([entityId]);
+        this.onSelectEntity({
+          entityId,
+          entityType,
+          name,
+          point: [
+            Math.round(hit.point.x * 100) / 100,
+            Math.round(hit.point.y * 100) / 100,
+            Math.round(hit.point.z * 100) / 100,
+          ],
+        });
+      } else {
+        this.highlightEntities([]);
+        this.onSelectEntity(null);
+      }
     }
   };
 
@@ -197,7 +301,43 @@ export class DiffViewport {
   ): void {
     this.placePinMode = enabled;
     this.onPlacePin = onPlace ?? null;
-    this.renderer.domElement.style.cursor = enabled ? 'crosshair' : 'grab';
+    if (enabled) this.measureMode = false;
+    this.renderer.domElement.style.cursor = enabled || this.measureMode ? 'crosshair' : 'grab';
+  }
+
+  setMeasureMode(enabled: boolean, onMeasure?: (res: MeasureResult) => void): void {
+    this.measureMode = enabled;
+    this.onMeasure = onMeasure ?? null;
+    if (enabled) {
+      this.placePinMode = false;
+      this.measurePoints = [];
+      this.clearGroup(this.measureGroup);
+    }
+    this.renderer.domElement.style.cursor = enabled || this.placePinMode ? 'crosshair' : 'grab';
+  }
+
+  setOnSelectEntity(cb: ((info: SelectedEntityInfo | null) => void) | null): void {
+    this.onSelectEntity = cb;
+  }
+
+  private rebuildMeasureOverlay(): void {
+    this.clearGroup(this.measureGroup);
+    for (const pt of this.measurePoints) {
+      const geo = new THREE.SphereGeometry(0.14, 12, 12);
+      const mat = new THREE.MeshBasicMaterial({ color: 0x0284c7 });
+      const s = new THREE.Mesh(geo, mat);
+      s.position.set(pt[0], pt[1], pt[2]);
+      this.measureGroup.add(s);
+    }
+    if (this.measurePoints.length === 2) {
+      const [a, b] = this.measurePoints;
+      const geo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(...a),
+        new THREE.Vector3(...b),
+      ]);
+      const mat = new THREE.LineBasicMaterial({ color: 0x0284c7 });
+      this.measureGroup.add(new THREE.Line(geo, mat));
+    }
   }
 
   setSceneData(
@@ -215,6 +355,7 @@ export class DiffViewport {
     this.clearGroup(this.baseOnlyGroup);
     this.clearGroup(this.linesGroup);
     this.clearGroup(this.highlightGroup);
+    this.clearGroup(this.measureGroup);
     this.assetRequest?.abort();
     this.highlighted = [];
     this.headBounds.clear();
@@ -280,10 +421,35 @@ export class DiffViewport {
     }
     if (box.isEmpty()) box.set(new THREE.Vector3(0, 0, 0), new THREE.Vector3(16, 12, 6));
     this.worldBox = box;
+    this.rebuildGrid();
     this.applyVisibility();
     if (!preserveCamera) {
       this.fitAll();
     }
+  }
+
+  private rebuildGrid(): void {
+    if (!this.worldBox) return;
+    if (this.gridHelper) {
+      this.scene.remove(this.gridHelper);
+      this.gridHelper.geometry.dispose();
+      const mats = Array.isArray(this.gridHelper.material)
+        ? this.gridHelper.material
+        : [this.gridHelper.material];
+      for (const m of mats) m.dispose();
+      this.gridHelper = null;
+    }
+    const center = new THREE.Vector3();
+    const size = new THREE.Vector3();
+    this.worldBox.getCenter(center);
+    this.worldBox.getSize(size);
+    const span = Math.max(40, Math.ceil(Math.max(size.x, size.y) * 2 / 10) * 10);
+    const divs = Math.min(200, Math.max(20, Math.round(span / 2)));
+    const grid = new THREE.GridHelper(span, divs, 0xcbd5e1, 0xe2e8f0);
+    grid.rotation.x = Math.PI / 2;
+    grid.position.set(center.x, center.y, this.worldBox.min.z - 0.02);
+    this.gridHelper = grid;
+    this.scene.add(grid);
   }
 
   private assetStatus(text: string) {
@@ -336,7 +502,7 @@ export class DiffViewport {
         }
       }
     }
-    if (this.clipEnabled) this.setClipZ(this.clipPlane.constant);
+    if (this.clipEnabled) this.setClip(this.clipAxis, this.clipPlane.constant);
     this.highlightEntities(this.highlighted);
     const warnings = [
       missing.size && `Показаны только габариты у ${missing.size} объектов. Проверьте формат и наличие файлов.`,
@@ -384,7 +550,14 @@ export class DiffViewport {
     });
 
     const threeMesh = new THREE.Mesh(geom, mat);
-    threeMesh.userData = { entityId: mesh.entityId, entityType: mesh.entityType, name: mesh.name };
+    const disc = classifyDiscipline(mesh.entityType);
+    threeMesh.userData = {
+      entityId: mesh.entityId,
+      entityType: mesh.entityType,
+      name: mesh.name,
+      discipline: disc,
+    };
+    threeMesh.visible = this.disciplineVis[disc];
 
     if (!softContext || opacity > 0.25) {
       const edges = new THREE.EdgesGeometry(geom, 25);
@@ -426,12 +599,39 @@ export class DiffViewport {
     this.applyVisibility();
   }
 
-  setClipZ(z: number | null): void {
-    if (z === null) {
+  setDisciplineFilter(vis: Partial<Record<DisciplineKey, boolean>>): void {
+    this.disciplineVis = { ...this.disciplineVis, ...vis };
+    for (const grp of [
+      this.addedGroup,
+      this.modifiedGroup,
+      this.ghostGroup,
+      this.deletedGroup,
+      this.contextGroup,
+      this.headOnlyGroup,
+      this.baseOnlyGroup,
+    ]) {
+      grp.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          const disc = obj.userData?.discipline as DisciplineKey | undefined;
+          if (disc) obj.visible = this.disciplineVis[disc];
+        }
+      });
+    }
+  }
+
+  setClip(axis: ClipAxis, val: number | null): void {
+    this.clipAxis = axis;
+    if (val === null) {
       this.clipEnabled = false;
     } else {
       this.clipEnabled = true;
-      this.clipPlane.constant = z;
+      const normal =
+        axis === 'x'
+          ? new THREE.Vector3(-1, 0, 0)
+          : axis === 'y'
+            ? new THREE.Vector3(0, -1, 0)
+            : new THREE.Vector3(0, 0, -1);
+      this.clipPlane.set(normal, val);
     }
     const planes = this.clipEnabled ? [this.clipPlane] : [];
     for (const grp of [
@@ -455,9 +655,17 @@ export class DiffViewport {
     }
   }
 
+  setClipZ(z: number | null): void {
+    this.setClip('z', z);
+  }
+
+  getAxisBounds(axis: ClipAxis): { min: number; max: number } {
+    if (!this.worldBox) return axis === 'z' ? { min: 0, max: 12 } : { min: -10, max: 20 };
+    return { min: this.worldBox.min[axis], max: this.worldBox.max[axis] };
+  }
+
   getZBounds(): { min: number; max: number } {
-    if (!this.worldBox) return { min: 0, max: 12 };
-    return { min: this.worldBox.min.z, max: this.worldBox.max.z };
+    return this.getAxisBounds('z');
   }
 
   private applyVisibility(): void {
@@ -546,7 +754,7 @@ export class DiffViewport {
     // Fit the enclosing sphere in the narrower camera angle, including portrait panes.
     const halfAngle = Math.atan(Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) * Math.min(this.camera.aspect, 1));
     const distance = Math.max(size.length() * 0.54 / Math.sin(halfAngle), 1);
-    this.camera.far = Math.max(1000, distance * 3);
+    this.camera.far = Math.max(1000, size.length() * 6);
     this.camera.updateProjectionMatrix();
     const endTarget = center.clone();
     const endPos = center.clone().add(new THREE.Vector3(0.95, -0.95, 0.68).setLength(distance));

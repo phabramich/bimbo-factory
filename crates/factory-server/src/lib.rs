@@ -3,6 +3,7 @@
 
 pub mod demo;
 pub mod error;
+pub mod opening_tasks;
 pub mod routes;
 pub mod schedules;
 pub mod state;
@@ -13,10 +14,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::DefaultBodyLimit;
-use axum::http::StatusCode;
-use axum::response::Redirect;
-use axum::routing::{get, post};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bimbo_engine::MAX_ASSET_BYTES;
 use bimbo_server::{build_router_with_state, ServerState};
@@ -59,9 +62,54 @@ async fn factory_api_not_found() -> (StatusCode, Json<ApiErrorBody>) {
     )
 }
 
+async fn protected_branch_write_guard(
+    State(state): State<FactoryState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    // Allow read-only Design dialog queries posted via Studio
+    if path.ends_with("/design") {
+        return next.run(req).await;
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/docs/") {
+        let raw_doc_id = rest.split('/').next().unwrap_or("");
+        let doc_id = raw_doc_id.replace("%3A", ":").replace("%2F", "/");
+        if !doc_id.is_empty() {
+            if let Ok(vcs) = state.lock_vcs() {
+                if let Ok(Some(branch)) = vcs.find_branch_by_workspace_doc_id(&doc_id) {
+                    if branch.protected {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(ApiErrorBody {
+                                code: "PROTECTED_BRANCH".to_owned(),
+                                message: format!(
+                                    "Ветка '{}' защищена от прямой записи. Создайте рабочую ветку.",
+                                    branch.name
+                                ),
+                                errors: Vec::new(),
+                                details: None,
+                            }),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        }
+    }
+    next.run(req).await
+}
+
 pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) -> Router {
     let bimbo_state = ServerState::with_ws_hub(Arc::clone(&state.engine), state.ws_hub.clone());
-    let bimbo_router = build_router_with_state(bimbo_state);
+    let bimbo_router = build_router_with_state(bimbo_state).layer(middleware::from_fn_with_state(
+        state.clone(),
+        protected_branch_write_guard,
+    ));
 
     let api_router = Router::new()
         .route("/factory/api/v1/health", get(routes::health))
@@ -76,10 +124,26 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
             get(routes::get_standards).put(routes::put_standards),
         )
         .route(
+            "/factory/api/v1/repos/{slug}/standards/waivers",
+            get(routes::list_waivers).post(routes::add_waiver),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/standards/waivers/{waiver_id}",
+            delete(routes::delete_waiver),
+        )
+        .route(
             "/factory/api/v1/repos/{slug}/branches",
             get(routes::list_branches)
                 .post(routes::create_branch)
                 .delete(routes::delete_branch),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/branches/commit",
+            post(routes::create_commit),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/branches/sync",
+            post(routes::sync_branch),
         )
         .route(
             "/factory/api/v1/repos/{slug}/branches/reset",
@@ -164,6 +228,10 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
             get(routes::get_commit_quantities),
         )
         .route(
+            "/factory/api/v1/repos/{slug}/commits/{hash}/norms",
+            get(routes::get_commit_norms),
+        )
+        .route(
             "/factory/api/v1/repos/{slug}/commits/{hash}/storeys/{storey_id}/svg",
             get(routes::get_commit_storey_svg),
         )
@@ -219,6 +287,22 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
         .route(
             "/factory/api/v1/repos/{slug}/mrs/{number}/merge",
             post(routes::merge_mr),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/opening-tasks",
+            get(opening_tasks::list_opening_tasks),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/opening-tasks/generate",
+            post(opening_tasks::generate_opening_tasks),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/opening-tasks/{task_id}/decision",
+            post(opening_tasks::decide_opening_task),
+        )
+        .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/opening-tasks/apply",
+            post(opening_tasks::apply_opening_tasks),
         )
         .route("/factory/api", get(factory_api_not_found))
         .route("/factory/api/{*path}", get(factory_api_not_found))
@@ -1167,7 +1251,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(mrs.as_array().unwrap().len(), 2);
-        assert_eq!(mrs[0]["latestGates"].as_array().unwrap().len(), 4);
+        assert_eq!(mrs[0]["latestGates"].as_array().unwrap().len(), 5);
 
         // Repo pipelines returns >= 2 runs across MR !1 (fail) & MR !2 (pass)
         let (st, repo_pipes) = send_json(
@@ -1182,10 +1266,10 @@ mod tests {
         assert!(runs.len() >= 2);
         assert!(runs.iter().any(|r| r["mrNumber"] == 1
             && r["overallStatus"] == "fail"
-            && r["gates"].as_array().unwrap().len() == 4));
+            && r["gates"].as_array().unwrap().len() == 5));
         assert!(runs.iter().any(|r| r["mrNumber"] == 2
             && r["overallStatus"] == "pass"
-            && r["gates"].as_array().unwrap().len() == 4));
+            && r["gates"].as_array().unwrap().len() == 5));
 
         // Apply all fixes on MR !1 -> MR pipelines now contains newest != fail and previous == fail
         let (st, _) = send_json(
@@ -1276,7 +1360,7 @@ mod tests {
         )
         .await;
         let entries = entries.as_array().unwrap();
-        assert_eq!(entries.len(), 9);
+        assert_eq!(entries.len(), 11);
         assert!(entries.iter().all(|item| item["gateRunId"] == run));
         let id = entries.iter().find(|a| a["kind"] == "manifest").unwrap()["id"]
             .as_str()
@@ -1563,5 +1647,171 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::CREATED);
         assert!(built.as_array().unwrap().len() >= 4);
+    }
+
+    #[tokio::test]
+    async fn protected_guard_branch_sync_waivers_and_opening_tasks_e2e() {
+        let state = FactoryState::in_memory().unwrap();
+        seed_demo_repo(&state, false).unwrap();
+        let app = build_factory_router(state.clone(), FactoryServerConfig::default());
+
+        // 1. Protected branch middleware blocks direct mutations on main Studio doc, allows GET & POST /design
+        let (st_get, _) = send_raw(&app, "/api/v1/docs/ws:jk-rechnoy:main/summary").await;
+        assert_eq!(st_get, StatusCode::OK);
+        let (st_des, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/docs/ws:jk-rechnoy:main/design",
+            Some(json!({"action":"levels"})),
+        )
+        .await;
+        assert_eq!(st_des, StatusCode::OK);
+        let (st_mut, err_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/docs/ws:jk-rechnoy:main/commit",
+            Some(json!({"baseRevision":1,"intent":{"type":"createStorey","buildingId":"bldg:1","name":"Illegal","height":3.0}})),
+        )
+        .await;
+        assert_eq!(st_mut, StatusCode::FORBIDDEN);
+        assert_eq!(err_body["code"], "PROTECTED_BRANCH");
+
+        // 2. Norms endpoint + Waiver endpoints
+        let (st_n, norms_json) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/commits/main/norms",
+            None,
+        )
+        .await;
+        assert_eq!(st_n, StatusCode::OK);
+        assert!(norms_json["insolation"]["windows"].is_array());
+
+        // Drafting SVG endpoint
+        let (st_svg, svg_bytes) = send_raw(
+            &app,
+            "/factory/api/v1/repos/jk-rechnoy/commits/main/storeys/storey:1/svg?style=drafting",
+        )
+        .await;
+        assert_eq!(st_svg, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&svg_bytes).contains("hatch-struct"));
+
+        // Add & delete waiver
+        let (st_w, waivers) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/standards/waivers",
+            Some(json!({
+                "ruleCode": "NORM_KEO",
+                "entityId": "space:3_living",
+                "reason": "Доп. освещение",
+                "approvedBy": "gip"
+            })),
+        )
+        .await;
+        assert_eq!(st_w, StatusCode::CREATED);
+        let wid = waivers[0]["id"].as_str().unwrap().to_owned();
+        let (st_dw, waivers_after) = send_json(
+            &app,
+            Method::DELETE,
+            &format!("/factory/api/v1/repos/jk-rechnoy/standards/waivers/{wid}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_dw, StatusCode::OK);
+        assert!(waivers_after.as_array().unwrap().is_empty());
+
+        // 3. Branch sync + Opening tasks generate -> approve -> apply on a wall×pipe branch
+        let (st_br, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches",
+            Some(json!({ "name": "feat/pipe-wall-opening", "from": "main" })),
+        )
+        .await;
+        assert_eq!(st_br, StatusCode::CREATED);
+
+        // Add a pipe crossing main wall on y=0 at x=3, z=1.5
+        let (st_i, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches/intent",
+            Some(json!({
+                "branch": "feat/pipe-wall-opening",
+                "commit": true,
+                "message": "feat: труба через наружную стену",
+                "intent": {
+                    "type": "batch",
+                    "items": [
+                        { "as": "$n1", "intent": { "type": "createMepNode", "systemId": "sys:hvac", "name": "N1", "position": [1.0, -1.0, 1.5], "kind": "freeEnd", "storeyId": "storey:1" } },
+                        { "as": "$n2", "intent": { "type": "createMepNode", "systemId": "sys:hvac", "name": "N2", "position": [1.0, 1.0, 1.5], "kind": "freeEnd", "storeyId": "storey:1" } },
+                        { "intent": { "type": "createMepSegment", "systemId": "sys:hvac", "name": "PipeX", "kind": "duct", "typeId": "prof:duct", "startNodeId": "$n1", "endNodeId": "$n2" } }
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_i, StatusCode::OK);
+
+        let (st_mr, mr_created) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs",
+            Some(json!({
+                "title": "Проход трубы",
+                "description": "",
+                "sourceBranch": "feat/pipe-wall-opening",
+                "targetBranch": "main"
+            })),
+        )
+        .await;
+        assert_eq!(st_mr, StatusCode::CREATED);
+        let mr_num = mr_created["mr"]["number"].as_u64().unwrap();
+
+        let (st_gen, tasks) = send_json(
+            &app,
+            Method::POST,
+            &format!("/factory/api/v1/repos/jk-rechnoy/mrs/{mr_num}/opening-tasks/generate"),
+            Some(json!({ "marginM": 0.05 })),
+        )
+        .await;
+        assert_eq!(st_gen, StatusCode::OK);
+        let task_arr = tasks.as_array().unwrap();
+        assert!(!task_arr.is_empty(), "expected MEP×Wall opening task");
+        let task_id = task_arr[0]["id"].as_str().unwrap().to_owned();
+
+        let (st_dec, decided) = send_json(
+            &app,
+            Method::POST,
+            &format!(
+                "/factory/api/v1/repos/jk-rechnoy/mrs/{mr_num}/opening-tasks/{task_id}/decision"
+            ),
+            Some(json!({ "status": "approved", "decidedBy": "konstr", "comment": "Ок" })),
+        )
+        .await;
+        assert_eq!(st_dec, StatusCode::OK);
+        assert_eq!(decided["status"], "approved");
+
+        let (st_app, applied) = send_json(
+            &app,
+            Method::POST,
+            &format!("/factory/api/v1/repos/jk-rechnoy/mrs/{mr_num}/opening-tasks/apply"),
+            Some(json!({ "actor": "konstr", "commit": true })),
+        )
+        .await;
+        assert_eq!(st_app, StatusCode::OK);
+        assert!(applied["appliedCount"].as_u64().unwrap() >= 1);
+        assert_eq!(applied["tasks"][0]["status"], "applied");
+
+        // Sync branch from main (upToDate right now)
+        let (st_sync, sync_res) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/branches/sync",
+            Some(json!({ "branch": "feat/pipe-wall-opening" })),
+        )
+        .await;
+        assert_eq!(st_sync, StatusCode::OK);
+        assert_eq!(sync_res["status"], "upToDate");
     }
 }

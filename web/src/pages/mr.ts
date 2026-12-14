@@ -8,6 +8,8 @@ import {
   type MetricDelta,
   type GateRunRecord,
   type MrDetailResponse,
+  type OpeningTaskRecord,
+  type OpeningTaskStatus,
   type Point3,
   type RenderPlan,
   type RepoDetailResponse,
@@ -30,10 +32,16 @@ import {
 import { createPipelineCard } from '../components/pipelineCard';
 import { renderRepoShell } from '../components/repoShell';
 import { bindPackages, packageButton } from '../components/delivery';
-import type { DiffViewport, DiffViewMode, ViewportPin } from '../viewer/diffViewport';
+import type {
+  ClipAxis,
+  DiffViewport,
+  DiffViewMode,
+  DisciplineKey,
+  ViewportPin,
+} from '../viewer/diffViewport';
 import type { PageContext } from './repos';
 
-export type MrTab = 'overview' | 'pipelines' | 'diff' | 'conflicts' | 'artifacts' | '3d';
+export type MrTab = 'overview' | 'pipelines' | 'diff' | 'openings' | 'conflicts' | 'artifacts' | '3d';
 
 export interface MrFocusTarget {
   threadId?: string;
@@ -110,6 +118,7 @@ const TAB_LABELS: Record<MrTab, string> = {
   overview: 'Обзор',
   pipelines: 'Пайплайны',
   diff: 'Изменения',
+  openings: 'Отверстия',
   conflicts: 'Конфликты',
   artifacts: 'Артефакты',
   '3d': '3D-ревью',
@@ -222,7 +231,7 @@ export async function renderMrPage(
       </div>
       <div class="actions-row mr-actions" id="mr-actions">
         <button class="btn" id="compare-plans">Сравнить планы MR</button>
-        ${detail.sourceWorkspaceDocId ? `<a class="btn" href="${studioUrl(detail.sourceWorkspaceDocId)}" target="_blank" rel="noreferrer">Править в Studio ↗</a>` : ''}
+        ${detail.sourceWorkspaceDocId ? `<a class="btn" href="${studioUrl(detail.sourceWorkspaceDocId, { repo: slug, branch: detail.mr.sourceBranch, mr: mrNumber })}" target="_blank" rel="noreferrer">Править в Studio ↗</a>` : ''}
         <button class="btn" id="btn-recheck">Повторить проверку</button>
         ${detail.mr.status === 'open' && openFixesCount > 0
             ? `<button class="btn" id="btn-apply-all">Применить исправления (${openFixesCount})</button>` : ''}
@@ -267,6 +276,9 @@ export async function renderMrPage(
       </a>
       <a class="tab-btn ${currentTab === 'diff' ? 'active' : ''}" href="${mrHrefBase}/diff">
         Изменения (+${detail.diff.summary.added} ~${detail.diff.summary.modified} -${detail.diff.summary.deleted})
+      </a>
+      <a class="tab-btn ${currentTab === 'openings' ? 'active' : ''}" href="${mrHrefBase}/openings">
+        Отверстия
       </a>
       ${
         hasConflicts
@@ -543,6 +555,10 @@ export async function renderMrPage(
               Конфликтующие зоны ${coverage.conflictingM2.head.toFixed(1)} м².</p>
             <p class="meta">Зона имеет приоритет над назначением комнаты. K1 отражает долю жилого использования в GFA. Для нормативных и продаваемых площадей нужна методика проекта.</p>
           </details>` : ''}
+          <details class="report-details" id="mr-drafting-preview">
+            <summary>Чертёжный вид этажа</summary>
+            <div id="mr-drafting-body" class="floor-preview">Нажмите для загрузки чертежа…</div>
+          </details>
         </aside>
       </div>
     `;
@@ -606,6 +622,47 @@ export async function renderMrPage(
       }
     });
 
+    const draftingDetails = bodyEl.querySelector<HTMLDetailsElement>('#mr-drafting-preview');
+    let draftingLoaded = false;
+    draftingDetails?.addEventListener('toggle', async () => {
+      if (!draftingDetails.open || draftingLoaded) return;
+      draftingLoaded = true;
+      const box = bodyEl.querySelector<HTMLElement>('#mr-drafting-body')!;
+      try {
+        const res = (await api.design(
+          slug,
+          { action: 'levels' },
+          {
+            mr: mrNumber,
+            expectedBaseCommit: detail.mr.baseCommit,
+            expectedHeadCommit: detail.mr.headCommit,
+            expectedMode: detail.evaluationMode,
+          },
+        )) as { head: Array<{ id: string; name: string; z: number }> };
+        if (!box.isConnected) return;
+        const levels = res?.head ?? [];
+        if (!levels.length) {
+          box.textContent = 'Этажи не найдены.';
+          return;
+        }
+        const sel = document.createElement('select');
+        sel.className = 'select';
+        for (const l of levels) sel.add(new Option(`${l.name} (${l.z.toFixed(2)} м)`, l.id));
+        const imgWrap = document.createElement('div');
+        imgWrap.style.marginTop = '8px';
+        const refCommit = detail.mr.mergeCommit ?? detail.mr.headCommit;
+        const draw = () => {
+          const url = `/factory/api/v1/repos/${encSlug}/commits/${encodeURIComponent(refCommit)}/storeys/${encodeURIComponent(sel.value)}/svg?style=drafting`;
+          imgWrap.innerHTML = `<a href="${url}" target="_blank" rel="noreferrer"><img src="${url}" alt="Чертёж ${esc(sel.selectedOptions[0]?.text ?? '')}" style="width:100%;" /></a>`;
+        };
+        sel.onchange = draw;
+        box.replaceChildren(sel, imgWrap);
+        draw();
+      } catch (err) {
+        box.textContent = `Ошибка загрузки чертежа: ${String(err)}`;
+      }
+    });
+
     drawOverviewThreads();
     return;
   }
@@ -655,6 +712,28 @@ export async function renderMrPage(
           if (selectedRun) ctx.navigate(mrHrefBase+'/pipelines');
           else await renderInner('pipelines');
         },
+        onWaive: detail.mr.status === 'open'
+          ? async (ruleCode, entityId) => {
+              const reason = window.prompt(
+                `Обоснование исключения для ${ruleCode}${entityId ? ` (${entityId})` : ''}:`,
+                'Согласовано ГИП',
+              );
+              if (!reason || !reason.trim()) return;
+              try {
+                await api.addWaiver(slug, {
+                  ruleCode,
+                  entityId,
+                  reason: reason.trim(),
+                  approvedBy: 'gip-ui',
+                });
+                invalidatePlanCache(slug, mrNumber);
+                ctx.toast(`Исключение по правилу ${ruleCode} добавлено`);
+                await renderInner('pipelines');
+              } catch (err) {
+                ctx.toast(String(err), true);
+              }
+            }
+          : undefined,
       });
       wrap.appendChild(card);
       if (selectedRun===run.id) card.scrollIntoView({block: 'nearest'});
@@ -777,6 +856,126 @@ export async function renderMrPage(
     });
 
     drawDiff();
+    return;
+  }
+
+  // ================= TAB 3B: OPENING TASKS =================
+  if (currentTab === 'openings') {
+    bodyEl.innerHTML = `<div class="card">Загрузка заданий на отверстия MR !${mrNumber}…</div>`;
+    let tasks: OpeningTaskRecord[] = [];
+    try {
+      tasks = await api.listOpeningTasks(slug, mrNumber);
+    } catch (err) {
+      if (disposed) return;
+      bodyEl.innerHTML = `<div class="card">Ошибка загрузки заданий: ${esc(String(err))}</div>`;
+      return;
+    }
+    if (disposed || !bodyEl.isConnected) return;
+
+    const taskStatusBadge = (st: OpeningTaskStatus): string => {
+      if (st === 'approved') return '<span class="badge badge-info">Согласовано</span>';
+      if (st === 'applied') return '<span class="badge badge-pass">Вырезано</span>';
+      if (st === 'rejected') return '<span class="badge badge-fail">Отклонено</span>';
+      return '<span class="badge badge-warn">На проверке</span>';
+    };
+
+    const approvedCount = tasks.filter((t) => t.status === 'approved').length;
+    bodyEl.innerHTML = `
+      <div class="actions-row" style="justify-content:space-between;margin-bottom:12px;gap:8px;flex-wrap:wrap;">
+        <div class="meta">Задания на отверстия формируются по пересечениям сетей (ОВ/ВК) со стенами и перекрытиями.</div>
+        <div class="actions-row" style="gap:8px;">
+          ${detail.mr.status === 'open' ? '<button class="btn" id="ot-generate">Сформировать по коллизиям</button>' : ''}
+          ${
+            detail.mr.status === 'open'
+              ? `<button class="btn btn-primary" id="ot-apply" ${approvedCount > 0 ? '' : 'disabled'}>Вырезать согласованные (${approvedCount})</button>`
+              : ''
+          }
+        </div>
+      </div>
+      ${
+        tasks.length === 0
+          ? `<div class="card">Заданий на отверстия пока нет. Нажмите «Сформировать по коллизиям».</div>`
+          : `<div class="table-wrap">
+               <table class="table">
+                 <thead>
+                   <tr>
+                     <th>Статус</th>
+                     <th>Сеть × Конструкция</th>
+                     <th>Размер (Ш×В)</th>
+                     <th>Координаты [x, y, z]</th>
+                     <th>3D / Решение</th>
+                   </tr>
+                 </thead>
+                 <tbody>
+                   ${tasks
+                     .map(
+                       (t) => `
+                     <tr>
+                       <td>${taskStatusBadge(t.status)}</td>
+                       <td>
+                         <div class="mono" style="font-size:12px;">${esc(t.mepEntityId)} × ${esc(t.hostEntityId)}</div>
+                         <div class="meta">${esc(t.hostKind)}${t.appliedOpeningId ? ` · <span class="mono">${esc(t.appliedOpeningId)}</span>` : ''}</div>
+                       </td>
+                       <td class="mono">${t.widthM.toFixed(2)} × ${t.heightM.toFixed(2)} м</td>
+                       <td class="mono">[${t.point.map((n) => n.toFixed(2)).join(', ')}]</td>
+                       <td>
+                         <div class="actions-row" style="gap:4px;">
+                           <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
+                             point: t.point,
+                             entityIds: [t.mepEntityId, t.hostEntityId],
+                           })}">В 3D</a>
+                           ${
+                             detail.mr.status === 'open' && t.status !== 'applied'
+                               ? `<button class="btn btn-sm" data-ot-decide="${esc(t.id)}" data-ot-status="approved">Согласовать</button>
+                                  <button class="btn btn-sm quiet" data-ot-decide="${esc(t.id)}" data-ot-status="rejected">Отклонить</button>`
+                               : ''
+                           }
+                         </div>
+                       </td>
+                     </tr>
+                   `,
+                     )
+                     .join('')}
+                 </tbody>
+               </table>
+             </div>`
+      }
+    `;
+
+    bodyEl.querySelector('#ot-generate')?.addEventListener('click', async () => {
+      try {
+        const res = await api.generateOpeningTasks(slug, mrNumber, { marginM: 0.05 });
+        ctx.toast(`Сформировано заданий: ${res.length}`);
+        await renderInner('openings');
+      } catch (err) {
+        ctx.toast(String(err), true);
+      }
+    });
+
+    bodyEl.querySelector('#ot-apply')?.addEventListener('click', async () => {
+      try {
+        invalidatePlanCache(slug, mrNumber);
+        const res = await api.applyOpeningTasks(slug, mrNumber, { actor: 'konstr-ui', commit: true });
+        ctx.toast(`Вырезано отверстий: ${res.appliedCount}`);
+        await renderInner('openings');
+      } catch (err) {
+        ctx.toast(String(err), true);
+      }
+    });
+
+    bodyEl.querySelectorAll<HTMLButtonElement>('[data-ot-decide]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const tid = btn.dataset.otDecide ?? '';
+        const st = (btn.dataset.otStatus ?? 'approved') as OpeningTaskStatus;
+        try {
+          await api.decideOpeningTask(slug, mrNumber, tid, { status: st, decidedBy: 'konstr-ui' });
+          await renderInner('openings');
+        } catch (err) {
+          ctx.toast(String(err), true);
+        }
+      });
+    });
+
     return;
   }
 
@@ -973,12 +1172,24 @@ export async function renderMrPage(
             </label>
           </div>
           <div class="actions-row" style="gap:6px;font-size:12px;">
+            <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" data-disc="arch" checked /> АР</label>
+            <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" data-disc="struct" checked /> КР</label>
+            <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" data-disc="mep" checked /> ИОС</label>
+            <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" data-disc="spaces" checked /> Пом.</label>
+          </div>
+          <div class="actions-row" style="gap:6px;font-size:12px;">
             <label style="display:flex;align-items:center;gap:4px;">
-              <input type="checkbox" id="chk-clip" /> Разрез Z:
+              <input type="checkbox" id="chk-clip" /> Разрез
             </label>
+            <select class="select" id="clip-axis" aria-label="Ось разреза" style="width:auto;min-width:48px;padding:2px 6px;">
+              <option value="z" selected>Z</option>
+              <option value="x">X</option>
+              <option value="y">Y</option>
+            </select>
             <input type="range" id="clip-slider" min="0" max="15" step="0.1" value="8" style="width:90px;" disabled />
             <span id="clip-val" class="mono" style="min-width:40px;">выкл</span>
             <button class="btn btn-sm" id="btn-fit">Весь объект</button>
+            <button class="btn btn-sm" id="btn-measure">Линейка</button>
             <button class="btn btn-sm ${placePinActive ? 'btn-primary' : ''}" id="btn-place-pin">
               ${placePinActive ? 'Укажите точку…' : 'Поставить метку'}
             </button>
@@ -993,6 +1204,7 @@ export async function renderMrPage(
             <span><i class="legend-dot" style="background:#f59e0b;"></i>Изменено (${detail.diff.summary.modified})</span>
             <span><i class="legend-dot" style="background:#6366f1;"></i>Было (призрак)</span>
             <span><i class="legend-dot" style="background:#ef4444;"></i>Удалено (${detail.diff.summary.deleted})</span>
+            <span id="vp-inspect" class="mono" style="margin-left:auto;color:var(--text-muted);"></span>
         </div>
       </div>
 
@@ -1027,31 +1239,50 @@ export async function renderMrPage(
   vp.setViewMode(viewMode);
   vp.setToggles({ showGhost, showContext, showPins });
 
-  const zBounds = vp.getZBounds();
+  const clipAxisEl = bodyEl.querySelector<HTMLSelectElement>('#clip-axis')!;
   const clipSlider = bodyEl.querySelector<HTMLInputElement>('#clip-slider')!;
   const clipChk = bodyEl.querySelector<HTMLInputElement>('#chk-clip')!;
   const clipVal = bodyEl.querySelector<HTMLElement>('#clip-val')!;
-  clipSlider.min = String(Math.floor(zBounds.min));
-  clipSlider.max = String(Math.ceil(zBounds.max + 0.5));
-  clipSlider.value = String(Math.round((zBounds.max - 0.5) * 10) / 10);
+  const inspectEl = bodyEl.querySelector<HTMLElement>('#vp-inspect')!;
+  const syncClipRange = () => {
+    const axis = clipAxisEl.value as ClipAxis;
+    const b = vp.getAxisBounds(axis);
+    clipSlider.min = String(Math.floor(b.min));
+    clipSlider.max = String(Math.ceil(b.max + 0.5));
+    clipSlider.value = String(Math.round((b.max - 0.5) * 10) / 10);
+  };
+  syncClipRange();
 
-  clipChk.addEventListener('change', () => {
+  const applyClip = () => {
     clipSlider.disabled = !clipChk.checked;
     if (clipChk.checked) {
-      const z = Number(clipSlider.value);
-      vp.setClipZ(z);
-      clipVal.textContent = `${z.toFixed(1)} м`;
+      const axis = clipAxisEl.value as ClipAxis;
+      const val = Number(clipSlider.value);
+      vp.setClip(axis, val);
+      clipVal.textContent = `${val.toFixed(1)} м`;
     } else {
-      vp.setClipZ(null);
+      vp.setClip(clipAxisEl.value as ClipAxis, null);
       clipVal.textContent = 'выкл';
     }
+  };
+  clipChk.addEventListener('change', applyClip);
+  clipSlider.addEventListener('input', applyClip);
+  clipAxisEl.addEventListener('change', () => {
+    syncClipRange();
+    applyClip();
   });
-  clipSlider.addEventListener('input', () => {
-    if (clipChk.checked) {
-      const z = Number(clipSlider.value);
-      vp.setClipZ(z);
-      clipVal.textContent = `${z.toFixed(1)} м`;
-    }
+
+  bodyEl.querySelectorAll<HTMLInputElement>('[data-disc]').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      const key = chk.dataset.disc as DisciplineKey;
+      vp.setDisciplineFilter({ [key]: chk.checked });
+    });
+  });
+
+  vp.setOnSelectEntity((info) => {
+    inspectEl.textContent = info
+      ? `${info.name} (${info.entityType}) · ${info.entityId} @ [${info.point.join(', ')}]`
+      : '';
   });
 
   const pins: ViewportPin[] = anchored.map((t, idx) => ({
@@ -1282,9 +1513,35 @@ export async function renderMrPage(
   });
   bodyEl.querySelector('#btn-fit')?.addEventListener('click', () => vp.fitAll());
 
+  const measureBtn = bodyEl.querySelector<HTMLButtonElement>('#btn-measure')!;
+  let measureActive = false;
   const placeBtn = bodyEl.querySelector<HTMLButtonElement>('#btn-place-pin')!;
+  measureBtn.addEventListener('click', () => {
+    measureActive = !measureActive;
+    if (measureActive) {
+      placePinActive = false;
+      placeBtn.classList.remove('btn-primary');
+      placeBtn.textContent = 'Поставить метку';
+      vp.setPlacePinMode(false);
+    }
+    measureBtn.classList.toggle('btn-primary', measureActive);
+    inspectEl.textContent = measureActive ? 'Укажите 1-ю точку в 3D…' : '';
+    vp.setMeasureMode(measureActive, (res) => {
+      if (res.points.length === 1) {
+        inspectEl.textContent = `Т1 [${res.points[0].join(', ')}] — укажите 2-ю точку…`;
+      } else if (res.dist3d !== undefined) {
+        inspectEl.textContent = `L=${res.dist3d.toFixed(3)} м (ΔXY=${res.distXY?.toFixed(3)} м, ΔZ=${res.distZ?.toFixed(3)} м)`;
+      }
+    });
+  });
+
   placeBtn.addEventListener('click', () => {
     placePinActive = !placePinActive;
+    if (placePinActive && measureActive) {
+      measureActive = false;
+      measureBtn.classList.remove('btn-primary');
+      vp.setMeasureMode(false);
+    }
     placeBtn.classList.toggle('btn-primary', placePinActive);
     placeBtn.textContent = placePinActive ? 'Укажите точку…' : 'Поставить метку';
     vp.setPlacePinMode(placePinActive, (point, entityId) => {

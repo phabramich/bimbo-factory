@@ -2,6 +2,7 @@
 
 pub mod ai_review;
 pub mod clashes;
+pub mod norms;
 pub mod pipeline;
 pub mod standards;
 pub mod tep;
@@ -10,9 +11,13 @@ pub use ai_review::{
     dry_run_intent, run_ai_review, suggest_mep_clash_fix, suggest_standard_fix, AiReviewNote,
     AiReviewOutput,
 };
-pub use clashes::{clash_key, compute_delta_clashes, ClashPairKey, DeltaClashReport};
+pub use clashes::{
+    clash_key, compute_delta_clashes, compute_delta_clashes_with_config, ClashPairKey,
+    DeltaClashReport,
+};
+pub use norms::{evaluate_norms_gate, NormsGateOutcome};
 pub use pipeline::{run_mr_pipeline, PipelineOutput};
-pub use standards::{evaluate_standards, StandardFinding};
+pub use standards::{evaluate_standards, is_rule_waived, StandardFinding};
 pub use tep::{compute_tep_diff, CountDelta, MetricDelta, TepDiff};
 
 #[cfg(test)]
@@ -310,7 +315,8 @@ mod tests {
     #[test]
     fn pipeline_detects_clashes_and_standards_and_autofix_clears_them() {
         let (base, mut head) = build_base_and_bad_head();
-        let cfg = StandardsConfig::default();
+        let mut cfg = StandardsConfig::default();
+        cfg.norms.block_on_regressions = false;
 
         let out = run_mr_pipeline(&base, &head, Some("c0".into()), "c1".into(), &cfg).unwrap();
         assert_eq!(out.overall_status, GateStatus::Fail);
@@ -358,5 +364,61 @@ mod tests {
         assert_ne!(out_after.overall_status, GateStatus::Fail);
         assert!(out_after.tep_diff.total_space_area_m2.delta > 0.0);
         let _ = Arc::new(head);
+    }
+
+    #[test]
+    fn norms_gate_blocks_regressions_and_allows_waiver() {
+        let (base, head) = build_base_and_bad_head();
+        let head = apply_batch(
+            &head,
+            vec![BatchItem {
+                as_ref: None,
+                intent: Box::new(Intent::CreateSpace {
+                    id: Some("space:2_living".into()),
+                    storey_id: "storey:2".into(),
+                    name: "Dark Living L2".into(),
+                    function: SpaceFunction::Living,
+                    number: Some("202".into()),
+                    geometry: rect_region(1.0, 2.5, 6.0, 5.5),
+                    base_offset: 0.0,
+                    height: Some(2.5),
+                    unheated: false,
+                    meta: None,
+                }),
+            }],
+        );
+        let mut cfg = StandardsConfig::default();
+        // Default: block_on_regressions = true, so windowless new Living room fails KEO_TOO_LOW
+        let out = run_mr_pipeline(&base, &head, Some("c0".into()), "c1".into(), &cfg).unwrap();
+        let norms_gate = out.gates.iter().find(|g| g.id == "norms").unwrap();
+        assert_eq!(norms_gate.status, GateStatus::Fail);
+        assert!(out
+            .bot_threads
+            .iter()
+            .any(|t| t.source == factory_vcs::ReviewSource::CiNorm
+                && t.rule_code.as_deref() == Some("NORM_KEO")));
+
+        cfg.waivers.push(factory_vcs::RuleWaiver {
+            id: "waiv:1".into(),
+            rule_code: "NORM_KEO".into(),
+            entity_id: Some("space:2_living".into()),
+            reason: "Светотехнический компенсирующий проект согласован".into(),
+            approved_by: "gip".into(),
+            expires_at_ms: None,
+            created_at_ms: 0,
+        });
+        cfg.waivers.push(factory_vcs::RuleWaiver {
+            id: "waiv:2".into(),
+            rule_code: "FIRE_CORRIDOR_WIDTH".into(),
+            entity_id: Some("space:2_corridor".into()),
+            reason: "Локальное сужение допустимо".into(),
+            approved_by: "gip".into(),
+            expires_at_ms: None,
+            created_at_ms: 0,
+        });
+        let waived_out =
+            run_mr_pipeline(&base, &head, Some("c0".into()), "c1".into(), &cfg).unwrap();
+        let waived_norms = waived_out.gates.iter().find(|g| g.id == "norms").unwrap();
+        assert_ne!(waived_norms.status, GateStatus::Fail);
     }
 }

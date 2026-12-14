@@ -84,6 +84,19 @@ fn entity_hash_opt(entity: Option<&Arc<Entity>>) -> Result<Option<String>, VcsEr
     }
 }
 
+fn entities_eq_opt(a: Option<&Arc<Entity>>, b: Option<&Arc<Entity>>) -> Result<bool, VcsError> {
+    match (a, b) {
+        (None, None) => Ok(true),
+        (Some(ea), Some(eb)) => {
+            if Arc::ptr_eq(ea, eb) || ea.as_ref() == eb.as_ref() {
+                return Ok(true);
+            }
+            Ok(entity_hash_opt(Some(ea))? == entity_hash_opt(Some(eb))?)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub fn three_way_merge(
     base: &BimboModel,
     ours: &BimboModel,
@@ -113,23 +126,19 @@ pub fn three_way_merge(
         let o_ent = ours.entities.get(&id);
         let t_ent = theirs.entities.get(&id);
 
-        let b_hash = entity_hash_opt(b_ent)?;
-        let o_hash = entity_hash_opt(o_ent)?;
-        let t_hash = entity_hash_opt(t_ent)?;
-
-        if o_hash == t_hash {
+        if entities_eq_opt(o_ent, t_ent)? {
             if let Some(ent) = o_ent {
                 merged_entities.insert(id, Arc::clone(ent));
             }
             continue;
         }
-        if o_hash == b_hash {
+        if entities_eq_opt(o_ent, b_ent)? {
             if let Some(ent) = t_ent {
                 merged_entities.insert(id, Arc::clone(ent));
             }
             continue;
         }
-        if t_hash == b_hash {
+        if entities_eq_opt(t_ent, b_ent)? {
             if let Some(ent) = o_ent {
                 merged_entities.insert(id, Arc::clone(ent));
             }
@@ -191,13 +200,62 @@ pub fn three_way_merge(
         return Ok(MergeOutcome::Conflicts { conflicts });
     }
 
-    let merged = BimboModel {
+    // Merge roots via 3-way set logic while preserving existing order
+    let mut merged_roots = Vec::new();
+    let base_roots: BTreeSet<&str> = base.roots.iter().map(String::as_str).collect();
+    let ours_roots: BTreeSet<&str> = ours.roots.iter().map(String::as_str).collect();
+    let theirs_roots: BTreeSet<&str> = theirs.roots.iter().map(String::as_str).collect();
+    let mut seen_roots = BTreeSet::new();
+    for r in ours.roots.iter().chain(theirs.roots.iter()) {
+        let key = r.as_str();
+        if !merged_entities.contains_key(key) || !seen_roots.insert(key.to_owned()) {
+            continue;
+        }
+        let in_b = base_roots.contains(key);
+        let in_o = ours_roots.contains(key);
+        let in_t = theirs_roots.contains(key);
+        let keep = match (in_b, in_o, in_t) {
+            (_, true, true) => true,
+            (false, true, false) | (false, false, true) => true,
+            (true, false, _) | (true, _, false) => false,
+            (false, false, false) => false,
+        };
+        if keep {
+            merged_roots.push(r.clone());
+        }
+    }
+
+    let mut merged = BimboModel {
         format: ours.format.clone(),
         version: ours.version.clone(),
         revision: 0,
-        roots: ours.roots.clone(),
+        roots: merged_roots,
         entities: merged_entities,
     };
+
+    // Recompute geometry for associative spaces whose bound walls exist in the merged snapshot
+    let bound_space_ids: Vec<EntityId> = merged
+        .entities
+        .iter()
+        .filter_map(|(id, ent)| match ent.as_ref() {
+            Entity::Space(sp) if !sp.boundary_walls.is_empty() => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    for sid in bound_space_ids {
+        let Some(Entity::Space(sp)) = merged.entities.get(&sid).map(AsRef::as_ref) else {
+            continue;
+        };
+        if let Ok(resolved_geom) = bimbo_schema::boundary::resolve(&merged, sp) {
+            if resolved_geom != sp.geometry {
+                let mut updated = sp.clone();
+                updated.geometry = resolved_geom;
+                merged
+                    .entities
+                    .insert(sid, Arc::new(Entity::Space(updated)));
+            }
+        }
+    }
 
     if let Err(errors) = validate_model(&merged) {
         return Ok(MergeOutcome::ValidationFailed { errors });

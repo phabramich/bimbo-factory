@@ -608,7 +608,7 @@ export async function renderLibraryPage(
                 <h2>${esc(fam.name)}</h2>
                 <button class="btn btn-sm" data-versions>Версии · v${esc(fam.version)}${fam.version===latest.version?'':' · архив'}</button>
               </div>
-              <div class="meta">${fam.kind === 'parametric' ? 'Параметрическое' : 'Фиксированное'}
+              <div class="meta">${fam.kind === 'parametric' ? ((fam.definition as { generator?: string } | null)?.generator === 'parametric_template_v1' ? 'Параметрическое · Шаблон' : 'Параметрическое') : 'Фиксированное'}
                 · ${esc(fam.category)} ${fam.ifcClassHint ? ' · '+esc(fam.ifcClassHint) : ''}</div>
               <p>${esc(fam.description)}</p>
 

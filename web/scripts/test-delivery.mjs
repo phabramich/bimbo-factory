@@ -101,7 +101,7 @@ try {
   await page.locator('.forge-nav-item[href$="/jk-rechnoy"]').click();
   await page.locator('.runs').waitFor();
   assert(await page.locator('.runs').evaluate(el => el.scrollWidth <= el.clientWidth));
-  assert.equal(await page.locator('.runs tbody tr:first-child .result').count(), 4);
+  assert.equal(await page.locator('.runs tbody tr:first-child .result').count(), 5);
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await page.locator('.request-row a.item-title[href$="/mr/1"]').click();
   await page.locator('#mr-tools').click();

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use bimbo_engine::coordination_report;
+use bimbo_engine::{coordination_report, corridor_clear_width_m};
 use bimbo_intents::{check_model, DiagnosticSeverity};
 use bimbo_schema::{BimboModel, Entity, EntityId, ModelIndex, SpaceFunction};
 use factory_vcs::{resolve_storey_id, ReviewSeverity, SemanticDiff, StandardsConfig};
@@ -78,6 +78,17 @@ fn corridor_width_bound_m(poly: &bimbo_schema::Polygon2) -> f64 {
     width
 }
 
+pub fn is_rule_waived(rule_code: &str, entity_ids: &[EntityId], config: &StandardsConfig) -> bool {
+    let now = factory_vcs::store::now_ms();
+    config.waivers.iter().any(|w| {
+        w.expires_at_ms.is_none_or(|exp| exp > now)
+            && w.rule_code == rule_code
+            && w.entity_id
+                .as_deref()
+                .is_none_or(|id| entity_ids.iter().any(|e| e == id))
+    })
+}
+
 pub fn evaluate_standards(
     head: &BimboModel,
     diff: &SemanticDiff,
@@ -142,7 +153,12 @@ pub fn evaluate_standards(
                 let storey_id = resolve_storey_id(&index, &space.id);
 
                 if space.function == SpaceFunction::Corridor {
-                    let width = corridor_width_bound_m(&space.geometry.to_polygon(0.002));
+                    let poly = space.geometry.to_polygon(0.002);
+                    let width = if poly.outer.len() == 4 && poly.holes.is_empty() {
+                        corridor_width_bound_m(&poly)
+                    } else {
+                        corridor_clear_width_m(&poly)
+                    };
                     if width < config.min_corridor_width_m - 1e-4 {
                         findings.push(StandardFinding {
                             rule_code: "CORRIDOR_TOO_NARROW".to_owned(),
@@ -251,5 +267,9 @@ pub fn evaluate_standards(
         }
     }
 
+    findings.retain(|f| {
+        !is_rule_waived(&f.rule_code, &f.entity_ids, config)
+            && (!config.block_only_new_standard_violations || f.introduced_in_mr || !f.blocking)
+    });
     findings
 }

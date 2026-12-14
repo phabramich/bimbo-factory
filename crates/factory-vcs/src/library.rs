@@ -608,6 +608,202 @@ pub fn evaluate_family(
     Ok(result)
 }
 
+fn eval_template_expr(expr: &Value, params: &BTreeMap<String, Value>) -> Result<f64, VcsError> {
+    if let Some(n) = expr.as_f64() {
+        return Ok(n);
+    }
+    let Some(obj) = expr.as_object() else {
+        return Err(VcsError::InvalidArgument(format!(
+            "invalid template expression: {expr}"
+        )));
+    };
+    if let Some(param) = obj.get("param").and_then(|v| v.as_str()) {
+        return params
+            .get(param)
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| VcsError::InvalidArgument(format!("missing numeric param '{param}'")));
+    }
+    if let Some(lin) = obj.get("linear").and_then(|v| v.as_object()) {
+        let p = lin
+            .get("param")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| VcsError::InvalidArgument("linear missing param".to_owned()))?;
+        let base = params
+            .get(p)
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| VcsError::InvalidArgument(format!("missing numeric param '{p}'")))?;
+        let scale = lin.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let offset = lin.get("offset").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        return Ok(base * scale + offset);
+    }
+    if let Some(arr) = obj.get("add").and_then(|v| v.as_array()) {
+        let mut sum = 0.0;
+        for item in arr {
+            sum += eval_template_expr(item, params)?;
+        }
+        return Ok(sum);
+    }
+    if let Some(arr) = obj.get("mul").and_then(|v| v.as_array()) {
+        let mut prod = 1.0;
+        for item in arr {
+            prod *= eval_template_expr(item, params)?;
+        }
+        return Ok(prod);
+    }
+    if let Some(clamp) = obj.get("clamp").and_then(|v| v.as_object()) {
+        let inner = clamp
+            .get("expr")
+            .ok_or_else(|| VcsError::InvalidArgument("clamp missing expr".to_owned()))?;
+        let v = eval_template_expr(inner, params)?;
+        let lo = clamp
+            .get("min")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(f64::NEG_INFINITY);
+        let hi = clamp
+            .get("max")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(f64::INFINITY);
+        return Ok(v.clamp(lo, hi));
+    }
+    Err(VcsError::InvalidArgument(format!(
+        "unsupported template expression: {expr}"
+    )))
+}
+
+fn eval_template_vec3(val: &Value, params: &BTreeMap<String, Value>) -> Result<[f64; 3], VcsError> {
+    let arr = val
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| VcsError::InvalidArgument("expected 3-element array".to_owned()))?;
+    Ok([
+        eval_template_expr(&arr[0], params)?,
+        eval_template_expr(&arr[1], params)?,
+        eval_template_expr(&arr[2], params)?,
+    ])
+}
+
+fn evaluate_template_parametric(
+    family: &FamilyRecord,
+    raw_params: &BTreeMap<String, Value>,
+) -> Result<EvaluatedFamily, VcsError> {
+    let mut resolved_params = BTreeMap::new();
+    for def in &family.params_schema {
+        match def.param_type {
+            FamilyParamType::Number => {
+                resolved_params.insert(
+                    def.key.clone(),
+                    json!(resolve_number_param(def, raw_params)?),
+                );
+            }
+            FamilyParamType::Integer => {
+                resolved_params.insert(
+                    def.key.clone(),
+                    json!(resolve_integer_param(def, raw_params)?),
+                );
+            }
+            FamilyParamType::Boolean => {
+                resolved_params
+                    .insert(def.key.clone(), json!(resolve_bool_param(def, raw_params)?));
+            }
+        }
+    }
+
+    let tmpl = family
+        .definition
+        .get("template")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            VcsError::InvalidArgument("parametric_template_v1 missing 'template' object".to_owned())
+        })?;
+    let boxes = tmpl
+        .get("boxes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| VcsError::InvalidArgument("template missing 'boxes' array".to_owned()))?;
+    let mut items = Vec::with_capacity(boxes.len());
+    for entry in boxes {
+        let Some(obj) = entry.as_object() else {
+            return Err(VcsError::InvalidArgument(
+                "box entry must be object".to_owned(),
+            ));
+        };
+        if let Some(cond_key) = obj.get("when").and_then(|v| v.as_str()) {
+            let active = resolved_params
+                .get(cond_key)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !active {
+                continue;
+            }
+        }
+        let min_v = obj
+            .get("min")
+            .ok_or_else(|| VcsError::InvalidArgument("box missing min".to_owned()))?;
+        let max_v = obj
+            .get("max")
+            .ok_or_else(|| VcsError::InvalidArgument("box missing max".to_owned()))?;
+        let a = eval_template_vec3(min_v, &resolved_params)?;
+        let b = eval_template_vec3(max_v, &resolved_params)?;
+        let min = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+        let max = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
+        let material_id = obj
+            .get("materialId")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        items.push(SolidPrim::Box {
+            min,
+            max,
+            material_id,
+        });
+    }
+    if items.is_empty() {
+        return Err(VcsError::InvalidArgument(
+            "parametric_template_v1 produced zero geometry primitives".to_owned(),
+        ));
+    }
+    let connectors: Vec<ConnectorDef> = match tmpl.get("connectors") {
+        Some(v) => serde_json::from_value(v.clone())?,
+        None => Vec::new(),
+    };
+    let required_materials: Vec<LibraryMaterialSpec> = match tmpl.get("requiredMaterials") {
+        Some(v) => serde_json::from_value(v.clone())?,
+        None => Vec::new(),
+    };
+    let shape = ShapeAsset::Primitives { items };
+    let bbox = shape.local_aabb().unwrap_or(Aabb3 {
+        min: [-0.5, -0.5, 0.0],
+        max: [0.5, 0.5, 1.0],
+    });
+    let mut metrics = BTreeMap::new();
+    metrics.insert(
+        "widthM".to_owned(),
+        json!(round3(bbox.max[0] - bbox.min[0])),
+    );
+    metrics.insert(
+        "depthM".to_owned(),
+        json!(round3(bbox.max[1] - bbox.min[1])),
+    );
+    metrics.insert(
+        "heightM".to_owned(),
+        json!(round3(bbox.max[2] - bbox.min[2])),
+    );
+
+    Ok(EvaluatedFamily {
+        family_id: family.id.clone(),
+        family_slug: family.slug.clone(),
+        type_id: String::new(),
+        type_name: family.name.clone(),
+        category: family.category,
+        hosting: family.hosting,
+        ifc_class_hint: family.ifc_class_hint.clone(),
+        shape,
+        connectors,
+        required_materials,
+        resolved_params,
+        bbox,
+        metrics,
+    })
+}
+
 fn evaluate_definition(
     family: &FamilyRecord,
     raw_params: &BTreeMap<String, Value>,
@@ -620,6 +816,9 @@ fn evaluate_definition(
             .unwrap_or("kitchen_module_v1");
         if gen == "kitchen_module_v1" {
             return evaluate_kitchen_parametric(family, raw_params);
+        }
+        if gen == "parametric_template_v1" {
+            return evaluate_template_parametric(family, raw_params);
         }
         return Err(VcsError::InvalidArgument(format!(
             "unsupported parametric family generator '{gen}'"

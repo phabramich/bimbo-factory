@@ -18,12 +18,12 @@ use crate::error::VcsError;
 use crate::model::{
     ActorType, ArtifactKind, AssetBlobRecord, AssetRecord, BranchRecord, BuildArtifactRecord,
     CommitRecord, FamilyKind, FamilyParamDef, FamilyRecord, GateResult, GateRunRecord, GateStatus,
-    MergeRequestRecord, MergeRequestStatus, NewBotThread, RepoPipelineRun, RepoRecord, RepoSummary,
-    ReviewAnchor, ReviewComment, ReviewSeverity, ReviewSource, ReviewThreadRecord, StandardsConfig,
-    ThreadStatus,
+    MergeRequestRecord, MergeRequestStatus, NewBotThread, OpeningTaskRecord, OpeningTaskStatus,
+    RepoPipelineRun, RepoRecord, RepoSummary, ReviewAnchor, ReviewComment, ReviewSeverity,
+    ReviewSource, ReviewThreadRecord, StandardsConfig, ThreadStatus,
 };
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS repo (
@@ -206,6 +206,30 @@ CREATE TABLE IF NOT EXISTS family_history (
   record_json TEXT NOT NULL,
   PRIMARY KEY (family_id, version)
 );
+CREATE TABLE IF NOT EXISTS opening_task (
+  id TEXT PRIMARY KEY,
+  repo_id TEXT NOT NULL REFERENCES repo(id) ON DELETE CASCADE,
+  mr_number INTEGER NOT NULL,
+  mep_entity_id TEXT NOT NULL,
+  host_entity_id TEXT NOT NULL,
+  host_kind TEXT NOT NULL,
+  storey_id TEXT,
+  point_x REAL NOT NULL,
+  point_y REAL NOT NULL,
+  point_z REAL NOT NULL,
+  width_m REAL NOT NULL,
+  height_m REAL NOT NULL,
+  margin_m REAL NOT NULL,
+  status TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  decided_by TEXT,
+  comment TEXT,
+  applied_opening_id TEXT,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  UNIQUE(repo_id, mr_number, mep_entity_id, host_entity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_opening_task_mr ON opening_task(repo_id, mr_number, status);
 "#;
 
 pub fn now_ms() -> i64 {
@@ -865,6 +889,21 @@ impl VcsStore {
             )
             .optional()?;
         rec.ok_or_else(|| VcsError::NotFound(format!("branch '{name}' not found")))
+    }
+
+    pub fn find_branch_by_workspace_doc_id(
+        &self,
+        doc_id: &str,
+    ) -> Result<Option<BranchRecord>, VcsError> {
+        self.conn
+            .query_row(
+                "SELECT repo_id, name, head_commit, workspace_doc_id, protected, created_at_ms, updated_at_ms
+                 FROM branch WHERE workspace_doc_id = ?1 LIMIT 1",
+                params![doc_id],
+                row_to_branch,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn create_branch(
@@ -2347,6 +2386,218 @@ impl VcsStore {
         tx.commit()?;
         Ok(())
     }
+
+    pub fn list_opening_tasks(
+        &self,
+        repo_id: &str,
+        mr_number: u64,
+    ) -> Result<Vec<OpeningTaskRecord>, VcsError> {
+        let mr_i = i64::try_from(mr_number)
+            .map_err(|_| VcsError::InvalidArgument("invalid MR number".to_owned()))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, repo_id, mr_number, mep_entity_id, host_entity_id, host_kind, storey_id,
+                    point_x, point_y, point_z, width_m, height_m, margin_m, status,
+                    created_by, decided_by, comment, applied_opening_id, created_at_ms, updated_at_ms
+             FROM opening_task
+             WHERE repo_id = ?1 AND mr_number = ?2
+             ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![repo_id, mr_i], row_to_opening_task)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_opening_task(&self, id: &str) -> Result<OpeningTaskRecord, VcsError> {
+        let rec: Option<OpeningTaskRecord> = self
+            .conn
+            .query_row(
+                "SELECT id, repo_id, mr_number, mep_entity_id, host_entity_id, host_kind, storey_id,
+                        point_x, point_y, point_z, width_m, height_m, margin_m, status,
+                        created_by, decided_by, comment, applied_opening_id, created_at_ms, updated_at_ms
+                 FROM opening_task WHERE id = ?1",
+                params![id],
+                row_to_opening_task,
+            )
+            .optional()?;
+        rec.ok_or_else(|| VcsError::NotFound(format!("opening task '{id}' not found")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_opening_task(
+        &mut self,
+        repo_id: &str,
+        mr_number: u64,
+        mep_entity_id: &str,
+        host_entity_id: &str,
+        host_kind: &str,
+        storey_id: Option<&str>,
+        point: [f64; 3],
+        width_m: f64,
+        height_m: f64,
+        margin_m: f64,
+        created_by: &str,
+    ) -> Result<OpeningTaskRecord, VcsError> {
+        let mr_i = i64::try_from(mr_number)
+            .map_err(|_| VcsError::InvalidArgument("invalid MR number".to_owned()))?;
+        let now = now_ms();
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, status FROM opening_task
+                 WHERE repo_id = ?1 AND mr_number = ?2 AND mep_entity_id = ?3 AND host_entity_id = ?4",
+                params![repo_id, mr_i, mep_entity_id, host_entity_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_id, status_str)) = existing {
+            if status_str == "pending" {
+                self.conn.execute(
+                    "UPDATE opening_task
+                     SET host_kind = ?1, storey_id = ?2, point_x = ?3, point_y = ?4, point_z = ?5,
+                         width_m = ?6, height_m = ?7, margin_m = ?8, updated_at_ms = ?9
+                     WHERE id = ?10",
+                    params![
+                        host_kind,
+                        storey_id,
+                        point[0],
+                        point[1],
+                        point[2],
+                        width_m,
+                        height_m,
+                        margin_m,
+                        now,
+                        existing_id
+                    ],
+                )?;
+            }
+            return self.get_opening_task(&existing_id);
+        }
+
+        let id = format!("otask:{}", Uuid::new_v4());
+        self.conn.execute(
+            "INSERT INTO opening_task (
+               id, repo_id, mr_number, mep_entity_id, host_entity_id, host_kind, storey_id,
+               point_x, point_y, point_z, width_m, height_m, margin_m, status,
+               created_by, decided_by, comment, applied_opening_id, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending', ?14, NULL, NULL, NULL, ?15, ?15)",
+            params![
+                id,
+                repo_id,
+                mr_i,
+                mep_entity_id,
+                host_entity_id,
+                host_kind,
+                storey_id,
+                point[0],
+                point[1],
+                point[2],
+                width_m,
+                height_m,
+                margin_m,
+                normalize_author(created_by),
+                now
+            ],
+        )?;
+        self.get_opening_task(&id)
+    }
+
+    pub fn decide_opening_task(
+        &mut self,
+        repo_id: &str,
+        mr_number: u64,
+        id: &str,
+        status: OpeningTaskStatus,
+        decided_by: &str,
+        comment: Option<&str>,
+    ) -> Result<OpeningTaskRecord, VcsError> {
+        if !matches!(
+            status,
+            OpeningTaskStatus::Approved | OpeningTaskStatus::Rejected | OpeningTaskStatus::Pending
+        ) {
+            return Err(VcsError::InvalidArgument(
+                "decision status must be approved, rejected, or pending".to_owned(),
+            ));
+        }
+        let mr_i = i64::try_from(mr_number)
+            .map_err(|_| VcsError::InvalidArgument("invalid MR number".to_owned()))?;
+        let now = now_ms();
+        let changed = self.conn.execute(
+            "UPDATE opening_task
+             SET status = ?1, decided_by = ?2, comment = COALESCE(?3, comment), updated_at_ms = ?4
+             WHERE id = ?5 AND repo_id = ?6 AND mr_number = ?7 AND status != 'applied'",
+            params![
+                status.as_str(),
+                normalize_author(decided_by),
+                comment,
+                now,
+                id,
+                repo_id,
+                mr_i
+            ],
+        )?;
+        if changed == 0 {
+            return Err(VcsError::NotFound(format!(
+                "opening task '{id}' not found or already applied"
+            )));
+        }
+        self.get_opening_task(id)
+    }
+
+    pub fn mark_opening_task_applied(
+        &mut self,
+        id: &str,
+        applied_opening_id: &str,
+    ) -> Result<OpeningTaskRecord, VcsError> {
+        let now = now_ms();
+        let changed = self.conn.execute(
+            "UPDATE opening_task
+             SET status = 'applied', applied_opening_id = ?1, updated_at_ms = ?2
+             WHERE id = ?3",
+            params![applied_opening_id, now, id],
+        )?;
+        if changed == 0 {
+            return Err(VcsError::NotFound(format!("opening task '{id}' not found")));
+        }
+        self.get_opening_task(id)
+    }
+}
+
+fn row_to_opening_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<OpeningTaskRecord> {
+    let mr_raw: i64 = row.get(2)?;
+    let status_raw: String = row.get(13)?;
+    let status = OpeningTaskStatus::parse(&status_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            13,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid opening task status '{status_raw}'"),
+            )),
+        )
+    })?;
+    Ok(OpeningTaskRecord {
+        id: row.get(0)?,
+        repo_id: row.get(1)?,
+        mr_number: u64::try_from(mr_raw).unwrap_or(0),
+        mep_entity_id: row.get(3)?,
+        host_entity_id: row.get(4)?,
+        host_kind: row.get(5)?,
+        storey_id: row.get(6)?,
+        point: [row.get(7)?, row.get(8)?, row.get(9)?],
+        width_m: row.get(10)?,
+        height_m: row.get(11)?,
+        margin_m: row.get(12)?,
+        status,
+        created_by: row.get(14)?,
+        decided_by: row.get(15)?,
+        comment: row.get(16)?,
+        applied_opening_id: row.get(17)?,
+        created_at_ms: row.get(18)?,
+        updated_at_ms: row.get(19)?,
+    })
 }
 
 fn normalize_author(author: &str) -> String {

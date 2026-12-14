@@ -44,6 +44,8 @@ export function shortGateName(id: string, fallbackName?: string): string {
       return 'Коллизии';
     case 'standards':
       return 'Стандарты';
+    case 'norms':
+      return 'Нормы';
     case 'ai_review':
       return 'Разбор ТЭП';
     default:
@@ -70,6 +72,8 @@ export function sourceLabel(src: string): string {
       return 'Коллизия';
     case 'ciStandard':
       return 'Стандарт';
+    case 'ciNorm':
+      return 'Нормы';
     case 'aiReviewer':
       return 'ИИ-ревью';
     default:
@@ -130,6 +134,10 @@ export function artifactKindBadge(kind: ArtifactKind): string {
       return '<span class="badge badge-muted">Ведомость CSV</span>';
     case 'roomsCsv':
       return '<span class="badge badge-muted">Экспликация CSV</span>';
+    case 'normsReport':
+      return '<span class="badge badge-muted">Нормы JSON</span>';
+    case 'normsCsv':
+      return '<span class="badge badge-muted">Нормы CSV</span>';
     case 'manifest':
       return '<span class="badge badge-muted">Комплект</span>';
     default:

@@ -30,7 +30,7 @@ function recentRuns(path: string, runs: RepoPipelineRun[]) {
     runs.flatMap((r) => r.gates.map((g) => [g.id, shortGateName(g.id, g.name)] as const)),
   );
   return `<div class="table-wrap">
-    <table class="table runs">
+    <table class="table runs" style="--gate-cols:${columns.size}">
       <thead><tr><th>Запуск</th>${[...columns.values()].map((name) => `<th>${esc(name)}</th>`).join('')}</tr></thead>
       <tbody>${runs
         .map((r) => {
@@ -67,9 +67,18 @@ async function planPreview(host: HTMLElement, slug: string, hash: string) {
     floors.className = 'select';
     floors.setAttribute('aria-label', 'Этаж для просмотра');
     for (const f of head) floors.add(new Option(`${f.name} · ${f.z.toFixed(2)} м · ${f.parent}`, f.id));
+    const controls = document.createElement('div');
+    controls.className = 'floor-preview-bar';
+    const draftingLabel = document.createElement('label');
+    draftingLabel.className = 'floor-drafting-toggle';
+    const draftingChk = document.createElement('input');
+    draftingChk.type = 'checkbox';
+    draftingLabel.append(draftingChk, ' Чертёж');
+    controls.append(floors, draftingLabel);
     const area = document.createElement('div');
     const draw = () => {
-      const url = `/factory/api/v1/repos/${encodeURIComponent(slug)}/commits/${hash}/storeys/${encodeURIComponent(floors.value)}/svg`;
+      const baseSvg = `/factory/api/v1/repos/${encodeURIComponent(slug)}/commits/${hash}/storeys/${encodeURIComponent(floors.value)}/svg`;
+      const url = draftingChk.checked ? `${baseSvg}?style=drafting` : baseSvg;
       const link = document.createElement('a');
       link.href = url;
       link.target = '_blank';
@@ -82,8 +91,9 @@ async function planPreview(host: HTMLElement, slug: string, hash: string) {
       link.append(img);
       area.replaceChildren(link);
     };
-    host.replaceChildren(floors, area);
+    host.replaceChildren(controls, area);
     floors.onchange = draw;
+    draftingChk.onchange = draw;
     draw();
   } catch {
     host.textContent = 'Не удалось получить планы этажей.';

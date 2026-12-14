@@ -1,4 +1,4 @@
-import type { ClashReport, GateResult, GateRunRecord, Point3, RepoPipelineRun, ReviewSeverity } from '../api';
+import type { ClashReport, GateResult, GateRunRecord, NormFindingItem, NormsReport, Point3, RepoPipelineRun, ReviewSeverity } from '../api';
 import {
   buildMr3dLink,
   deltaClass,
@@ -52,6 +52,7 @@ export interface PipelineCardOptions {
   initialGateId?: string;
   canRerun?: boolean;
   onRerun?: (mrNumber: number) => Promise<void>;
+  onWaive?: (ruleCode: string, entityId: string | null) => Promise<void>;
 }
 
 function isRepoRun(run: GateRunRecord | RepoPipelineRun): run is RepoPipelineRun {
@@ -69,7 +70,13 @@ function defaultSelectedGateId(gates: GateResult[], preferred?: string): string 
   return gates[0]?.id ?? '';
 }
 
-function renderGateJobDetails(slug: string, mrNumber: number, run: GateRunRecord, gate: GateResult): string {
+function renderGateJobDetails(
+  slug: string,
+  mrNumber: number,
+  run: GateRunRecord,
+  gate: GateResult,
+  hasWaive: boolean,
+): string {
   const details = (gate.details ?? {}) as Record<string, unknown>;
 
   if (gate.id === 'schema') {
@@ -122,18 +129,24 @@ function renderGateJobDetails(slug: string, mrNumber: number, run: GateRunRecord
   if (gate.id === 'clashes') {
     const report = run.deltaClashes;
     const newClashes: ClashReport[] = Array.isArray(report?.newClashes) ? report.newClashes : [];
+    const worsenedClashes: ClashReport[] = Array.isArray(report?.worsenedClashes) ? report.worsenedClashes : [];
     const resolvedCount = Array.isArray(report?.resolvedClashes) ? report.resolvedClashes.length : 0;
     const existingCount = Array.isArray(report?.existingClashes) ? report.existingClashes.length : 0;
+    const activeClashes = [
+      ...newClashes.map((c) => ({ c, label: 'Новая' })),
+      ...worsenedClashes.map((c) => ({ c, label: 'Ухудшилась' })),
+    ];
 
     return `
       <div class="actions-row" style="margin-bottom:10px;gap:8px;">
         <span class="badge ${newClashes.length > 0 ? 'badge-fail' : 'badge-pass'}">Новых: ${newClashes.length}</span>
+        ${worsenedClashes.length > 0 ? `<span class="badge badge-fail">Ухудшилось: ${worsenedClashes.length}</span>` : ''}
         <span class="badge badge-info">Устранено: ${resolvedCount}</span>
         <span class="badge badge-muted">Уже были: ${existingCount}</span>
       </div>
       ${
-        newClashes.length === 0
-          ? `<div class="job-ok-banner">Новых 3D-коллизий относительно целевой ветки не обнаружено.</div>`
+        activeClashes.length === 0
+          ? `<div class="job-ok-banner">Новых и ухудшившихся 3D-коллизий относительно целевой ветки не обнаружено.</div>`
           : `<table class="table">
                <thead>
                  <tr>
@@ -145,11 +158,11 @@ function renderGateJobDetails(slug: string, mrNumber: number, run: GateRunRecord
                  </tr>
                </thead>
                <tbody>
-                 ${newClashes
+                 ${activeClashes
                    .map(
-                     (c) => `
+                     ({ c, label }) => `
                    <tr>
-                     <td><span class="badge badge-fail">${esc(c.kind)}</span></td>
+                     <td><span class="badge badge-fail">${esc(c.kind)} · ${label}</span></td>
                      <td class="mono">${esc(c.entityA)} × ${esc(c.entityB)}</td>
                      <td><b>${(c.penetrationM * 1000).toFixed(0)} мм</b> (${c.penetrationM.toFixed(3)} м)</td>
                      <td class="mono">[${c.point.map((p) => p.toFixed(2)).join(', ')}]</td>
@@ -186,7 +199,7 @@ function renderGateJobDetails(slug: string, mrNumber: number, run: GateRunRecord
             <th>Правило</th>
             <th>Нарушение / диагностика</th>
             <th>Сущности</th>
-            <th>3D</th>
+            <th>3D / Действия</th>
           </tr>
         </thead>
         <tbody>
@@ -207,14 +220,21 @@ function renderGateJobDetails(slug: string, mrNumber: number, run: GateRunRecord
               </td>
               <td class="mono" style="font-size:11.5px;">${f.entityIds.map(esc).join(', ') || '—'}</td>
               <td>
-                ${
-                  f.point || f.entityIds.length > 0
-                    ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
-                        point: f.point,
-                        entityIds: f.entityIds,
-                      })}">В 3D</a>`
-                    : '—'
-                }
+                <div class="actions-row" style="gap:4px;">
+                  ${
+                    f.point || f.entityIds.length > 0
+                      ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
+                          point: f.point,
+                          entityIds: f.entityIds,
+                        })}">В 3D</a>`
+                      : '—'
+                  }
+                  ${
+                    hasWaive
+                      ? `<button class="btn btn-sm quiet" data-waive-rule="${esc(f.ruleCode)}" data-waive-entity="${esc(f.entityIds[0] ?? '')}">Исключить</button>`
+                      : ''
+                  }
+                </div>
               </td>
             </tr>
           `,
@@ -222,6 +242,85 @@ function renderGateJobDetails(slug: string, mrNumber: number, run: GateRunRecord
             .join('')}
         </tbody>
       </table>
+    `;
+  }
+
+  if (gate.id === 'norms') {
+    const report = details['report'] as NormsReport | undefined;
+    const regressions = (Array.isArray(details['regressions']) ? details['regressions'] : []) as NormFindingItem[];
+    const baseline = (Array.isArray(details['baselineFailures']) ? details['baselineFailures'] : []) as NormFindingItem[];
+    const allFindings = report?.findings ?? [...regressions, ...baseline];
+    const regKeys = new Set(regressions.map((r) => `${r.ruleCode}:${r.entityIds.join(',')}`));
+
+    return `
+      ${
+        report
+          ? `<div class="actions-row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+               <span class="badge badge-muted">Инсоляция: ${report.insolation?.windows?.length ?? 0} окон</span>
+               <span class="badge badge-muted">КЕО: ${report.keo?.spaces?.length ?? 0} помещений</span>
+               <span class="badge badge-muted">Пожарка: ${report.fire?.findings?.length ?? 0} замеч.</span>
+               <span class="badge badge-muted">Паркинг: ${report.parking?.stallCount ?? 0} м/м</span>
+               <span class="badge ${regressions.length > 0 ? 'badge-fail' : 'badge-pass'}">Новых нарушений: ${regressions.length}</span>
+             </div>`
+          : ''
+      }
+      ${
+        allFindings.length === 0
+          ? `<div class="job-ok-banner">Нарушений инженерных норм (Инсоляция · КЕО · Пожарка · Паркинг) не выявлено.</div>`
+          : `<table class="table">
+               <thead>
+                 <tr>
+                   <th>Статус</th>
+                   <th>Раздел / Код</th>
+                   <th>Показатель</th>
+                   <th>Сущность</th>
+                   <th>Действия</th>
+                 </tr>
+               </thead>
+               <tbody>
+                 ${allFindings
+                   .map((f) => {
+                     const isReg = regKeys.has(`${f.ruleCode}:${f.entityIds.join(',')}`);
+                     const badge =
+                       f.severity === 'fail'
+                         ? `<span class="badge badge-fail">${isReg ? 'Регрессия' : 'Нарушение'}</span>`
+                         : f.severity === 'warn'
+                           ? `<span class="badge badge-warn">Предупреждение</span>`
+                           : `<span class="badge badge-pass">Ок</span>`;
+                     const metric =
+                       f.measured !== undefined && f.measured !== null && f.limit !== undefined && f.limit !== null
+                         ? `<div class="mono" style="font-size:11.5px;">${f.measured.toFixed(2)} / норма ${f.limit.toFixed(2)}</div>`
+                         : '';
+                     return `
+                       <tr>
+                         <td>${badge}</td>
+                         <td><div style="font-weight:600;">${esc(f.domain)}</div><div class="mono" style="font-size:11px;color:var(--text-muted);">${esc(f.ruleCode)}</div></td>
+                         <td><div style="font-weight:600;">${esc(f.title)}</div><div style="font-size:12px;color:var(--text-muted);">${esc(f.message)}</div>${metric}</td>
+                         <td class="mono" style="font-size:11.5px;">${f.entityIds.map(esc).join(', ') || '—'}</td>
+                         <td>
+                           <div class="actions-row" style="gap:4px;">
+                             ${
+                               f.point || f.entityIds.length > 0
+                                 ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
+                                     point: f.point,
+                                     entityIds: f.entityIds,
+                                   })}">В 3D</a>`
+                                 : ''
+                             }
+                             ${
+                               hasWaive && f.severity === 'fail'
+                                 ? `<button class="btn btn-sm quiet" data-waive-rule="${esc(f.ruleCode)}" data-waive-entity="${esc(f.entityIds[0] ?? '')}">Исключить</button>`
+                                 : ''
+                             }
+                           </div>
+                         </td>
+                       </tr>
+                     `;
+                   })
+                   .join('')}
+               </tbody>
+             </table>`
+      }
     `;
   }
 
@@ -351,7 +450,7 @@ export function createPipelineCard(opts: PipelineCardOptions): HTMLElement {
             <strong>${esc(activeGate.summary)}</strong>
             <span class="meta" title="${esc(run.id)}">${activeGate.blocking ? 'Обязательная проверка' : 'Рекомендации'} · ${esc(run.id.slice(0, 13))}</span>
           </div>
-          <div class="table-wrap">${renderGateJobDetails(slug, mrNumber, run, activeGate)}</div>
+          <div class="table-wrap">${renderGateJobDetails(slug, mrNumber, run, activeGate, Boolean(opts.onWaive))}</div>
         </div>`
           : ''
       }
@@ -382,6 +481,15 @@ export function createPipelineCard(opts: PipelineCardOptions): HTMLElement {
     card.querySelector<HTMLButtonElement>('[data-rerun-pipeline]')?.addEventListener('click', async () => {
       if (!opts.onRerun) return;
       await opts.onRerun(mrNumber);
+    });
+
+    card.querySelectorAll<HTMLButtonElement>('[data-waive-rule]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!opts.onWaive) return;
+        const rule = btn.dataset.waiveRule ?? '';
+        const entity = btn.dataset.waiveEntity || null;
+        await opts.onWaive(rule, entity);
+      });
     });
   };
 

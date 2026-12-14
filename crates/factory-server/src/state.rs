@@ -278,6 +278,28 @@ impl FactoryState {
             "application/json; charset=utf-8",
             quantities_bytes,
         ));
+        let norms_cfg = self
+            .lock_vcs()?
+            .get_standards(repo_id)
+            .map(|s| s.norms.config)
+            .unwrap_or_default();
+        let norms_report = bimbo_engine::evaluate_norms(model, &norms_cfg);
+        let norms_json = serde_json::to_vec_pretty(&norms_report)
+            .map_err(|e| VcsError::Serialization(e.to_string()))?;
+        files.push(BuildFile::new(
+            ArtifactKind::NormsReport,
+            "Отчёт по инженерным нормам (JSON)",
+            format!("{prefix}-norms.json"),
+            "application/json; charset=utf-8",
+            norms_json,
+        ));
+        files.push(BuildFile::new(
+            ArtifactKind::NormsCsv,
+            "Сводка нарушений норм (CSV)",
+            format!("{prefix}-norms.csv"),
+            "text/csv; charset=utf-8",
+            bimbo_engine::norms_summary_csv(&norms_report).into_bytes(),
+        ));
         for (i, st) in storeys.iter().enumerate() {
             let svg = render_storey_svg(model, &st.id, &SvgOptions::default())?;
             let sid = sanitize_filename_part(&st.id);
