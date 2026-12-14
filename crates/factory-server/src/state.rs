@@ -36,6 +36,7 @@ pub struct MrEvalContext {
     pub conflicts: Vec<MergeConflict>,
     pub merge_validation_errors: Vec<ValidationError>,
     pub evaluation_mode: String,
+    pub draft_revision: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -43,6 +44,7 @@ pub struct FactoryState {
     pub vcs: Arc<Mutex<VcsStore>>,
     pub engine: Arc<BimEngine>,
     pub ws_hub: WsHub,
+    pub automatic_checks: bool,
 }
 
 impl FactoryState {
@@ -56,6 +58,7 @@ impl FactoryState {
             vcs: Arc::new(Mutex::new(vcs)),
             engine: Arc::new(engine),
             ws_hub: WsHub::new(),
+            automatic_checks: false,
         };
         state.sync_all_branch_workspaces()?;
         state.sync_stored_assets_to_engine()?;
@@ -70,9 +73,15 @@ impl FactoryState {
             vcs: Arc::new(Mutex::new(vcs)),
             engine: Arc::new(engine),
             ws_hub: WsHub::new(),
+            automatic_checks: false,
         };
         state.ensure_default_library_seeded()?;
         Ok(state)
+    }
+
+    pub fn with_automatic_checks(mut self, enabled: bool) -> Self {
+        self.automatic_checks = enabled;
+        self
     }
 
     pub fn lock_vcs(&self) -> Result<MutexGuard<'_, VcsStore>, FactoryApiError> {
@@ -515,7 +524,7 @@ impl FactoryState {
         mr_number: u64,
         sync_refs: bool,
     ) -> Result<MrEvalContext, FactoryApiError> {
-        self.resolve_candidate(repo_id, mr_number, sync_refs, &BTreeMap::new())
+        self.resolve_candidate(repo_id, mr_number, sync_refs, &BTreeMap::new(), false)
     }
 
     pub(crate) fn resolve_candidate(
@@ -524,6 +533,7 @@ impl FactoryState {
         mr_number: u64,
         sync_refs: bool,
         resolutions: &BTreeMap<String, ConflictChoice>,
+        preview: bool,
     ) -> Result<MrEvalContext, FactoryApiError> {
         let mut vcs = self.lock_vcs()?;
         let mut mr = vcs.get_mr_by_number(repo_id, mr_number)?;
@@ -538,6 +548,7 @@ impl FactoryState {
             let eval_head_model = vcs.load_model(repo_id, &head_hash)?;
             return Ok(MrEvalContext {
                 branches: None,
+                draft_revision: None,
                 base_model,
                 eval_head_model,
                 eval_head_label: head_hash,
@@ -572,7 +583,11 @@ impl FactoryState {
         mr.base_commit.clone_from(&tgt_branch.head_commit);
         mr.head_commit.clone_from(&src_branch.head_commit);
         let target_model = vcs.load_model(repo_id, &tgt_branch.head_commit)?;
-        let source_model = vcs.load_model(repo_id, &src_branch.head_commit)?;
+        let committed = if mr.base_commit == mr.head_commit {
+            target_model.clone()
+        } else {
+            vcs.load_model(repo_id, &src_branch.head_commit)?
+        };
         let lca_commit = find_lca(
             &vcs,
             repo_id,
@@ -580,14 +595,28 @@ impl FactoryState {
             &src_branch.head_commit,
         )?;
         let lca_model = match &lca_commit {
+            Some(h) if h == &mr.base_commit => target_model.clone(),
+            Some(h) if h == &mr.head_commit => committed.clone(),
             Some(h) => vcs.load_model(repo_id, h)?,
             None => BimboModel::empty_site("site:main", "Site"),
         };
 
+        drop(vcs);
+        // Review can include an uncommitted source snapshot. Publication, checks
+        // and opening proposals always use the committed pair.
+        let draft = if preview {
+            let live = self.engine.get_snapshot(&src_branch.workspace_doc_id)?;
+            (live.entities != committed.entities || live.roots != committed.roots).then_some(live)
+        } else {
+            None
+        };
+        let draft_revision = draft.as_ref().map(|m| m.revision);
+        let source_model = draft.unwrap_or(committed);
         let branches = Some((src_branch, tgt_branch));
         match three_way_merge(&lca_model, &target_model, &source_model, resolutions)? {
             MergeOutcome::Clean { model: merged } => Ok(MrEvalContext {
                 branches,
+                draft_revision,
                 base_model: target_model,
                 eval_head_model: merged,
                 eval_head_label: mr.head_commit.clone(),
@@ -604,6 +633,7 @@ impl FactoryState {
             }),
             MergeOutcome::Conflicts { conflicts } => Ok(MrEvalContext {
                 branches,
+                draft_revision,
                 base_model: lca_model,
                 eval_head_model: source_model,
                 eval_head_label: mr.head_commit.clone(),
@@ -615,6 +645,7 @@ impl FactoryState {
             }),
             MergeOutcome::ValidationFailed { errors } => Ok(MrEvalContext {
                 branches,
+                draft_revision,
                 base_model: lca_model,
                 eval_head_model: source_model,
                 eval_head_label: mr.head_commit.clone(),
@@ -737,6 +768,9 @@ impl FactoryState {
         repo_id: &str,
         branch_name: &str,
     ) -> Result<(), FactoryApiError> {
+        if !self.automatic_checks {
+            return Ok(());
+        }
         let numbers: Vec<u64> = {
             let vcs = self.lock_vcs()?;
             vcs.list_open_mrs_for_branch(repo_id, branch_name)?

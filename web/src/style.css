@@ -296,9 +296,38 @@ label .select { width: 100%; }
 .tep-mini-row { display: flex; flex-wrap: wrap; gap: 14px; padding-block: 8px; font-size: 13px; }
 .job-ok-banner { color: var(--text-muted); }
 #mr-tools { display: none; }
-.mr-head { margin-bottom: 12px; }
+.mr-head { margin-bottom: 10px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; }
+.mr-head .actions-row { min-width:0; }
+.draft-bar { display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:7px 10px; border-radius:6px; background:var(--amber-bg); color:#854d0e; font-size:13px; }
+.mr-tabs { overflow:visible; flex-wrap:wrap; }
+.review-more { position:relative; }
+.review-more > div { position:absolute; z-index:12; right:0; padding:6px; background:white; border:1px solid var(--border); border-radius:7px; box-shadow:0 6px 20px #0001; }
+.review-more a { display:block; padding:9px; white-space:nowrap; }
+.review-more a:hover { background:var(--surface-muted); }
+.mr-metrics { max-width:860px; }
+.mr-metrics .balance { font-size:14px; }
+.mr-metrics .balance :is(th,td):not(:first-child) { text-align:right; font-variant-numeric:tabular-nums; }
+.review-empty { margin:12vh auto; text-align:center; }
+.review-empty p { color:var(--text-muted); }
+.commit-dialog { border:0; }
+.commit-dialog::backdrop { background:#17192255; }
+.commit-dialog label { display:grid; gap:5px; margin-block:14px; font-size:13px; }
+.commit-dialog .actions-row { justify-content:flex-end; }
+.view-tools[open] { flex-basis:100%; }
+.view-tools[open] summary { width:fit-content; }
+.view-tools .actions-row { margin-top:8px; }
+.change-summary { margin:10px 0 4px; }
+.change-row { display:flex; text-align:left; width:100%; align-items:baseline; gap:10px; background:white; color:inherit; border:0; border-bottom:1px solid var(--border); padding:10px 6px; font:inherit; font-size:13px; cursor:pointer; overflow-wrap:anywhere; }
+.change-row small { display:block; color:var(--text-muted); margin-top:4px; }
+.change-row b { font-size:16px; }
+.change-row.added b { color:#15803d; }
+.change-row.deleted b { color:#dc2626; }
+.change-row.modified b { color:#b45309; }
+.change-row:disabled { cursor:default; opacity:.65; }
+.change-row:hover, .change-row.selected { background:var(--surface-muted); }
+.change-rows { margin-bottom:12px; }
 .mr-head .page-title { font-size: 22px; }
-.mr-actions { margin-top: 16px; }
+.mr-actions { margin:0; }
 #btn-toggle-status { margin-left: auto; }
 .blocked { margin: 10px 0; color: var(--red); font-size: 13px; }
 .mr-description { margin: 0 0 12px; line-height: 1.55; white-space: pre-line; }
@@ -327,8 +356,8 @@ summary:hover { color: var(--primary); }
 /* Linked 3D viewport with a separate legend */
 .mr-workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(340px, 30vw, 475px);
-  height: max(540px, calc(100dvh - 315px));
+  grid-template-columns: minmax(0, 1fr) clamp(265px, 21vw, 360px);
+  height: max(500px, calc(100dvh - 235px));
   border-bottom: 1px solid var(--border);
 }
 .viewport-panel, .sidebar-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; }

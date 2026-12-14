@@ -119,6 +119,7 @@ pub struct PipelinesQuery {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoDetailResponse {
+    pub automatic_checks: bool,
     pub repo: RepoRecord,
     pub branches: Vec<BranchView>,
     pub recent_commits: Vec<CommitRecord>,
@@ -331,6 +332,7 @@ pub struct CommitsQuery {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateCommitRequest {
+    pub expected_head_commit: Option<String>,
     pub branch: String,
     pub message: String,
     pub expected_revision: Option<u64>,
@@ -372,6 +374,9 @@ pub struct RenderQuery {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MrRenderPlanQuery {
+    pub style: Option<String>,
+    pub binary: Option<bool>,
+    pub expected_draft_revision: Option<u64>,
     pub side: Option<String>,
     pub expected_base_commit: Option<String>,
     pub expected_head_commit: Option<String>,
@@ -433,6 +438,8 @@ pub struct MergeCheckInfo {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MrDetailResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_revision: Option<u64>,
     pub room_changes: Vec<crate::schedules::RoomChange>,
     pub repo: RepoRecord,
     pub mr: MergeRequestRecord,
@@ -440,7 +447,8 @@ pub struct MrDetailResponse {
     pub latest_gate_run: Option<GateRunRecord>,
     pub diff: SemanticDiff,
     pub tep_diff: TepDiff,
-    pub delta_clashes: DeltaClashReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_clashes: Option<DeltaClashReport>,
     pub threads: Vec<ReviewThreadRecord>,
     pub merge_check: MergeCheckInfo,
     pub source_workspace_doc_id: Option<String>,
@@ -531,12 +539,35 @@ fn build_mr_detail(
     slug: &str,
     number: u64,
 ) -> Result<MrDetailResponse, FactoryApiError> {
+    read_mr_detail(state, slug, number, MrReadQuery::default())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MrReadQuery {
+    preview: bool,
+    compact: bool,
+}
+
+fn read_mr_detail(
+    state: &FactoryState,
+    slug: &str,
+    number: u64,
+    query: MrReadQuery,
+) -> Result<MrDetailResponse, FactoryApiError> {
     let repo = state.lock_vcs()?.get_repo_by_slug(slug)?;
-    let ctx = state.resolve_mr_models(&repo.id, number, false)?;
+    let ctx = state.resolve_candidate(&repo.id, number, false, &BTreeMap::new(), query.preview)?;
     let (latest_gate_run, threads) = {
         let vcs = state.lock_vcs()?;
-        let latest_gate_run = vcs.latest_gate_run(&ctx.mr.id)?;
-        let threads = vcs.list_threads(&ctx.mr.id)?;
+        let latest_gate_run = if !query.compact || state.automatic_checks {
+            vcs.latest_gate_run(&ctx.mr.id)?
+        } else {
+            None
+        };
+        let mut threads = vcs.list_threads(&ctx.mr.id)?;
+        if query.compact {
+            threads.retain(|t| t.source == ReviewSource::Human);
+        }
         (latest_gate_run, threads)
     };
     let (source_workspace_doc_id, source_dirty, target_dirty) = match &ctx.branches {
@@ -555,11 +586,29 @@ fn build_mr_detail(
         ctx.eval_head_label.clone(),
     )?;
     let tep_diff = compute_tep_diff(&ctx.base_model, &ctx.eval_head_model);
-    let delta_clashes = factory_gates::clashes::compute_delta_clashes_with_config(
-        &ctx.base_model,
-        &ctx.eval_head_model,
-        &state.lock_vcs()?.get_standards(&repo.id)?,
-    );
+    let delta_clashes = if query.preview || query.compact {
+        None
+    } else if state.automatic_checks {
+        Some(factory_gates::clashes::compute_delta_clashes_with_config(
+            &ctx.base_model,
+            &ctx.eval_head_model,
+            &state.lock_vcs()?.get_standards(&repo.id)?,
+        ))
+    } else {
+        latest_gate_run
+            .as_ref()
+            .filter(|run| {
+                run.base_commit == ctx.mr.base_commit
+                    && run.head_commit == ctx.mr.head_commit
+                    && ctx.mr.status == MergeRequestStatus::Open
+            })
+            .and_then(|run| serde_json::from_value(run.delta_clashes.clone()).ok())
+    };
+    if query.preview
+        && ctx.draft_revision != source_dirty.is_dirty.then_some(source_dirty.live_revision)
+    {
+        return Err(stale_draft());
+    }
 
     let mut blocked_reasons = Vec::new();
     if ctx.mr.status != MergeRequestStatus::Open {
@@ -571,24 +620,31 @@ fn build_mr_detail(
             ctx.mr.target_branch
         ));
     }
-    match &latest_gate_run {
-        Some(run)
-            if ctx.mr.status == MergeRequestStatus::Open
-                && (run.base_commit != ctx.mr.base_commit
-                    || run.head_commit != ctx.mr.head_commit) =>
-        {
-            blocked_reasons.push("После проверки ветки изменились. Перезапустите CI.".into());
-        }
-        None => blocked_reasons.push("Гейты проверки ещё не запускались".to_owned()),
-        Some(run) => {
-            for gate in &run.gates {
-                if gate.blocking && gate.status == GateStatus::Fail {
-                    blocked_reasons.push(format!("{}: {}", gate.name, gate.summary));
+    if source_dirty.is_dirty {
+        blocked_reasons.push("Сохраните черновик исходной ветки перед слиянием.".into());
+    }
+    if ctx.mr.base_commit == ctx.mr.head_commit && !source_dirty.is_dirty {
+        blocked_reasons.push("Ветки указывают на один коммит.".into());
+    }
+    if state.automatic_checks {
+        match &latest_gate_run {
+            Some(run)
+                if ctx.mr.status == MergeRequestStatus::Open
+                    && (run.base_commit != ctx.mr.base_commit
+                        || run.head_commit != ctx.mr.head_commit) =>
+            {
+                blocked_reasons.push("После проверки ветки изменились. Перезапустите CI.".into());
+            }
+            None => blocked_reasons.push("Гейты проверки ещё не запускались".to_owned()),
+            Some(run) => {
+                for gate in &run.gates {
+                    if gate.blocking && gate.status == GateStatus::Fail {
+                        blocked_reasons.push(format!("{}: {}", gate.name, gate.summary));
+                    }
                 }
             }
         }
     }
-
     let open_human_blockers = threads
         .iter()
         .filter(|t| {
@@ -619,6 +675,7 @@ fn build_mr_detail(
     let can_merge = ctx.mr.status == MergeRequestStatus::Open && blocked_reasons.is_empty();
 
     Ok(MrDetailResponse {
+        draft_revision: ctx.draft_revision,
         room_changes: crate::schedules::compare_rooms(&ctx.base_model, &ctx.eval_head_model)?,
         repo,
         mr: ctx.mr,
@@ -778,6 +835,7 @@ pub async fn get_repo(
         branch_views.push(build_branch_view(&state, &repo.id, b)?);
     }
     Ok(Json(RepoDetailResponse {
+        automatic_checks: state.automatic_checks,
         repo,
         branches: branch_views,
         recent_commits,
@@ -809,12 +867,15 @@ pub async fn put_standards(
         let mut vcs = state.lock_vcs()?;
         let repo = vcs.get_repo_by_slug(&slug)?;
         let saved = vcs.put_standards(&repo.id, &config)?;
-        let mrs: Vec<u64> = vcs
-            .list_mrs(&repo.id)?
-            .into_iter()
-            .filter(|m| m.status == MergeRequestStatus::Open)
-            .map(|m| m.number)
-            .collect();
+        let mrs: Vec<u64> = if state.automatic_checks {
+            vcs.list_mrs(&repo.id)?
+                .into_iter()
+                .filter(|m| m.status == MergeRequestStatus::Open)
+                .map(|m| m.number)
+                .collect()
+        } else {
+            Vec::new()
+        };
         (repo.id, saved, mrs)
     };
     for mr_num in open_mrs {
@@ -852,12 +913,15 @@ pub async fn add_waiver(
             created_at_ms: now,
         });
         let saved = vcs.put_standards(&repo.id, &cfg)?;
-        let mrs: Vec<u64> = vcs
-            .list_mrs(&repo.id)?
-            .into_iter()
-            .filter(|m| m.status == MergeRequestStatus::Open)
-            .map(|m| m.number)
-            .collect();
+        let mrs: Vec<u64> = if state.automatic_checks {
+            vcs.list_mrs(&repo.id)?
+                .into_iter()
+                .filter(|m| m.status == MergeRequestStatus::Open)
+                .map(|m| m.number)
+                .collect()
+        } else {
+            Vec::new()
+        };
         (repo.id, saved.waivers, mrs)
     };
     for mr_num in open_mrs {
@@ -880,12 +944,15 @@ pub async fn delete_waiver(
             return Err(VcsError::NotFound(format!("waiver '{waiver_id}' not found")).into());
         }
         let saved = vcs.put_standards(&repo.id, &cfg)?;
-        let mrs: Vec<u64> = vcs
-            .list_mrs(&repo.id)?
-            .into_iter()
-            .filter(|m| m.status == MergeRequestStatus::Open)
-            .map(|m| m.number)
-            .collect();
+        let mrs: Vec<u64> = if state.automatic_checks {
+            vcs.list_mrs(&repo.id)?
+                .into_iter()
+                .filter(|m| m.status == MergeRequestStatus::Open)
+                .map(|m| m.number)
+                .collect()
+        } else {
+            Vec::new()
+        };
         (repo.id, saved.waivers, mrs)
     };
     for mr_num in open_mrs {
@@ -1237,6 +1304,13 @@ pub async fn create_commit(
         .into());
     }
 
+    if req
+        .expected_head_commit
+        .as_ref()
+        .is_some_and(|h| h != &branch.head_commit)
+    {
+        return Err(stale_draft());
+    }
     let live_model =
         state.ensure_branch_workspace(&repo_id, &branch.head_commit, &branch.workspace_doc_id)?;
     if req
@@ -1420,11 +1494,19 @@ pub async fn get_commit_storey_svg(
         let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
         vcs.load_model(&repo.id, &full_hash)?
     };
+    storey_svg(&model, &storey_id, query.style.as_deref())
+}
+
+fn storey_svg(
+    model: &BimboModel,
+    storey_id: &str,
+    style: Option<&str>,
+) -> Result<Response, FactoryApiError> {
     let opts = SvgOptions {
-        drafting: query.style.as_deref() == Some("drafting"),
+        drafting: style == Some("drafting"),
         ..SvgOptions::default()
     };
-    let svg = render_storey_svg(&model, &storey_id, &opts)?;
+    let svg = render_storey_svg(model, storey_id, &opts)?;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
@@ -1475,7 +1557,9 @@ pub async fn list_mrs(
     let mrs = vcs.list_mrs(&repo.id)?;
     let mut out = Vec::with_capacity(mrs.len());
     for mr in mrs {
-        let latest_run = vcs.latest_gate_run(&mr.id)?;
+        let latest_run = vcs
+            .latest_gate_run(&mr.id)?
+            .filter(|r| r.base_commit == mr.base_commit && r.head_commit == mr.head_commit);
         let gate_status = latest_run.as_ref().map(|g| g.overall_status);
         let latest_gates = latest_run
             .map(|g| {
@@ -1490,7 +1574,10 @@ pub async fn list_mrs(
                     .collect()
             })
             .unwrap_or_default();
-        let threads = vcs.list_threads(&mr.id)?;
+        let mut threads = vcs.list_threads(&mr.id)?;
+        if !state.automatic_checks {
+            threads.retain(|t| t.source == ReviewSource::Human);
+        }
         let open_thread_count = threads
             .iter()
             .filter(|t| t.status == ThreadStatus::Open)
@@ -1553,16 +1640,27 @@ pub async fn create_mr(
         )?;
         (repo.id, mr.number)
     };
-    state.run_and_store_gates_for_mr(&repo_id, mr_num)?;
+    if state.automatic_checks {
+        state.run_and_store_gates_for_mr(&repo_id, mr_num)?;
+    }
     let detail = build_mr_detail(&state, &slug, mr_num)?;
     Ok((StatusCode::CREATED, Json(detail)))
+}
+
+fn stale_draft() -> FactoryApiError {
+    FactoryApiError::new(
+        StatusCode::CONFLICT,
+        "STALE_REVIEW",
+        "Ветка или черновик изменились. Обновите сравнение.",
+    )
 }
 
 pub async fn get_mr(
     State(state): State<FactoryState>,
     Path((slug, number)): Path<(String, u64)>,
+    Query(query): Query<MrReadQuery>,
 ) -> Result<Json<MrDetailResponse>, FactoryApiError> {
-    Ok(Json(build_mr_detail(&state, &slug, number)?))
+    Ok(Json(read_mr_detail(&state, &slug, number, query)?))
 }
 
 pub async fn check_mr(
@@ -1577,6 +1675,9 @@ pub async fn check_mr(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesignRequest {
+    base_draft: Option<DraftRef>,
+    head_draft: Option<DraftRef>,
+    expected_draft_revision: Option<u64>,
     query: bimbo_engine::design::DesignQuery,
     base: Option<String>,
     head: Option<String>,
@@ -1584,6 +1685,31 @@ pub struct DesignRequest {
     expected_base_commit: Option<String>,
     expected_head_commit: Option<String>,
     expected_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DraftRef {
+    branch: String,
+    revision: u64,
+}
+
+fn design_snapshot(
+    state: &FactoryState,
+    repo_id: &str,
+    reference: Option<&str>,
+    draft: Option<DraftRef>,
+) -> Result<BimboModel, FactoryApiError> {
+    let vcs = state.lock_vcs()?;
+    let hash = vcs.resolve_ref(repo_id, reference.unwrap_or("main"))?;
+    if let Some(d) = draft {
+        let branch = vcs.get_branch(repo_id, &d.branch)?;
+        let live = state.engine.get_snapshot(&branch.workspace_doc_id)?;
+        if hash != branch.head_commit || live.revision != d.revision {
+            return Err(stale_draft());
+        }
+        return Ok(live);
+    }
+    Ok(vcs.load_model(repo_id, &hash)?)
 }
 
 pub async fn design_refs(
@@ -1608,8 +1734,15 @@ pub async fn design(
         .into());
     }
     let (base, head) = if let Some(number) = req.mr {
-        let ctx = state.resolve_mr_models(&repo_id, number, false)?;
-        if req.expected_base_commit.as_deref() != Some(&ctx.mr.base_commit)
+        let ctx = state.resolve_candidate(
+            &repo_id,
+            number,
+            false,
+            &BTreeMap::new(),
+            req.expected_draft_revision.is_some(),
+        )?;
+        if req.expected_draft_revision != ctx.draft_revision
+            || req.expected_base_commit.as_deref() != Some(&ctx.mr.base_commit)
             || req.expected_head_commit.as_deref() != Some(&ctx.mr.head_commit)
             || req.expected_mode.as_deref() != Some(&ctx.evaluation_mode)
         {
@@ -1621,15 +1754,21 @@ pub async fn design(
         }
         (Some(ctx.base_model), ctx.eval_head_model)
     } else {
-        let vcs = state.lock_vcs()?;
-        let left = vcs.resolve_ref(&repo_id, req.base.as_deref().unwrap_or("main"))?;
-        let right = vcs.resolve_ref(&repo_id, req.head.as_deref().unwrap_or("main"))?;
-        let base = if left == right {
+        let same = req.base == req.head && req.base_draft.is_none() && req.head_draft.is_none();
+        let base = if same {
             None
         } else {
-            Some(vcs.load_model(&repo_id, &left)?)
+            Some(design_snapshot(
+                &state,
+                &repo_id,
+                req.base.as_deref(),
+                req.base_draft,
+            )?)
         };
-        (base, vcs.load_model(&repo_id, &right)?)
+        (
+            base,
+            design_snapshot(&state, &repo_id, req.head.as_deref(), req.head_draft)?,
+        )
     };
     let cfg = state.lock_vcs()?.get_standards(&repo_id)?.norms.config;
     Ok(Json(bimbo_engine::design::analyze_with_norms(
@@ -1640,22 +1779,33 @@ pub async fn design(
     )?))
 }
 
-pub async fn get_mr_render_plan(
-    State(state): State<FactoryState>,
-    Path((slug, number)): Path<(String, u64)>,
-    Query(query): Query<MrRenderPlanQuery>,
-) -> Result<Json<RenderPlan>, FactoryApiError> {
-    let repo_id = state.lock_vcs()?.get_repo_by_slug(&slug)?.id;
-    let ctx = state.resolve_mr_models(&repo_id, number, false)?;
-    if query
-        .expected_base_commit
-        .is_some_and(|h| h != ctx.mr.base_commit)
+fn review_for_render(
+    state: &FactoryState,
+    slug: &str,
+    number: u64,
+    query: &MrRenderPlanQuery,
+) -> Result<crate::state::MrEvalContext, FactoryApiError> {
+    let repo_id = state.lock_vcs()?.get_repo_by_slug(slug)?.id;
+    let ctx = state.resolve_candidate(
+        &repo_id,
+        number,
+        false,
+        &BTreeMap::new(),
+        query.expected_draft_revision.is_some(),
+    )?;
+    if query.expected_draft_revision != ctx.draft_revision
+        || query
+            .expected_base_commit
+            .as_ref()
+            .is_some_and(|h| h != &ctx.mr.base_commit)
         || query
             .expected_head_commit
-            .is_some_and(|h| h != ctx.mr.head_commit)
+            .as_ref()
+            .is_some_and(|h| h != &ctx.mr.head_commit)
         || query
             .expected_mode
-            .is_some_and(|mode| mode != ctx.evaluation_mode)
+            .as_ref()
+            .is_some_and(|mode| mode != &ctx.evaluation_mode)
     {
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
@@ -1663,6 +1813,24 @@ pub async fn get_mr_render_plan(
             "За время загрузки 3D модель изменилась. Обновите страницу для сравнения.",
         ));
     }
+    Ok(ctx)
+}
+
+pub async fn get_mr_storey_svg(
+    State(state): State<FactoryState>,
+    Path((slug, number, storey_id)): Path<(String, u64, String)>,
+    Query(query): Query<MrRenderPlanQuery>,
+) -> Result<Response, FactoryApiError> {
+    let ctx = review_for_render(&state, &slug, number, &query)?;
+    storey_svg(&ctx.eval_head_model, &storey_id, query.style.as_deref())
+}
+
+pub async fn get_mr_render_plan(
+    State(state): State<FactoryState>,
+    Path((slug, number)): Path<(String, u64)>,
+    Query(query): Query<MrRenderPlanQuery>,
+) -> Result<Response, FactoryApiError> {
+    let ctx = review_for_render(&state, &slug, number, &query)?;
     let model = match query.side.as_deref() {
         Some("base") => &ctx.base_model,
         _ => &ctx.eval_head_model,
@@ -1673,7 +1841,12 @@ pub async fn get_mr_render_plan(
         include_grid: query.grid.unwrap_or(true),
         ..RenderPlanOptions::default()
     };
-    Ok(Json(build_render_plan(model, &opts)))
+    let plan = build_render_plan(model, &opts);
+    if query.binary.unwrap_or(false) {
+        let bytes = bimbo_render_plan::encode_render_plan_binary(&plan)?;
+        return Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response());
+    }
+    Ok(Json(plan).into_response())
 }
 
 pub async fn set_mr_status(
@@ -1688,7 +1861,7 @@ pub async fn set_mr_status(
         vcs.set_mr_status(&repo.id, &mr.id, req.status)?;
         repo.id
     };
-    if req.status == MergeRequestStatus::Open {
+    if state.automatic_checks && req.status == MergeRequestStatus::Open {
         state.run_and_store_gates_for_mr(&repo_id, number)?;
     }
     Ok(Json(build_mr_detail(&state, &slug, number)?))
@@ -1769,7 +1942,24 @@ fn publish_autofix(
         return Err(VcsError::ProtectedBranch(branch.name.clone()).into());
     }
     let mut vcs = state.lock_vcs()?;
-    crate::state::require_current_review(&vcs, mr, &vcs.get_standards(&mr.repo_id)?)?;
+    let standards = vcs.get_standards(&mr.repo_id)?;
+    crate::state::require_current_review(&vcs, mr, &standards)?;
+    let current = vcs.latest_gate_run(&mr.id)?.is_some_and(|run| {
+        run.base_commit == mr.base_commit
+            && run.head_commit == mr.head_commit
+            && run
+                .gates
+                .iter()
+                .find(|g| g.id == "schema")
+                .is_some_and(|g| g.details["standards"] == json!(standards))
+    });
+    if !current {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "STALE_REVIEW",
+            "Перед автоисправлением запустите проверки для текущих версий и настроек.",
+        ));
+    }
     if branch.head_commit != mr.head_commit {
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
@@ -2018,9 +2208,9 @@ pub async fn merge_mr(
     let author = body.author.as_deref().unwrap_or("lead-architect");
 
     let repo_id = state.lock_vcs()?.get_repo_by_slug(&slug)?.id;
-    let ctx = state.resolve_candidate(&repo_id, number, true, &body.conflict_resolutions)?;
+    let ctx = state.resolve_candidate(&repo_id, number, true, &body.conflict_resolutions, false)?;
     let mr = &ctx.mr;
-    let Some((_, target)) = &ctx.branches else {
+    let Some((source, target)) = &ctx.branches else {
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "MR_NOT_OPEN",
@@ -2064,26 +2254,36 @@ pub async fn merge_mr(
             .with_details(json!(dirty)));
     }
     let standards = state.lock_vcs()?.get_standards(&repo_id)?;
-    // The source-only fallback is useful for review, never for publishing.
-    // Re-evaluate the exact resolved model and use this run, not the latest
-    // run of a possibly concurrent review.
-    let run = state.run_context_gates(&ctx, &standards, &body.conflict_resolutions)?;
-    let failed: Vec<_> = run
-        .gates
-        .iter()
-        .filter(|g| g.blocking && g.status == GateStatus::Fail)
-        .map(|g| format!("{}: {}", g.name, g.summary))
-        .collect();
-    if !failed.is_empty() {
+    state.edit_snapshot(source, true)?;
+    if mr.base_commit == mr.head_commit {
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
-            "MERGE_BLOCKED_BY_GATES",
-            format!(
-                "Слияние заблокировано проверками объединённой модели. {}",
-                failed.join("; ")
-            ),
-        )
-        .with_details(json!({"failedGates":failed, "gateRunId":run.id})));
+            "EMPTY_MERGE",
+            "В ветках один и тот же коммит.",
+        ));
+    }
+    if state.automatic_checks {
+        // The source-only fallback is useful for review, never for publishing.
+        // Re-evaluate the exact resolved model and use this run, not the latest
+        // run of a possibly concurrent review.
+        let run = state.run_context_gates(&ctx, &standards, &body.conflict_resolutions)?;
+        let failed: Vec<_> = run
+            .gates
+            .iter()
+            .filter(|g| g.blocking && g.status == GateStatus::Fail)
+            .map(|g| format!("{}: {}", g.name, g.summary))
+            .collect();
+        if !failed.is_empty() {
+            return Err(FactoryApiError::new(
+                StatusCode::CONFLICT,
+                "MERGE_BLOCKED_BY_GATES",
+                format!(
+                    "Слияние заблокировано проверками объединённой модели. {}",
+                    failed.join("; ")
+                ),
+            )
+            .with_details(json!({"failedGates":failed, "gateRunId":run.id})));
+        }
     }
     let merged_model = &ctx.eval_head_model;
     let merge_message = body
@@ -2131,17 +2331,19 @@ pub async fn merge_mr(
         )?
     };
 
-    state.build_and_store_artifacts(
-        &repo_id,
-        &slug,
-        &merge_commit.hash,
-        Some(&target.name),
-        Some(number),
-        None,
-        merged_model,
-        author,
-    )?;
-    state.refresh_open_mrs_for_branch(&repo_id, &target.name)?;
+    if state.automatic_checks {
+        state.build_and_store_artifacts(
+            &repo_id,
+            &slug,
+            &merge_commit.hash,
+            Some(&target.name),
+            Some(number),
+            None,
+            merged_model,
+            author,
+        )?;
+        state.refresh_open_mrs_for_branch(&repo_id, &target.name)?;
+    }
 
     let detail = build_mr_detail(&state, &slug, number)?;
     Ok(Json(MergeMrResponse {

@@ -89,6 +89,7 @@ try {
   await page.locator('[data-select-gate="clashes"]').click();
   await page.getByText('120 мм', { exact: true }).waitFor();
   await page.locator('.pipeline-header .item-title').click();
+  await page.locator('.mr-tabs a[href$="/overview"]').click();
   await page.locator('[data-tf=blocker]').click();
   assert.equal(await page.locator('#ov-threads-list .thread-card').count(), 4);
   await page.locator('#new-note').click();
@@ -108,7 +109,9 @@ try {
   assert(await page.locator('#compare-plans').isVisible());
   await page.setViewportSize({ width: 1540, height: 1040 });
 
-  await page.goto(`${view}/mr/2`);
+  await page.goto('about:blank');
+  responses.length = 0;
+  await page.goto(`${view}/mr/2/metrics`);
   const rooms = page.locator('details').filter({ hasText: 'Изменения по помещениям' });
   await rooms.waitFor();
   if (!(await rooms.evaluate(el => el.open))) await rooms.locator('summary').click();
@@ -131,7 +134,13 @@ try {
   await page.locator('#vp-stage canvas').waitFor();
   assert(responses.some(url => url.includes('expectedBaseCommit=')));
 
-  await page.goto(`${view}/mr/1/3d`);
+  // Human pins still separate at the same location. Bot reports stay off the default canvas.
+  for (let i=0; i<5; i++) await post('/mrs/1/threads', {
+    title: 'Отметка ' + i, body: 'Проверить привязку', anchor: { point: [4.3, 2.5, 7.15] },
+  });
+  await page.goto(`${view}/mr/1`);
+  await page.locator('[data-stab="threads"]').click();
+  await page.locator('#chk-context').check();
   await page.waitForFunction(() => {
     const pins = [...document.querySelectorAll('.pin-badge:not([hidden])')].map(el=>el.getBoundingClientRect());
     const stage = document.querySelector('#vp-stage')?.getBoundingClientRect();
@@ -222,7 +231,15 @@ try {
   await status.filter({ hasText: 'ресурсы · 1' }).waitFor();
   assert.equal(responses.filter(url => url.endsWith('/api/v1/assets/' + ahu.sha256)).length, 1);
   await page.locator('[data-vmode=head]').click();
+  await page.locator('.view-tools summary').click();
   await page.locator('#chk-clip').check();
+  await page.locator('.view-tools summary').click();
+  await page.locator('#commit-draft').click();
+  const savedMr = page.waitForResponse(r => r.url() === repo + '/branches/commit');
+  await page.locator('.commit-dialog #m-ok').click();
+  assert.equal((await savedMr).status(), 201);
+  await page.locator('#btn-merge:enabled').waitFor();
+  assert.equal(await page.locator('#commit-draft').count(), 0);
   await page.route('**/api/v1/assets/*', route => route.fulfill({ status: 404 }));
   await page.reload();
   await status.filter({ hasText: 'габариты у 2' }).waitFor();
@@ -268,8 +285,8 @@ try {
   await page.goto(draftStudio.href);
   await page.locator('.fb-dirty').waitFor();
   const commit = page.waitForResponse(r => r.url() === repo + '/branches/commit');
-  page.once('dialog', dialog => dialog.accept('Studio draft'));
   await button('Закоммитить').click();
+  await page.locator('dialog[open] [type=submit]').click();
   assert((await commit).ok());
   await page.locator('.fb-dirty').waitFor({ state: 'detached' });
   await page.reload();
@@ -277,6 +294,25 @@ try {
   assert(await button('Закоммитить').isDisabled());
   const [clean] = await (await page.request.get(repo + '/branches?name=qa%2Fdraft')).json();
   assert.equal(clean.dirty.isDirty, false);
+  // A second tab changes the draft after the branches dialog opens.
+  const edit = name => post('/branches/intent', { branch: draft.name, commit: false,
+    intent: { type: 'updateSpace', id: 'space:1_living_sw', name } });
+  await edit('Новая гостиная');
+  await page.goto(view + '/branches');
+  const saveDraft = page.locator('[data-commit-branch="qa/draft"]');
+  await saveDraft.click();
+  await edit('Последняя правка');
+  const submit = page.locator('.commit-dialog #m-ok');
+  const stale = page.waitForResponse(r => r.url() === repo + '/branches/commit');
+  await submit.click();
+  assert.equal((await stale).status(), 409);
+  await page.locator('.commit-dialog [role=alert]').filter({hasText:'Черновик изменился'}).waitFor();
+  await page.reload();
+  await saveDraft.click();
+  const retried = page.waitForResponse(r => r.url() === repo + '/branches/commit');
+  await submit.click();
+  assert.equal((await retried).status(), 201);
+  await saveDraft.waitFor({state:'detached'});
   assert.deepEqual(errors, []);
   console.log('Studio project norms, protected reads, reopened draft commit and MR plans, branch schedules, room review, ZIP, GLB, published versions, replacements and asset fallback passed.');
 } finally {

@@ -40,6 +40,7 @@ interface AiNoteItem {
 }
 
 export interface PipelineCardOptions {
+  automaticChecks: boolean;
   slug: string;
   run: GateRunRecord | RepoPipelineRun;
   runNumberLabel?: string;
@@ -463,7 +464,7 @@ export function createPipelineCard(opts: PipelineCardOptions): HTMLElement {
           ? `<div class="pipeline-job-panel">
           <div class="job-panel-header">
             <strong>${esc(activeGate.summary)}</strong>
-            <span class="meta" title="${esc(run.id)}">${activeGate.blocking ? 'Обязательная проверка' : 'Рекомендации'} · ${esc(run.id.slice(0, 13))}</span>
+            <span class="meta" title="${esc(run.id)}">${opts.automaticChecks && activeGate.blocking ? 'Обязательная проверка' : 'Рекомендации'} · ${esc(run.id.slice(0, 13))}</span>
           </div>
           <div class="table-wrap">${renderGateJobDetails(slug, mrNumber, run, activeGate, Boolean(opts.onWaive))}</div>
         </div>`

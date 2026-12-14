@@ -249,6 +249,10 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
             get(routes::get_mr_render_plan),
         )
         .route(
+            "/factory/api/v1/repos/{slug}/mrs/{number}/storeys/{storey_id}/svg",
+            get(routes::get_mr_storey_svg),
+        )
+        .route(
             "/factory/api/v1/repos/{slug}/mrs/{number}/status",
             post(routes::set_mr_status),
         )
@@ -399,7 +403,9 @@ mod tests {
 
     #[tokio::test]
     async fn full_demo_autofix_merge_and_exports_e2e() {
-        let state = FactoryState::in_memory().unwrap();
+        let state = FactoryState::in_memory()
+            .unwrap()
+            .with_automatic_checks(true);
         let app = build_factory_router(state.clone(), FactoryServerConfig::default());
 
         // 1. Seed demo
@@ -578,7 +584,9 @@ mod tests {
 
     #[tokio::test]
     async fn three_way_conflict_detection_and_resolution_e2e() {
-        let state = FactoryState::in_memory().unwrap();
+        let state = FactoryState::in_memory()
+            .unwrap()
+            .with_automatic_checks(true);
         let app = build_factory_router(state.clone(), FactoryServerConfig::default());
 
         send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
@@ -728,7 +736,9 @@ mod tests {
 
     #[tokio::test]
     async fn merged_results_pipeline_catches_cross_branch_clash_e2e() {
-        let state = FactoryState::in_memory().unwrap();
+        let state = FactoryState::in_memory()
+            .unwrap()
+            .with_automatic_checks(true);
         let app = build_factory_router(state, FactoryServerConfig::default());
 
         send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
@@ -1229,8 +1239,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_review_previews_then_commits_the_same_draft_without_a_pipeline() {
+        let app = build_factory_router(
+            FactoryState::in_memory().unwrap(),
+            FactoryServerConfig::default(),
+        );
+        send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
+        let repo = "/factory/api/v1/repos/jk-rechnoy";
+        let (_, branch) = send_json(
+            &app,
+            Method::POST,
+            &format!("{repo}/branches"),
+            Some(json!({"name":"manual"})),
+        )
+        .await;
+        let (st, created) = send_json(
+            &app,
+            Method::POST,
+            &format!("{repo}/mrs"),
+            Some(json!({"sourceBranch":"manual","title":"Review from Studio"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert!(created["latestGateRun"].is_null());
+        let mr = format!("{repo}/mrs/{}", created["mr"]["number"]);
+        assert_eq!(created["mergeCheck"]["canMerge"], false);
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("{repo}/branches/intent"),
+            Some(json!({"branch":"manual","commit":false,
+                "intent":{"type":"updateSpace","id":"space:1_living_sw","name":"Черновик"}})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, preview) = send_json(
+            &app,
+            Method::GET,
+            &format!("{mr}?preview=true&compact=true"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(preview["diff"]["summary"]["modified"], 1);
+        assert_eq!(preview["mergeCheck"]["canMerge"], false);
+        let rev = preview["draftRevision"].as_u64().unwrap();
+        let plan = format!("{mr}/render-plan?side=head&binary=true&expectedDraftRevision={rev}");
+        let (st, bytes) = send_raw(&app, &plan).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(bytes.starts_with(b"BMBP"));
+        let save = format!("{repo}/branches/commit");
+        let commit = json!({"branch":"manual","message":"Studio","expectedHeadCommit":branch["headCommit"],
+            "expectedRevision":rev});
+        let (st, saved) = send_json(&app, Method::POST, &save, Some(commit.clone())).await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(
+            send_json(&app, Method::POST, &save, Some(commit)).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(send_raw(&app, &plan).await.0, StatusCode::CONFLICT);
+        let (_, detail) = send_json(&app, Method::GET, &mr, None).await;
+        assert_eq!(detail["mr"]["headCommit"], saved["hash"]);
+        assert_eq!(detail["diff"]["summary"], preview["diff"]["summary"]);
+        assert_eq!(detail["sourceDirty"]["isDirty"], false);
+        assert_eq!(detail["mergeCheck"]["canMerge"], true);
+        let (st, merged) = send_json(&app, Method::POST, &format!("{mr}/merge"), None).await;
+        assert_eq!(st, StatusCode::OK, "{merged}");
+        let (st, runs) = send_json(&app, Method::GET, &format!("{mr}/pipelines"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(runs, json!([]));
+    }
+
+    #[tokio::test]
     async fn pipelines_history_endpoints_e2e() {
-        let state = FactoryState::in_memory().unwrap();
+        let state = FactoryState::in_memory()
+            .unwrap()
+            .with_automatic_checks(true);
         let app = build_factory_router(state, FactoryServerConfig::default());
 
         let (st, _) = send_json(&app, Method::POST, "/factory/api/v1/demo/seed", None).await;
@@ -1659,7 +1743,9 @@ mod tests {
 
     #[tokio::test]
     async fn protected_guard_branch_sync_waivers_and_opening_tasks_e2e() {
-        let state = FactoryState::in_memory().unwrap();
+        let state = FactoryState::in_memory()
+            .unwrap()
+            .with_automatic_checks(true);
         seed_demo_repo(&state, false).unwrap();
         let app = build_factory_router(state.clone(), FactoryServerConfig::default());
 
@@ -1844,7 +1930,9 @@ mod tests {
 
     #[tokio::test]
     async fn project_norms_agree_across_studio_commits_and_ci_and_detect_worsening() {
-        let state = FactoryState::in_memory().unwrap();
+        let state = FactoryState::in_memory()
+            .unwrap()
+            .with_automatic_checks(true);
         seed_demo_repo(&state, false).unwrap();
         let app = build_factory_router(state, FactoryServerConfig::default());
         let root = "/factory/api/v1/repos/jk-rechnoy";
@@ -2030,7 +2118,9 @@ mod tests {
 
     #[tokio::test]
     async fn opening_batch_checks_dirty_stale_and_remaining_slab_clashes() {
-        let state = FactoryState::in_memory().unwrap();
+        let state = FactoryState::in_memory()
+            .unwrap()
+            .with_automatic_checks(true);
         seed_demo_repo(&state, false).unwrap();
         let app = build_factory_router(state.clone(), FactoryServerConfig::default());
         let base = "/factory/api/v1/repos/jk-rechnoy";

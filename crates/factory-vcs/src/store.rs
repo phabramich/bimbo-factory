@@ -841,6 +841,16 @@ impl VcsStore {
                     ));
                 }
             }
+            // Keep open reviews current in the same transaction, even without CI.
+            // A just-merged review keeps its original pair for historical comparison.
+            tx.execute(
+                "UPDATE merge_request SET
+                    head_commit=CASE WHEN source_branch=?1 THEN ?2 ELSE head_commit END,
+                    base_commit=CASE WHEN target_branch=?1 THEN ?2 ELSE base_commit END,
+                    updated_at_ms=?3
+                 WHERE repo_id=?4 AND status='open' AND (source_branch=?1 OR target_branch=?1)",
+                params![branch.name, commit.hash, ts, repo_id],
+            )?;
         }
         tx.execute(
             "UPDATE repo SET updated_at_ms = ?1 WHERE id = ?2",
@@ -1355,8 +1365,8 @@ impl VcsStore {
             ));
         }
         if status == MergeRequestStatus::Open {
-            self.get_branch(repo_id, &source)?;
-            self.get_branch(repo_id, &target)?;
+            let src = self.get_branch(repo_id, &source)?;
+            let tgt = self.get_branch(repo_id, &target)?;
             if self
                 .list_open_mrs_for_branch(repo_id, &source)?
                 .iter()
@@ -1370,6 +1380,7 @@ impl VcsStore {
                     "Уже есть открытый MR из {source} в {target}"
                 )));
             }
+            self.sync_mr_refs(repo_id, mr_id, &tgt.head_commit, &src.head_commit)?;
         }
         let ts = now_ms();
         self.conn.execute(

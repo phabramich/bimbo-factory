@@ -44,7 +44,7 @@ const REPO_SECTIONS = new Set<RepoSection>([
   'standards',
 ]);
 
-const MR_TABS = new Set<MrTab>(['overview', 'pipelines', 'diff', 'openings', 'conflicts', 'artifacts', '3d']);
+const MR_TABS = new Set<MrTab>(['metrics', 'overview', 'pipelines', 'diff', 'openings', 'conflicts', 'artifacts', '3d']);
 
 const context: PageContext = {
   navigate: (hash: string) => {
@@ -140,8 +140,8 @@ async function route(): Promise<void> {
     main.classList.add('container-forge');
     const slug = decodeURIComponent(mrMatch[1]);
     const num = Number(mrMatch[2]);
-    const tabRaw = (mrMatch[3] ?? 'overview') as MrTab;
-    const tab: MrTab = MR_TABS.has(tabRaw) ? tabRaw : 'overview';
+    const tabRaw = (mrMatch[3] ?? '3d') as MrTab;
+    const tab: MrTab = MR_TABS.has(tabRaw) ? tabRaw : '3d';
     const focusTarget = parseFocusTarget(query);
     const cleanup = await renderMrPage(pageRoot, slug, num, ctx, tab, focusTarget, query);
     if (token !== routeToken) {

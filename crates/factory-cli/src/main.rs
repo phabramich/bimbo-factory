@@ -39,6 +39,9 @@ enum Command {
         studio_dir: Option<PathBuf>,
         #[arg(long)]
         seed_demo: bool,
+        /// Run engineering checks automatically and enforce blocking gates at merge.
+        #[arg(long)]
+        automatic_checks: bool,
     },
     /// Seed (or reset) the "jk-rechnoy" demonstration repository
     SeedDemo {
@@ -75,7 +78,7 @@ enum Command {
     },
     /// List merge requests in a repository
     Mrs { slug: String },
-    /// Create a merge request and run CI/AI gates
+    /// Create a merge request
     MrCreate {
         slug: String,
         #[arg(long)]
@@ -238,6 +241,7 @@ fn main() -> ExitCode {
             web_dir,
             studio_dir,
             seed_demo,
+            automatic_checks,
         } => {
             let resolved_web = discover_dir(web_dir, &["web/dist", "./dist"]);
             let resolved_studio = discover_dir(
@@ -250,7 +254,7 @@ fn main() -> ExitCode {
             );
 
             let state = match FactoryState::open(&data_dir) {
-                Ok(s) => s,
+                Ok(s) => s.with_automatic_checks(automatic_checks),
                 Err(err) => {
                     eprintln!("failed to open factory store: {}", err.body.message);
                     return ExitCode::FAILURE;

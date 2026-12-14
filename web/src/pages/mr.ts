@@ -1,3 +1,4 @@
+import { openCommit } from '../components/commit';
 import {
   api,
   studioUrl,
@@ -41,7 +42,7 @@ import type {
 } from '../viewer/diffViewport';
 import type { PageContext } from './repos';
 
-export type MrTab = 'overview' | 'pipelines' | 'diff' | 'openings' | 'conflicts' | 'artifacts' | '3d';
+export type MrTab = 'metrics' | 'overview' | 'pipelines' | 'diff' | 'openings' | 'conflicts' | 'artifacts' | '3d';
 
 export interface MrFocusTarget {
   threadId?: string;
@@ -52,7 +53,7 @@ export interface MrFocusTarget {
 const renderPlanCache = new Map<string, { basePlan: RenderPlan; headPlan: RenderPlan }>();
 
 function planCacheKey(detail: MrDetailResponse, slug: string, mrNumber: number): string {
-  return `${slug}:${mrNumber}:${detail.mr.baseCommit}:${detail.mr.headCommit}:${detail.evaluationMode}`;
+  return `${slug}:${mrNumber}:${detail.mr.baseCommit}:${detail.mr.headCommit}:${detail.evaluationMode}:${detail.draftRevision ?? 'saved'}`;
 }
 
 function invalidatePlanCache(slug: string, mrNumber: number): void {
@@ -115,7 +116,8 @@ const modeNames: Record<string, string> = {
 };
 
 const TAB_LABELS: Record<MrTab, string> = {
-  overview: 'Обзор',
+  overview: 'Обсуждение',
+  metrics: 'Показатели',
   pipelines: 'Пайплайны',
   diff: 'Изменения',
   openings: 'Отверстия',
@@ -129,7 +131,7 @@ export async function renderMrPage(
   slug: string,
   mrNumber: number,
   ctx: PageContext,
-  initialTab: MrTab = 'overview',
+  initialTab: MrTab = '3d',
   initialFocusTarget?: MrFocusTarget,
   query?: URLSearchParams,
 ): Promise<() => void> {
@@ -151,7 +153,9 @@ export async function renderMrPage(
     let repoDetail: RepoDetailResponse;
     let detail: MrDetailResponse;
     try {
-      [repoDetail, detail] = await Promise.all([api.getRepo(slug), api.getMr(slug, mrNumber)]);
+      const preview = ['3d', 'metrics', 'diff', 'overview'].includes(tab);
+      const compact = !target?.threadId && !['overview', 'artifacts'].includes(tab);
+      [repoDetail, detail] = await Promise.all([api.getRepo(slug), api.getMr(slug, mrNumber, preview, compact)]);
     } catch (err) {
       if (disposed) return;
       root.innerHTML = `<div class="card">Ошибка загрузки MR: ${esc(String(err))}</div>`;
@@ -170,10 +174,10 @@ export async function renderMrPage(
 
   // Persistent 3D state while staying inside 3D tab
   let sidebar3dTab: 'threads' | 'diff' | 'conflicts' =
-    detail.mergeCheck.conflicts.length > 0 && !target?.threadId ? 'conflicts' : 'threads';
+    target?.threadId ? 'threads' : 'diff';
   let viewMode: DiffViewMode = 'diff';
   let showGhost = true;
-  let showContext = true;
+  let showContext = Boolean(target?.threadId);
   let showPins = true;
   let selectedThreadId: string | null = target?.threadId ?? null;
   let placePinActive = false;
@@ -186,12 +190,18 @@ export async function renderMrPage(
     { label: `!${mrNumber} (${TAB_LABELS[currentTab]})` },
   ]);
 
-  const { mainEl } = renderRepoShell(root, {
+  const { mainEl, modalEl } = renderRepoShell(root, {
     detail: repoDetail,
     activeSection: 'mrs',
     ctx,
   });
 
+  const draft = detail.draftRevision !== undefined;
+  const dirty = detail.sourceDirty.isDirty;
+  const changes = detail.diff.summary;
+  const empty = !changes.added && !changes.modified && !changes.deleted;
+  const runIsCurrent = !dirty && detail.latestGateRun?.headCommit === detail.mr.headCommit &&
+    detail.latestGateRun.baseCommit === detail.mr.baseCommit;
   const openFixesCount = detail.threads.filter(
     (t) => t.status === 'open' && Boolean(t.suggestedIntent),
   ).length;
@@ -206,7 +216,7 @@ export async function renderMrPage(
   const readyToSubmit = () =>
     detail.mergeCheck.canMerge ||
     (hasConflicts && detail.mr.status === 'open' && !blockingHumanThread &&
-      !detail.targetDirty.isDirty &&
+      !dirty && !detail.targetDirty.isDirty &&
       detail.mergeCheck.conflicts.every((c) => conflictChoices[c.entityId] !== undefined));
 
   const updateMergeButtonState = () => {
@@ -220,96 +230,73 @@ export async function renderMrPage(
       <div class="actions-row">
         <h1 class="page-title"><span class="mono">!${detail.mr.number}</span> ${esc(detail.mr.title)}</h1>
         <button id="mr-tools" class="btn btn-sm" aria-controls="mr-actions" aria-expanded="false">Действия</button>
-        <span class="badge ${isMerged || isClosed ? 'badge-muted' : detail.mergeCheck.canMerge ? 'badge-pass' : 'badge-fail'}">
-          ${isMerged ? 'Слит' : isClosed ? 'Закрыт' : detail.mergeCheck.canMerge ? 'Можно слить' : 'Слияние заблокировано'}
+        <span class="badge ${dirty ? 'badge-warn' : detail.mergeCheck.canMerge ? 'badge-pass' : 'badge-muted'}">
+          ${isMerged ? 'Слит' : isClosed ? 'Закрыт' : dirty ? 'Черновик Studio' : empty && !hasConflicts ? 'Нет изменений' : detail.mergeCheck.canMerge ? 'Можно слить' : 'Требует решения'}
         </span>
-      </div>
-      <div class="meta">${esc(detail.mr.author)} ·
-        <span class="mono">${esc(detail.mr.sourceBranch)} (${esc(detail.mr.headCommit.slice(0,8))})
-          → ${esc(detail.mr.targetBranch)} (${esc(detail.mr.baseCommit.slice(0,8))})</span>
-        · ${esc(modeNames[detail.evaluationMode] ?? detail.evaluationMode)}
+        <span class="meta"><span class="mono">${esc(detail.mr.sourceBranch)} → ${esc(detail.mr.targetBranch)}</span></span>
       </div>
       <div class="actions-row mr-actions" id="mr-actions">
-        <button class="btn" id="compare-plans">Сравнить планы MR</button>
-        ${detail.sourceWorkspaceDocId ? `<a class="btn" href="${studioUrl(detail.sourceWorkspaceDocId, { repo: slug, branch: detail.mr.sourceBranch, mr: mrNumber })}" target="_blank" rel="noreferrer">Править в Studio ↗</a>` : ''}
-        <button class="btn" id="btn-recheck">Повторить проверку</button>
-        ${detail.mr.status === 'open' && openFixesCount > 0
+        <button class="btn btn-sm" id="compare-plans">Сравнить планы MR</button>
+        ${detail.sourceWorkspaceDocId ? `<a class="btn btn-sm" href="${studioUrl(detail.sourceWorkspaceDocId, { repo: slug, branch: detail.mr.sourceBranch, mr: mrNumber })}" target="_blank" rel="noreferrer">В Studio ↗</a>` : ''}
+        <button class="btn btn-sm" id="refresh-review">Обновить</button>
+        ${currentTab === 'pipelines' && !dirty && !isClosed && !isMerged ? '<button class="btn" id="btn-recheck">Запустить проверки</button>' : ''}
+        ${currentTab === 'overview' && runIsCurrent && detail.mr.status === 'open' && openFixesCount > 0
             ? `<button class="btn" id="btn-apply-all">Применить исправления (${openFixesCount})</button>` : ''}
-        ${!isMerged ? `<button class="btn quiet" id="btn-toggle-status">${isClosed ? 'Переоткрыть MR' : 'Закрыть MR'}</button>` : ''}
-        ${detail.mr.status === 'open'
+        ${!isMerged && (currentTab === 'overview' || isClosed) ? `<button class="btn quiet" id="btn-toggle-status">${isClosed ? 'Переоткрыть MR' : 'Закрыть MR'}</button>` : ''}
+        ${detail.mr.status === 'open' && !dirty && (!empty || hasConflicts)
             ? `<button class="btn btn-primary" id="btn-merge" ${readyToSubmit() ? '' : 'disabled'} title="${esc(detail.mergeCheck.blockedReasons.join(' | '))}">
-                 ${hasConflicts ? 'Проверить и слить' : 'Слить'} в ${esc(detail.mr.targetBranch)}
+                 Слить в ${esc(detail.mr.targetBranch)}
                </button>` : ''}
       </div>
     </div>
-
-    ${
-      !isMerged && detail.sourceDirty.isDirty
-        ? `<div class="card" style="padding:10px 14px;margin-bottom:10px;background:var(--amber-bg);border-color:#fde68a;color:#92400e;font-size:13px;">
-             <b>В 3D Studio есть незакоммиченные правки ветки ${esc(detail.mr.sourceBranch)}:</b>
-             +${detail.sourceDirty.added} ~${detail.sourceDirty.modified} -${detail.sourceDirty.deleted} (rev ${detail.sourceDirty.liveRevision}).
-             <a href="#/repos/${encSlug}/branches" style="font-weight:700;margin-left:6px;">Закоммитить на странице веток →</a>
-           </div>`
-        : ''
-    }
-
-    ${
-      detail.targetDirty.isDirty
-        ? `<div class="card" style="margin-bottom:10px;background:var(--amber-bg);">
-             Черновик в <b>${esc(detail.mr.targetBranch)}</b> · +${detail.targetDirty.added} ~${detail.targetDirty.modified} −${detail.targetDirty.deleted}.
-             <a href="#/repos/${encSlug}/branches">Скопируйте изменения в новую ветку</a> перед сбросом и слиянием.
-           </div>`
-        : ''
-    }
-    ${
-      detail.mr.status === 'open' && detail.mergeCheck.blockedReasons.length > 0
-        ? `<div class="blocked">${detail.mergeCheck.blockedReasons.map(r=>esc(r.replace(/^3D BVH Delta Clashes: /,'').replace(/^Корпоративные стандарты: Блокеров: /,'По стандартам блокеров '))).join(' · ')}</div>`
-        : ''
-    }
-
+    ${dirty ? `<div class="draft-bar">
+        <span>${draft ? 'Показаны правки Studio' : 'Этот раздел использует коммиты. В Studio есть правки'} · рев. ${detail.sourceDirty.liveRevision}
+        · +${detail.sourceDirty.added} ~${detail.sourceDirty.modified} −${detail.sourceDirty.deleted}</span>
+        ${draft ? '<button class="btn btn-sm btn-primary" id="commit-draft">Закоммитить</button>'
+          : `<a href="${mrHrefBase}/3d">Посмотреть черновик в 3D</a>`}
+      </div>` : ''}
+    ${detail.targetDirty.isDirty ? `<p class="blocked">В целевой ветке есть черновик. <a href="#/repos/${encSlug}/branches">Открыть ветки</a></p>` : ''}
+    ${detail.mr.status === 'open' && !dirty && !detail.targetDirty.isDirty && (!empty || hasConflicts) && detail.mergeCheck.blockedReasons.length
+      ? `<div class="blocked">${detail.mergeCheck.blockedReasons.map(esc).join(' · ')}</div>` : ''}
     <nav class="tabs mr-tabs" aria-label="Запрос на слияние">
-      <a class="tab-btn ${currentTab === 'overview' ? 'active' : ''}" href="${mrHrefBase}">
-        Обсуждение (${detail.threads.length})
-      </a>
-      <a class="tab-btn ${currentTab === 'pipelines' ? 'active' : ''}" href="${mrHrefBase}/pipelines">
-        Пайплайны
-      </a>
-      <a class="tab-btn ${currentTab === 'diff' ? 'active' : ''}" href="${mrHrefBase}/diff">
-        Изменения (+${detail.diff.summary.added} ~${detail.diff.summary.modified} -${detail.diff.summary.deleted})
-      </a>
-      <a class="tab-btn ${currentTab === 'openings' ? 'active' : ''}" href="${mrHrefBase}/openings">
-        Отверстия
-      </a>
-      ${
-        hasConflicts
-          ? `<a class="tab-btn ${currentTab === 'conflicts' ? 'active' : ''}" href="${mrHrefBase}/conflicts" style="color:var(--red);">
-               Конфликты (${detail.mergeCheck.conflicts.length})
-             </a>`
-          : ''
-      }
-      <a class="tab-btn ${currentTab === 'artifacts' ? 'active' : ''}" href="${mrHrefBase}/artifacts">
-        Артефакты
-      </a>
-      <a class="tab-btn tab-3d ${currentTab === '3d' ? 'active' : ''}" href="${mrHrefBase}/3d">
-        3D-ревью
-      </a>
+      <a class="tab-btn ${currentTab === '3d' ? 'active' : ''}" href="${mrHrefBase}/3d">Изменения в 3D</a>
+      <a class="tab-btn ${currentTab === 'metrics' ? 'active' : ''}" href="${mrHrefBase}/metrics">Показатели</a>
+      <a class="tab-btn ${currentTab === 'overview' ? 'active' : ''}" href="${mrHrefBase}/overview">Обсуждение</a>
+      ${hasConflicts ? `<a class="tab-btn ${currentTab === 'conflicts' ? 'active' : ''}" href="${mrHrefBase}/conflicts">Конфликты (${detail.mergeCheck.conflicts.length})</a>` : ''}
+      <a class="tab-btn ${currentTab === 'pipelines' ? 'active' : ''}" href="${mrHrefBase}/pipelines">Проверки</a>
+      <details class="review-more"><summary class="tab-btn">${['diff','openings','artifacts'].includes(currentTab) ? TAB_LABELS[currentTab] : 'Ещё'}</summary>
+        <div><a href="${mrHrefBase}/diff">Список изменений</a>
+        <a href="${mrHrefBase}/openings">Отверстия</a>
+        <a href="${mrHrefBase}/artifacts">Артефакты</a></div>
+      </details>
     </nav>
-
     <div id="mr-tab-body"></div>
   `;
   mainEl.querySelector('.mr-tabs .active')?.setAttribute('aria-current', 'page');
-
   const tools = mainEl.querySelector<HTMLButtonElement>('#mr-tools')!;
   tools.onclick = () => tools.setAttribute('aria-expanded', String(tools.getAttribute('aria-expanded') !== 'true'));
+  mainEl.querySelector('#commit-draft')?.addEventListener('click', () => {
+    openCommit(modalEl, slug, { name: detail.mr.sourceBranch, headCommit: detail.mr.headCommit, dirty: detail.sourceDirty },
+      ctx, async () => { invalidatePlanCache(slug, mrNumber); await renderInner(currentTab); });
+  });
+  mainEl.querySelector('#refresh-review')?.addEventListener('click', () => {
+    invalidatePlanCache(slug, mrNumber);
+    void renderInner(currentTab);
+  });
 
   // Wire top MR action buttons
-  mainEl.querySelector('#btn-recheck')?.addEventListener('click', async () => {
+  mainEl.querySelector('#btn-recheck')?.addEventListener('click', async event => {
+    const button = event.currentTarget as HTMLButtonElement;
+    button.disabled = true;
+    button.textContent = 'Проверяем…';
     try {
       invalidatePlanCache(slug, mrNumber);
       await api.checkMr(slug, mrNumber);
       ctx.toast('Проверки завершены');
       await renderInner(currentTab);
     } catch (err) {
+      button.disabled = false;
+      button.textContent = 'Запустить проверки';
       ctx.toast(String(err), true);
     }
   });
@@ -330,7 +317,7 @@ export async function renderMrPage(
     try {
       invalidatePlanCache(slug, mrNumber);
       await api.applyAllFixes(slug, mrNumber);
-      ctx.toast('Исправления применены. Ветка проверена заново.');
+      ctx.toast('Исправления применены.');
       await renderInner(currentTab);
     } catch (err) {
       ctx.toast(String(err), true);
@@ -358,9 +345,9 @@ export async function renderMrPage(
   comparison.onclick=async()=>{
     const {openDesign}=await import('../../../vendor/bimbo-core/clients/viewer/src/design');
     if(!comparison.isConnected) return;
-    openDesign({title:'MR !'+mrNumber+' · '+detail.mr.targetBranch+' → '+(detail.evaluationMode==='mergedResult'?'результат слияния':detail.evaluationMode),
+    openDesign({title:'MR !'+mrNumber+' · '+detail.mr.targetBranch+' → '+(draft ? 'черновик ' + detail.mr.sourceBranch : modeNames[detail.evaluationMode] ?? detail.evaluationMode),
       request:query=>api.design(slug,query,{mr:mrNumber,expectedBaseCommit:detail.mr.baseCommit,
-        expectedHeadCommit:detail.mr.headCommit,expectedMode:detail.evaluationMode})});
+        expectedHeadCommit:detail.mr.headCommit,expectedDraftRevision:detail.draftRevision,expectedMode:detail.evaluationMode})});
   };
 
 
@@ -407,7 +394,7 @@ export async function renderMrPage(
           )
           .join('')}
         ${
-          t.status === 'open' && t.suggestedIntent && detail.mr.status === 'open'
+          runIsCurrent && t.status === 'open' && t.suggestedIntent && detail.mr.status === 'open'
             ? `<div style="margin-top:8px;">
                  <button class="btn btn-sm btn-amber" data-fix-thread="${esc(t.id)}">
                    ${esc(t.suggestedFixLabel || 'Применить исправление')}
@@ -446,7 +433,7 @@ export async function renderMrPage(
         try {
           invalidatePlanCache(slug, mrNumber);
           await api.applyThreadFix(slug, mrNumber, tid);
-          ctx.toast('Исправление применено. Проверки завершены.');
+          ctx.toast('Исправление применено.');
           await renderInner(currentTab);
         } catch (err) {
           ctx.toast(String(err), true);
@@ -472,9 +459,7 @@ export async function renderMrPage(
     });
   };
 
-  // ================= TAB 1: OVERVIEW (NON-3D DEFAULT) =================
-  if (currentTab === 'overview') {
-    let threadFilter: 'all' | 'open' | 'blocker' | 'bots' | 'human' = 'all';
+  if (currentTab === 'metrics') {
     const funcRows = Object.entries(tep.areaByFunction ?? {});
     const indicators: [string, MetricDelta, string, number][] = [
       ['Поэтажная (GFA)', tep.grossFloorAreaM2, 'м²', 1],
@@ -485,55 +470,13 @@ export async function renderMrPage(
       ['Инженерные сети', tep.mepTotalLengthM, 'м', 1],
     ];
     const coverage = tep.areaCoverage;
-    const run = detail.latestGateRun;
-    const description = detail.mr.description.trim();
-    const counts = (accept: (t: ReviewThreadRecord) => boolean) => detail.threads.filter(accept).length;
-    const blocker = (t: ReviewThreadRecord) => t.status === 'open' && t.severity === 'blocker';
-
-    bodyEl.innerHTML = `
-      <div class="work-split review">
-        <section>
-          ${description ? `<div class="mr-description">${esc(description)}</div>` : ''}
-          ${roomReview(detail.roomChanges,slug,mrNumber)}
-          <div class="section-title">
-            <h2>Замечания</h2>
-            <button id="new-note" class="btn btn-sm" aria-controls="note-form" aria-expanded="false">Добавить замечание</button>
-          </div>
-          <div id="note-form" hidden>
-          <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:8px;">
-            <input class="input" id="ov-nt-title" placeholder="Тема замечания" />
-            <select class="select" id="ov-nt-sev" style="width:140px;">
-              <option value="info">К сведению</option>
-              <option value="suggestion">Предложение</option>
-              <option value="warning">Предупреждение</option>
-              <option value="blocker">Блокирует</option>
-            </select>
-          </div>
-          <textarea class="textarea" id="ov-nt-body" placeholder="Опишите замечание (для привязки к модели откройте вкладку «3D-ревью»)" style="min-height:58px;margin-bottom:8px;"></textarea>
-          <div class="actions-row" style="justify-content:flex-end;">
-            <button class="btn btn-sm btn-primary" id="ov-nt-submit">Добавить замечание</button>
-          </div>
-        </div>
-          <div class="actions-row filters">
-            <button class="filter-chip active" data-tf="all">Все (${detail.threads.length})</button>
-            <button class="filter-chip" data-tf="open">Открытые (${counts(t=>t.status==='open')})</button>
-            <button class="filter-chip" data-tf="blocker">Блокируют (${counts(blocker)})</button>
-            <button class="filter-chip" data-tf="bots">Автопроверки (${counts(t=>t.source!=='human')})</button>
-            <button class="filter-chip" data-tf="human">Рецензенты (${counts(t=>t.source==='human')})</button>
-          </div>
-          <div id="ov-threads-list"></div>
-        </section>
-
-        <aside class="properties">
-          <div class="section-title"><h2>Проверки</h2><a href="${mrHrefBase}/pipelines">История</a></div>
-          ${run ? gates.map(g=>`<a class="stage-link" title="${esc(g.summary)}"
-            href="${mrHrefBase}/pipelines?run=${encodeURIComponent(run.id)}&amp;stage=${encodeURIComponent(g.id)}">
-            ${esc(shortGateName(g.id,g.name))} ${gateStatusBadge(g.status)}</a>`).join(''):'<p class="meta">Нет запусков</p>'}
+    bodyEl.innerHTML = `<section class="mr-metrics">
           <h2>Показатели модели</h2>
+          <p class="meta">${esc(detail.evaluationMode === 'conflictFallback' ? 'Общий предок' : detail.mr.targetBranch)} → ${esc(draft ? 'Черновик ' + detail.mr.sourceBranch : modeNames[detail.evaluationMode])}</p>
           <table class="table balance">
-            <thead><tr><th>Показатель</th><th>Стало</th><th>Изменение</th></tr></thead>
+            <thead><tr><th>Показатель</th><th>Было</th><th>Стало</th><th>Изменение</th></tr></thead>
             <tbody>${indicators.map(([label, m, unit, digits]) => `<tr>
-              <td>${label}</td><td>${m.head.toFixed(digits)} ${unit}</td>
+              <td>${label}</td><td>${m.base.toFixed(digits)} ${unit}</td><td>${m.head.toFixed(digits)} ${unit}</td>
               <td title="Было ${m.base.toFixed(digits)} ${unit}">${fmtDelta(m.delta,digits)}</td>
             </tr>`).join('')}</tbody>
           </table>
@@ -555,10 +498,109 @@ export async function renderMrPage(
               Конфликтующие зоны ${coverage.conflictingM2.head.toFixed(1)} м².</p>
             <p class="meta">Зона имеет приоритет над назначением комнаты. K1 отражает долю жилого использования в GFA. Для нормативных и продаваемых площадей нужна методика проекта.</p>
           </details>` : ''}
+          ${roomReview(detail.roomChanges,slug,mrNumber)}
+          <details class="report-details"><summary>Количество элементов по типам</summary>
+          <table class="table balance"><thead><tr><th>Тип</th><th>Было</th><th>Стало</th><th>Δ</th></tr></thead>
+          <tbody>${Object.entries(tep.entityCountsByType).map(([name,v]) =>
+            `<tr><td>${esc(name)}</td><td>${v.base}</td><td>${v.head}</td><td>${fmtDelta(v.delta,0)}</td></tr>`).join('')}</tbody></table></details>
           <details class="report-details" id="mr-drafting-preview">
             <summary>Чертёжный вид этажа</summary>
             <div id="mr-drafting-body" class="floor-preview">Нажмите для загрузки чертежа…</div>
           </details>
+        </section>`;
+    const draftingDetails = bodyEl.querySelector<HTMLDetailsElement>('#mr-drafting-preview');
+    let draftingLoaded = false;
+    draftingDetails?.addEventListener('toggle', async () => {
+      if (!draftingDetails.open || draftingLoaded) return;
+      draftingLoaded = true;
+      const box = bodyEl.querySelector<HTMLElement>('#mr-drafting-body')!;
+      try {
+        const res = (await api.design(
+          slug,
+          { action: 'levels' },
+          {
+            mr: mrNumber,
+            expectedBaseCommit: detail.mr.baseCommit,
+            expectedHeadCommit: detail.mr.headCommit,
+            expectedMode: detail.evaluationMode,
+            expectedDraftRevision: detail.draftRevision,
+          },
+        )) as { head: Array<{ id: string; name: string; z: number }> };
+        if (!box.isConnected) return;
+        const levels = res?.head ?? [];
+        if (!levels.length) {
+          box.textContent = 'Этажи не найдены.';
+          return;
+        }
+        const sel = document.createElement('select');
+        sel.className = 'select';
+        for (const l of levels) sel.add(new Option(`${l.name} (${l.z.toFixed(2)} м)`, l.id));
+        const imgWrap = document.createElement('div');
+        imgWrap.style.marginTop = '8px';
+        const params = new URLSearchParams({ style: 'drafting', expectedBaseCommit: detail.mr.baseCommit,
+          expectedHeadCommit: detail.mr.headCommit, expectedMode: detail.evaluationMode });
+        if (draft) params.set('expectedDraftRevision', String(detail.draftRevision));
+        const draw = () => {
+          const url = `/factory/api/v1/repos/${encSlug}/mrs/${mrNumber}/storeys/${encodeURIComponent(sel.value)}/svg?${params}`;
+          imgWrap.innerHTML = `<a href="${url}" target="_blank" rel="noreferrer"><img src="${url}" alt="Чертёж ${esc(sel.selectedOptions[0]?.text ?? '')}" style="width:100%;" /></a>`;
+          imgWrap.querySelector('img')!.onerror = () => { imgWrap.textContent = 'План недоступен. Обновите сравнение.'; };
+        };
+        sel.onchange = draw;
+        box.replaceChildren(sel, imgWrap);
+        draw();
+      } catch (err) {
+        box.textContent = `Ошибка загрузки чертежа: ${String(err)}`;
+      }
+    });
+
+    return;
+  }
+  if (currentTab === 'overview') {
+    let threadFilter: 'all' | 'open' | 'blocker' | 'bots' | 'human' = 'human';
+    const run = detail.latestGateRun;
+    const description = detail.mr.description.trim();
+    const counts = (accept: (t: ReviewThreadRecord) => boolean) => detail.threads.filter(accept).length;
+    const blocker = (t: ReviewThreadRecord) => t.status === 'open' && t.severity === 'blocker';
+
+    bodyEl.innerHTML = `
+      <div class="work-split review">
+        <section>
+          ${description ? `<div class="mr-description">${esc(description)}</div>` : ''}
+          <div class="section-title">
+            <h2>Замечания</h2>
+            <button id="new-note" class="btn btn-sm" aria-controls="note-form" aria-expanded="false">Добавить замечание</button>
+          </div>
+          <div id="note-form" hidden>
+          <div style="display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:8px;">
+            <input class="input" id="ov-nt-title" placeholder="Тема замечания" />
+            <select class="select" id="ov-nt-sev" style="width:140px;">
+              <option value="info">К сведению</option>
+              <option value="suggestion">Предложение</option>
+              <option value="warning">Предупреждение</option>
+              <option value="blocker">Блокирует</option>
+            </select>
+          </div>
+          <textarea class="textarea" id="ov-nt-body" placeholder="Опишите замечание (для привязки к модели откройте вкладку «3D-ревью»)" style="min-height:58px;margin-bottom:8px;"></textarea>
+          <div class="actions-row" style="justify-content:flex-end;">
+            <button class="btn btn-sm btn-primary" id="ov-nt-submit">Добавить замечание</button>
+          </div>
+        </div>
+          <div class="actions-row filters">
+            <button class="filter-chip" data-tf="all">Все (${detail.threads.length})</button>
+            <button class="filter-chip" data-tf="open">Открытые (${counts(t=>t.status==='open')})</button>
+            <button class="filter-chip" data-tf="blocker">Критичные (${counts(blocker)})</button>
+            <button class="filter-chip" data-tf="bots">Автопроверки (${counts(t=>t.source!=='human')})</button>
+            <button class="filter-chip active" data-tf="human">Рецензенты (${counts(t=>t.source==='human')})</button>
+          </div>
+          <div id="ov-threads-list"></div>
+        </section>
+
+        <aside class="properties">
+          <div class="section-title"><h2>Проверки</h2><a href="${mrHrefBase}/pipelines">История</a></div>
+          ${run && !runIsCurrent ? '<p class="meta">Результаты относятся к предыдущей версии.</p>' : ''}
+          ${run ? gates.map(g=>`<a class="stage-link" title="${esc(g.summary)}"
+            href="${mrHrefBase}/pipelines?run=${encodeURIComponent(run.id)}&amp;stage=${encodeURIComponent(g.id)}">
+            ${esc(shortGateName(g.id,g.name))} ${gateStatusBadge(g.status)}</a>`).join(''):'<p class="meta">Нет запусков</p>'}
         </aside>
       </div>
     `;
@@ -622,47 +664,6 @@ export async function renderMrPage(
       }
     });
 
-    const draftingDetails = bodyEl.querySelector<HTMLDetailsElement>('#mr-drafting-preview');
-    let draftingLoaded = false;
-    draftingDetails?.addEventListener('toggle', async () => {
-      if (!draftingDetails.open || draftingLoaded) return;
-      draftingLoaded = true;
-      const box = bodyEl.querySelector<HTMLElement>('#mr-drafting-body')!;
-      try {
-        const res = (await api.design(
-          slug,
-          { action: 'levels' },
-          {
-            mr: mrNumber,
-            expectedBaseCommit: detail.mr.baseCommit,
-            expectedHeadCommit: detail.mr.headCommit,
-            expectedMode: detail.evaluationMode,
-          },
-        )) as { head: Array<{ id: string; name: string; z: number }> };
-        if (!box.isConnected) return;
-        const levels = res?.head ?? [];
-        if (!levels.length) {
-          box.textContent = 'Этажи не найдены.';
-          return;
-        }
-        const sel = document.createElement('select');
-        sel.className = 'select';
-        for (const l of levels) sel.add(new Option(`${l.name} (${l.z.toFixed(2)} м)`, l.id));
-        const imgWrap = document.createElement('div');
-        imgWrap.style.marginTop = '8px';
-        const refCommit = detail.mr.mergeCommit ?? detail.mr.headCommit;
-        const draw = () => {
-          const url = `/factory/api/v1/repos/${encSlug}/commits/${encodeURIComponent(refCommit)}/storeys/${encodeURIComponent(sel.value)}/svg?style=drafting`;
-          imgWrap.innerHTML = `<a href="${url}" target="_blank" rel="noreferrer"><img src="${url}" alt="Чертёж ${esc(sel.selectedOptions[0]?.text ?? '')}" style="width:100%;" /></a>`;
-        };
-        sel.onchange = draw;
-        box.replaceChildren(sel, imgWrap);
-        draw();
-      } catch (err) {
-        box.textContent = `Ошибка загрузки чертежа: ${String(err)}`;
-      }
-    });
-
     drawOverviewThreads();
     return;
   }
@@ -680,12 +681,15 @@ export async function renderMrPage(
     }
     if (disposed) return;
 
+    const note = repoDetail.automaticChecks ? '' : '<p class="meta">Проверки запускаются вручную по коммитам. Результаты не блокируют слияние.</p>';
     if (runs.length === 0) {
-      bodyEl.innerHTML = `<div class="card">Запусков пайплайна для этого MR ещё нет.</div>`;
+      bodyEl.innerHTML = note + `<p>Проверок пока нет.</p>`;
       return;
     }
 
-    bodyEl.innerHTML = `<div id="mr-pipelines-wrap" style="display:flex;flex-direction:column;gap:12px;"></div>`;
+    const previous = dirty || runs[0].headCommit !== detail.mr.headCommit || runs[0].baseCommit !== detail.mr.baseCommit;
+    const warning = previous ? '<p class="blocked">Последняя проверка относится к другой версии модели.</p>' : '';
+    bodyEl.innerHTML = note + warning + `<div id="mr-pipelines-wrap" style="display:flex;flex-direction:column;gap:12px;"></div>`;
     const wrap = bodyEl.querySelector<HTMLElement>('#mr-pipelines-wrap')!;
 
     const selectedRun = query?.get('run');
@@ -694,6 +698,7 @@ export async function renderMrPage(
     }
     runs.forEach((run, idx) => {
       const card = createPipelineCard({
+        automaticChecks: repoDetail.automaticChecks,
         slug,
         run,
         runNumberLabel: `Запуск #${runs.length - idx}${idx === 0 ? ' (последний)' : ''}`,
@@ -704,7 +709,7 @@ export async function renderMrPage(
         targetBranch: detail.mr.targetBranch,
         defaultExpanded: selectedRun ? selectedRun === run.id : idx === 0,
         initialGateId: selectedRun === run.id ? query?.get('stage') ?? undefined : undefined,
-        canRerun: detail.mr.status === 'open' && idx === 0,
+        canRerun: false,
         onRerun: async () => {
           invalidatePlanCache(slug, mrNumber);
           await api.checkMr(slug, mrNumber);
@@ -1130,10 +1135,16 @@ export async function renderMrPage(
   }
 
   // ================= TAB 6: LAZY 3D REVIEW =================
-  bodyEl.innerHTML = `<div class="card">Загрузка 3D-геометрии Base &amp; Head…</div>`;
+  if (empty && !target && !hasConflicts) {
+    bodyEl.innerHTML = `<section class="review-empty"><h2>Изменений нет</h2>
+      <p>${detail.mr.baseCommit === detail.mr.headCommit ? 'Обе ветки указывают на один коммит.' : 'Сравниваемые модели совпадают.'}</p>
+      ${detail.sourceWorkspaceDocId ? '<p>Внесите правки в Studio и нажмите «Обновить».</p>' : ''}</section>`;
+    return;
+  }
+  bodyEl.innerHTML = `<div class="card">Загружаем геометрию обеих версий…</div>`;
 
   const cacheKey = planCacheKey(detail, slug, mrNumber);
-  let plans = renderPlanCache.get(cacheKey);
+  let plans = draft ? undefined : renderPlanCache.get(cacheKey);
   if (!plans) {
     try {
       const [basePlan, headPlan] = await Promise.all([
@@ -1143,7 +1154,7 @@ export async function renderMrPage(
       plans = { basePlan, headPlan };
       if (disposed || !bodyEl.isConnected) return;
       renderPlanCache.clear();
-      renderPlanCache.set(cacheKey, plans);
+      if (!draft) renderPlanCache.set(cacheKey, plans);
     } catch (err) {
       if (disposed) return;
       bodyEl.innerHTML = `<div class="card">Ошибка загрузки 3D RenderPlan: ${esc(String(err))}</div>`;
@@ -1157,11 +1168,13 @@ export async function renderMrPage(
       <div class="viewport-panel">
         <div class="viewport-toolbar">
           <div class="actions-row" style="gap:4px;">
-            <button class="btn btn-sm ${(viewMode as DiffViewMode) === 'diff' ? 'btn-primary' : ''}" data-vmode="diff">3D Diff</button>
+            <button class="btn btn-sm ${(viewMode as DiffViewMode) === 'diff' ? 'btn-primary' : ''}" data-vmode="diff">Изменения</button>
             <button class="btn btn-sm ${(viewMode as DiffViewMode) === 'head' ? 'btn-primary' : ''}" data-vmode="head">Стало</button>
             <button class="btn btn-sm ${(viewMode as DiffViewMode) === 'base' ? 'btn-primary' : ''}" data-vmode="base">Было</button>
           </div>
           <div class="actions-row" style="gap:10px;font-size:12px;">
+            <button class="btn btn-sm" id="btn-changes">К изменениям</button>
+            <button class="btn btn-sm" id="btn-fit">Весь объект</button>
             <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
               <input type="checkbox" id="chk-ghost" ${showGhost ? 'checked' : ''} /> Призрак «было»
             </label>
@@ -1172,6 +1185,7 @@ export async function renderMrPage(
               <input type="checkbox" id="chk-pins" ${showPins ? 'checked' : ''} /> Метки
             </label>
           </div>
+          <details class="view-tools"><summary class="btn btn-sm">Фильтры и разрез</summary>
           <div class="actions-row" style="gap:6px;font-size:12px;">
             <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" data-disc="arch" checked /> АР</label>
             <label style="display:flex;align-items:center;gap:3px;cursor:pointer;"><input type="checkbox" data-disc="struct" checked /> КР</label>
@@ -1189,13 +1203,14 @@ export async function renderMrPage(
             </select>
             <input type="range" id="clip-slider" min="0" max="15" step="0.1" value="8" style="width:90px;" disabled />
             <span id="clip-val" class="mono" style="min-width:40px;">выкл</span>
-            <button class="btn btn-sm" id="btn-fit">Весь объект</button>
+          </div></details><div class="actions-row">
             <button class="btn btn-sm" id="btn-measure">Линейка</button>
             <button class="btn btn-sm ${placePinActive ? 'btn-primary' : ''}" id="btn-place-pin">
               ${placePinActive ? 'Укажите точку…' : 'Поставить метку'}
             </button>
           </div>
         </div>
+        <div class="meta" id="vp-empty" hidden>У этих изменений нет отдельной 3D-геометрии. Показана вся модель.</div>
         <div class="viewport-stage" id="vp-stage">
           <div class="pin-layer" id="vp-pins"></div>
         </div>
@@ -1211,12 +1226,8 @@ export async function renderMrPage(
 
       <div class="sidebar-panel">
         <div class="tabs" style="margin:0;padding:0 12px;background:var(--surface-muted);">
-          <button class="tab-btn" data-stab="threads">
-            Замечания (${detail.threads.length})
-          </button>
-          <button class="tab-btn" data-stab="diff">
-            Изменения (+${detail.diff.summary.added} ~${detail.diff.summary.modified} -${detail.diff.summary.deleted})
-          </button>
+          <button class="tab-btn" data-stab="diff">Изменения</button>
+          <button class="tab-btn" data-stab="threads">Замечания (${detail.threads.length})</button>
           ${
             hasConflicts
               ? `<button class="tab-btn" data-stab="conflicts" style="color:var(--red);">
@@ -1234,9 +1245,21 @@ export async function renderMrPage(
   const pinLayer = bodyEl.querySelector<HTMLElement>('#vp-pins')!;
   const { DiffViewport } = await import('../viewer/diffViewport');
   if (disposed || !stage.isConnected) return;
-  const vp = new DiffViewport(stage, pinLayer, bodyEl.querySelector<HTMLElement>('[data-assets]')!);
-  viewport = vp;
-  vp.setSceneData(plans.basePlan, plans.headPlan, detail.diff);
+  let vp: DiffViewport;
+  try {
+    vp = new DiffViewport(stage, pinLayer, bodyEl.querySelector<HTMLElement>('[data-assets]')!);
+    viewport = vp;
+    vp.setSceneData(plans.basePlan, plans.headPlan, detail.diff);
+  } catch (error) {
+    disposeViewport();
+    bodyEl.innerHTML = `<p>Не удалось открыть 3D. ${esc(String(error))}</p><a href="${mrHrefBase}/diff">Открыть список изменений</a>`;
+    return;
+  }
+  if (!vp.hasChanges()) {
+    showContext = true;
+    bodyEl.querySelector<HTMLInputElement>('#chk-context')!.checked = true;
+    bodyEl.querySelector<HTMLElement>('#vp-empty')!.hidden = false;
+  }
   vp.setViewMode(viewMode);
   vp.setToggles({ showGhost, showContext, showPins });
 
@@ -1376,70 +1399,48 @@ export async function renderMrPage(
 
     if (sidebar3dTab === 'diff') {
       const { added, modified, deleted } = detail.diff;
-      sbody.innerHTML = `
-        <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px;">
-          Кликните по элементу, чтобы подлететь камерой в 3D.
-        </div>
-        ${added
-          .map(
-            (a) => `
-          <div class="thread-card" data-fly-entity="${esc(a.id)}" style="cursor:pointer;border-left:3px solid var(--emerald);">
-            <div style="display:flex;justify-content:space-between;">
-              <b>+ ${esc(a.name)}</b>
-              <span class="badge badge-pass">${esc(a.entityType)}</span>
-            </div>
-            <div class="mono" style="font-size:11px;color:var(--text-faint);">${esc(a.id)}</div>
-          </div>
-        `,
-          )
-          .join('')}
-        ${modified
-          .map(
-            (m) => `
-          <div class="thread-card" data-fly-entity="${esc(m.id)}" style="cursor:pointer;border-left:3px solid var(--amber);">
-            <div style="display:flex;justify-content:space-between;">
-              <b>~ ${esc(m.name)}</b>
-              <span class="badge badge-warn">${esc(m.entityType)}</span>
-            </div>
-            <div class="mono" style="font-size:11px;color:var(--text-faint);margin-bottom:4px;">${esc(m.id)}</div>
-            ${m.fields
-              .slice(0, 6)
-              .map(
-                (f) => `
-              <div class="mono" style="font-size:11px;background:var(--surface-muted);padding:3px 6px;border-radius:4px;margin-top:3px;word-break:break-all;">
-                <b>${esc(f.path)}</b>: ${esc(JSON.stringify(f.before))} → ${esc(JSON.stringify(f.after))}
-              </div>
-            `,
-              )
-              .join('')}
-          </div>
-        `,
-          )
-          .join('')}
-        ${deleted
-          .map(
-            (d) => `
-          <div class="thread-card" data-fly-entity="${esc(d.id)}" style="cursor:pointer;border-left:3px solid var(--red);">
-            <div style="display:flex;justify-content:space-between;">
-              <b>- ${esc(d.name)}</b>
-              <span class="badge badge-fail">${esc(d.entityType)}</span>
-            </div>
-            <div class="mono" style="font-size:11px;color:var(--text-faint);">${esc(d.id)}</div>
-          </div>
-        `,
-          )
-          .join('')}
-      `;
-      sbody.querySelectorAll<HTMLElement>('[data-fly-entity]').forEach((card) => {
-        card.addEventListener('click', () => {
-          const eid = card.dataset.flyEntity ?? '';
-          const item =
-            detail.diff.added.find((x) => x.id === eid) ??
-            detail.diff.modified.find((x) => x.id === eid) ??
-            detail.diff.deleted.find((x) => x.id === eid);
-          vp.flyTo(null, item?.aabb, [eid]);
-        });
-      });
+      const items = [
+        ...modified.map(item => ({ item, kind: 'modified', symbol: '~' })),
+        ...added.map(item => ({ item, kind: 'added', symbol: '+' })),
+        ...deleted.map(item => ({ item, kind: 'deleted', symbol: '−' })),
+      ].sort((a,b) => Number(vp.hasGeometry(b.item.id)) - Number(vp.hasGeometry(a.item.id)));
+      const types = new Map<string, number>();
+      for (const { item } of items) types.set(item.entityType, (types.get(item.entityType) ?? 0) + 1);
+      const typeNames: Record<string,string> = { MepNode:'Узлы', MepSegment:'Участки сети', Space:'Помещения',
+        Wall:'Стены', Slab:'Перекрытия', Opening:'Проёмы', MepSystem:'Системы', FamilyInstance:'Оборудование' };
+      sbody.innerHTML = `<select class="select" aria-label="Тип изменения в списке" style="margin-bottom:6px">
+        <option value="">Все типы</option>${[...types].map(([type,n]) =>
+          `<option value="${esc(type)}">${esc(typeNames[type] ?? type)} · ${n}</option>`).join('')}</select>
+        <input class="input" type="search" aria-label="Поиск изменений" placeholder="Название, тип или ID" />
+        <div class="change-summary meta"></div><div class="change-rows"></div>
+        <a class="view-link" href="${mrHrefBase}/diff">Все изменения по полям →</a>`;
+      const search = sbody.querySelector('input')!;
+      const filter = sbody.querySelector('select')!;
+      const list = sbody.querySelector<HTMLElement>('.change-rows')!;
+      const summary = sbody.querySelector<HTMLElement>('.change-summary')!;
+      const draw = (limit = 80) => {
+        const q = search.value.toLowerCase().trim();
+        const matches = items.filter(({item}) => (!filter.value || item.entityType === filter.value) &&
+          (!q || [item.name, item.entityType, item.id].some(value => value.toLowerCase().includes(q))));
+        summary.textContent = matches.length ? `Показано ${Math.min(limit, matches.length)} из ${matches.length}` : 'Совпадений нет';
+        list.innerHTML = matches.slice(0,limit).map(({item,kind,symbol}) => {
+          const visible = vp.hasGeometry(item.id);
+          return `<button class="change-row ${kind}" data-fly-entity="${esc(item.id)}" ${visible ? '' : 'disabled'}>
+            <b>${symbol}</b><span>${esc(item.name || item.id)}<small>${esc(item.entityType)} · ${esc(item.id)}${visible ? '' : ' · без геометрии'}</small></span></button>`;
+        }).join('') + (matches.length > limit ? '<button class="btn btn-sm" data-next>Ещё изменения</button>' : '');
+        list.querySelector('[data-next]')?.addEventListener('click', () => draw(limit + 80));
+      };
+      search.oninput = filter.onchange = () => draw();
+      list.onclick = event => {
+        const button = (event.target as Element).closest<HTMLButtonElement>('[data-fly-entity]');
+        if (!button) return;
+        const id = button.dataset.flyEntity!;
+        list.querySelector('.selected')?.classList.remove('selected');
+        button.classList.add('selected');
+        bodyEl.querySelector<HTMLButtonElement>('[data-vmode="diff"]')?.click();
+        vp.flyTo(null, null, [id]);
+      };
+      draw();
       return;
     }
 
@@ -1512,7 +1513,18 @@ export async function renderMrPage(
     showPins = (e.target as HTMLInputElement).checked;
     vp.setToggles({ showPins });
   });
-  bodyEl.querySelector('#btn-fit')?.addEventListener('click', () => vp.fitAll());
+  bodyEl.querySelector('#btn-changes')?.addEventListener('click', () => {
+    bodyEl.querySelector<HTMLButtonElement>('[data-vmode="diff"]')?.click();
+    vp.fitChanges();
+  });
+  bodyEl.querySelector('#btn-fit')?.addEventListener('click', () => {
+    if (viewMode === 'diff') {
+      showContext = true;
+      bodyEl.querySelector<HTMLInputElement>('#chk-context')!.checked = true;
+      vp.setToggles({ showContext });
+    }
+    vp.fitAll();
+  });
 
   const measureBtn = bodyEl.querySelector<HTMLButtonElement>('#btn-measure')!;
   let measureActive = false;

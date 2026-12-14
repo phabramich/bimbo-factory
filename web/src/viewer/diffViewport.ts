@@ -65,6 +65,18 @@ function extendBounds(bounds: Map<string, THREE.Box3>, id: string, aabb: Aabb3) 
   bounds.set(id, box);
 }
 
+function sameGeometry(a: RenderMesh, b: RenderMesh) {
+  if (a.color !== b.color || a.opacity !== b.opacity || a.indices.length !== b.indices.length ||
+      a.positions.length !== b.positions.length) return false;
+  for (let i = 0; i < a.positions.length; ++i) {
+    const x = a.positions[i], y = b.positions[i];
+    if (x === y) continue;
+    if (typeof x === 'number' || typeof y === 'number' || x.some((v, j) => v !== y[j])) return false;
+  }
+  for (let i = 0; i < a.indices.length; ++i) if (a.indices[i] !== b.indices[i]) return false;
+  return true;
+}
+
 export class DiffViewport {
   private readonly container: HTMLElement;
   private readonly pinLayer: HTMLElement;
@@ -119,6 +131,9 @@ export class DiffViewport {
   private readonly baseBounds = new Map<string, THREE.Box3>();
   private assetRequest?: AbortController;
   private worldBox: THREE.Box3 | null = null;
+  private readonly changeBox = new THREE.Box3();
+  private readonly geometries = new WeakMap<RenderMesh, THREE.BufferGeometry>();
+  private largeScene = false;
   private flyAnim: FlyAnim | null = null;
   private animId = 0;
   private resizeObs: ResizeObserver;
@@ -180,7 +195,8 @@ export class DiffViewport {
 
     this.resizeObs = new ResizeObserver(() => this.handleResize());
     this.resizeObs.observe(container);
-    this.animate();
+    this.controls.addEventListener('change', this.requestFrame);
+    this.requestFrame();
   }
 
   private handleResize(): void {
@@ -189,6 +205,7 @@ export class DiffViewport {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.requestFrame();
     this.pinsDirty = true;
   }
 
@@ -365,6 +382,30 @@ export class DiffViewport {
     const modifiedIds = new Set(diff.modified.map((m) => m.id));
     const deletedIds = new Set(diff.deleted.map((d) => d.id));
 
+    this.largeScene = headPlan.meshes.length + basePlan.meshes.length > 2000;
+    // A changed type, host or node may move geometry owned by an unchanged entity.
+    // A cut changes the triangulation of its host. Highlight the opening
+    // itself so a whole slab does not hide the pipe passing through it.
+    const cutHosts = new Set<string>();
+    for (const change of [...diff.added, ...diff.modified, ...diff.deleted]) {
+      if (change.entityType !== 'Opening') continue;
+      for (const side of ['before', 'after'] as const) {
+        const value = (change as { before?: { parent?: string }; after?: { parent?: string } })[side];
+        if (value?.parent) cutHosts.add(value.parent);
+      }
+    }
+    const originals = new Map<string, RenderMesh[]>();
+    for (const mesh of basePlan.meshes) {
+      const group = originals.get(mesh.entityId) ?? [];
+      group.push(mesh);
+      originals.set(mesh.entityId, group);
+    }
+    for (const mesh of headPlan.meshes) {
+      const old = originals.get(mesh.entityId)?.shift();
+      if (!addedIds.has(mesh.entityId) && !cutHosts.has(mesh.entityId) && (!old || !sameGeometry(old, mesh))) modifiedIds.add(mesh.entityId);
+    }
+    for (const [id, group] of originals) if (group.length && !deletedIds.has(id) && !cutHosts.has(id)) modifiedIds.add(id);
+
     const oldRefs = new Map((basePlan.instances ?? []).map(ref => [ref.entityId, ref]));
     for (const ref of headPlan.instances ?? []) {
       const old = oldRefs.get(ref.entityId);
@@ -385,11 +426,11 @@ export class DiffViewport {
       extendBounds(this.headBounds, m.entityId, m.aabb);
       this.headOnlyGroup.add(this.buildMeshObject(m, m.color, Math.min(m.opacity, 0.95), false));
       if (addedIds.has(m.entityId)) {
-        this.addedGroup.add(this.buildMeshObject(m, '#16a34a', 0.94, false));
+        this.addedGroup.add(this.buildMeshObject(m, '#16a34a', m.entityType === 'Space' ? 0.32 : 1, false));
       } else if (modifiedIds.has(m.entityId)) {
-        this.modifiedGroup.add(this.buildMeshObject(m, '#f59e0b', 0.94, false));
+        this.modifiedGroup.add(this.buildMeshObject(m, '#f59e0b', m.entityType === 'Space' ? 0.32 : 1, false));
       } else {
-        this.contextGroup.add(this.buildMeshObject(m, '#cbd5e1', Math.min(m.opacity, 0.3), true));
+        this.contextGroup.add(this.buildMeshObject(m, '#cbd5e1', Math.min(m.opacity, 0.10), true));
       }
     }
 
@@ -403,6 +444,21 @@ export class DiffViewport {
       this.baseOnlyGroup.add(this.buildMeshObject(m, m.color, Math.min(m.opacity, 0.95), false));
     }
 
+    for (const change of [...diff.added, ...diff.modified, ...diff.deleted]) {
+      if (change.entityType !== 'Opening' || !change.aabb || this.hasGeometry(change.id)) continue;
+      const removed = deletedIds.has(change.id);
+      const group = removed ? this.deletedGroup : addedIds.has(change.id) ? this.addedGroup : this.modifiedGroup;
+      const bounds = removed ? this.baseBounds : this.headBounds;
+      extendBounds(bounds, change.id, change.aabb);
+      const box = bounds.get(change.id)!;
+      const color = removed ? '#ef4444' : addedIds.has(change.id) ? '#16a34a' : '#f59e0b';
+      const size = box.getSize(new THREE.Vector3());
+      const marker = new THREE.Mesh(new THREE.BoxGeometry(size.x, size.y, size.z),
+        new THREE.MeshBasicMaterial({ color, wireframe: true }));
+      box.getCenter(marker.position);
+      marker.userData = { entityId: change.id, name: change.name + ' · габарит', entityType: 'Opening', discipline: 'arch' };
+      group.add(marker);
+    }
     for (const line of headPlan.lines) {
       const geo = new THREE.BufferGeometry().setFromPoints([
         new THREE.Vector3(...line.start),
@@ -421,10 +477,16 @@ export class DiffViewport {
     }
     if (box.isEmpty()) box.set(new THREE.Vector3(0, 0, 0), new THREE.Vector3(16, 12, 6));
     this.worldBox = box;
+    this.changeBox.makeEmpty();
+    for (const id of [...addedIds, ...modifiedIds, ...deletedIds]) {
+      const before = this.baseBounds.get(id), after = this.headBounds.get(id);
+      if (before) this.changeBox.union(before);
+      if (after) this.changeBox.union(after);
+    }
     this.rebuildGrid();
     this.applyVisibility();
     if (!preserveCamera) {
-      this.fitAll();
+      this.fitChanges();
     }
   }
 
@@ -517,25 +579,16 @@ export class DiffViewport {
     opacity: number,
     softContext: boolean,
   ): THREE.Object3D {
-    const geom = new THREE.BufferGeometry();
-    const posArr = new Float32Array(mesh.positions.length * 3);
-    const normArr = new Float32Array(mesh.normals.length * 3);
-    for (let i = 0; i < mesh.positions.length; i++) {
-      posArr[i * 3] = mesh.positions[i][0];
-      posArr[i * 3 + 1] = mesh.positions[i][1];
-      posArr[i * 3 + 2] = mesh.positions[i][2];
-    }
-    for (let i = 0; i < mesh.normals.length; i++) {
-      normArr[i * 3] = mesh.normals[i][0];
-      normArr[i * 3 + 1] = mesh.normals[i][1];
-      normArr[i * 3 + 2] = mesh.normals[i][2];
-    }
-    geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-    geom.setIndex(mesh.indices);
-    if (mesh.normals.length === mesh.positions.length) {
-      geom.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
-    } else {
-      geom.computeVertexNormals();
+    let geom = this.geometries.get(mesh);
+    if (!geom) {
+      geom = new THREE.BufferGeometry();
+      const positions = mesh.positions instanceof Float32Array ? mesh.positions : new Float32Array(mesh.positions.flat());
+      const normals = mesh.normals instanceof Float32Array ? mesh.normals : new Float32Array(mesh.normals.flat());
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geom.setIndex(mesh.indices instanceof Uint32Array ? new THREE.BufferAttribute(mesh.indices, 1) : mesh.indices);
+      if (normals.length === positions.length) geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+      else geom.computeVertexNormals();
+      this.geometries.set(mesh, geom);
     }
 
     const mat = new THREE.MeshStandardMaterial({
@@ -559,7 +612,7 @@ export class DiffViewport {
     };
     threeMesh.visible = this.disciplineVis[disc];
 
-    if (!softContext || opacity > 0.25) {
+    if (!softContext && (!this.largeScene || disc === 'arch' && mesh.entityType === 'Wall')) {
       const edges = new THREE.EdgesGeometry(geom, 25);
       const lineMat = new THREE.LineBasicMaterial({
         color: softContext ? 0x64748b : 0x1e293b,
@@ -575,6 +628,7 @@ export class DiffViewport {
   }
 
   private clearGroup(grp: THREE.Group): void {
+    this.requestFrame();
     releaseObjects(grp);
   }
 
@@ -600,6 +654,7 @@ export class DiffViewport {
   }
 
   setDisciplineFilter(vis: Partial<Record<DisciplineKey, boolean>>): void {
+    this.requestFrame();
     this.disciplineVis = { ...this.disciplineVis, ...vis };
     for (const grp of [
       this.addedGroup,
@@ -620,6 +675,7 @@ export class DiffViewport {
   }
 
   setClip(axis: ClipAxis, val: number | null): void {
+    this.requestFrame();
     this.clipAxis = axis;
     if (val === null) {
       this.clipEnabled = false;
@@ -669,6 +725,8 @@ export class DiffViewport {
   }
 
   private applyVisibility(): void {
+    this.requestFrame();
+    this.linesGroup.visible = this.viewMode !== 'diff' || this.showContext;
     if (this.viewMode === 'diff') {
       this.addedGroup.visible = true;
       this.modifiedGroup.visible = true;
@@ -697,6 +755,7 @@ export class DiffViewport {
   }
 
   setPins(pins: ViewportPin[], onClick: (pin: ViewportPin) => void): void {
+    this.requestFrame();
     this.pinsDirty = true;
     this.pins = pins;
     this.onPinClick = onClick;
@@ -745,19 +804,44 @@ export class DiffViewport {
     }
   }
 
+  hasChanges(): boolean {
+    return !this.changeBox.isEmpty();
+  }
+
+  hasGeometry(id: string): boolean {
+    return this.headBounds.has(id) || this.baseBounds.has(id);
+  }
+
+  fitChanges(): void {
+    this.fit(this.hasChanges() ? this.changeBox : this.worldBox);
+  }
+
   fitAll(): void {
-    if (!this.worldBox) return;
-    const center = new THREE.Vector3();
-    const size = new THREE.Vector3();
-    this.worldBox.getCenter(center);
-    this.worldBox.getSize(size);
-    // Fit the enclosing sphere in the narrower camera angle, including portrait panes.
-    const halfAngle = Math.atan(Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) * Math.min(this.camera.aspect, 1));
-    const distance = Math.max(size.length() * 0.54 / Math.sin(halfAngle), 1);
-    this.camera.far = Math.max(1000, size.length() * 6);
+    this.fit(this.worldBox);
+  }
+
+  private fit(box: THREE.Box3 | null): void {
+    if (!box) return;
+    const center = box.getCenter(new THREE.Vector3());
+    // Fit all eight corners in camera space. A tall riser needs less
+    // horizontal margin than a sphere enclosing the building.
+    const direction = new THREE.Vector3(0.95, -0.95, 0.68).normalize();
+    const right = new THREE.Vector3().crossVectors(this.camera.up, direction).normalize();
+    const up = new THREE.Vector3().crossVectors(direction, right);
+    const slope = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    let distance = 1;
+    for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) {
+      for (const z of [box.min.z, box.max.z]) {
+        const v = new THREE.Vector3(x, y, z).sub(center);
+        const extent = Math.max(Math.abs(v.dot(right)) / this.camera.aspect, Math.abs(v.dot(up)));
+        distance = Math.max(distance, v.dot(direction) + 1.08 * extent / slope);
+      }
+    }
+    this.camera.far = Math.max(1000, distance * 2, (this.worldBox?.getSize(new THREE.Vector3()).length() ?? 0) * 6);
     this.camera.updateProjectionMatrix();
     const endTarget = center.clone();
-    const endPos = center.clone().add(new THREE.Vector3(0.95, -0.95, 0.68).setLength(distance));
+    const endPos = center.clone().add(direction.multiplyScalar(distance));
+    this.requestFrame();
     this.flyAnim = {
       startPos: this.camera.position.clone(),
       endPos,
@@ -786,13 +870,13 @@ export class DiffViewport {
         aabb.max[1] - aabb.min[1],
         aabb.max[2] - aabb.min[2],
       );
-      dist = Math.max(diag * 1.4, 6.5);
+      dist = Math.max(diag * 1.4, 1.8);
     } else if (entityIds.length > 0) {
       for (const id of entityIds) {
         const box = this.entityBounds(id);
         if (box) {
           target = box.getCenter(new THREE.Vector3());
-          dist = Math.max(box.getSize(new THREE.Vector3()).length() * 1.4, 6.5);
+          dist = Math.max(box.getSize(new THREE.Vector3()).length() * 1.4, 1.8);
           break;
         }
       }
@@ -800,6 +884,7 @@ export class DiffViewport {
 
     if (!target) return;
     const endPos = target.clone().add(new THREE.Vector3(dist * 0.72, -dist * 0.72, dist * 0.52));
+    this.requestFrame();
     this.flyAnim = {
       startPos: this.camera.position.clone(),
       endPos,
@@ -848,8 +933,14 @@ export class DiffViewport {
     }
   }
 
+  // Large models can hold up clicks on the review form if we redraw every
+  // frame. OrbitControls emits change events through the end of damping.
+  private requestFrame = (): void => {
+    if (!this.animId) this.animId = requestAnimationFrame(this.animate);
+  };
+
   private animate = (): void => {
-    this.animId = requestAnimationFrame(this.animate);
+    this.animId = 0;
     if (this.flyAnim) {
       const elapsed = performance.now() - this.flyAnim.startMs;
       const t = Math.min(elapsed / this.flyAnim.durationMs, 1);
@@ -858,7 +949,7 @@ export class DiffViewport {
       this.controls.target.lerpVectors(this.flyAnim.startTarget, this.flyAnim.endTarget, ease);
       if (t >= 1) {
         this.flyAnim = null;
-      }
+      } else this.requestFrame();
     }
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
@@ -870,6 +961,7 @@ export class DiffViewport {
     this.resizeObs.disconnect();
     this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.removeEventListener('pointerup', this.handlePointerUp);
+    this.controls.removeEventListener('change', this.requestFrame);
     this.controls.dispose();
     this.assetRequest?.abort();
     releaseObjects(this.scene);

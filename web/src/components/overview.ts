@@ -1,12 +1,11 @@
 import { api, type MrListItem, type RepoDetailResponse, type RepoPipelineRun } from '../api';
-import { esc, fmtDate, gateIcon, gateStatusBadge, mrStatusBadge, shortGateName } from './format';
+import { esc, fmtDate, gateIcon, mrStatusBadge, shortGateName } from './format';
 import { icon } from './icons';
 
 export function requestRows(path: string, items: MrListItem[], withStatus = false) {
   return items
     .map((m) => {
       const link = `${path}/mr/${m.number}`;
-      const checks = m.latestGates.map((g) => shortGateName(g.id, g.name) + ' · ' + g.status).join('\n');
       return `<article class="request-row">
       <div>
         <a class="item-title" href="${link}"><span class="mono">!${m.number}</span> ${esc(m.title)}</a>
@@ -15,8 +14,7 @@ export function requestRows(path: string, items: MrListItem[], withStatus = fals
         </div>
       </div>
       <div class="review-result">
-        <a href="${link}/pipelines" title="${esc(checks)}">${gateStatusBadge(m.gateStatus)}</a>
-        <div class="meta">Замечаний ${m.openThreadCount}${m.unresolvedBlockerCount ? ` · <b>блокеров ${m.unresolvedBlockerCount}</b>` : ''}</div>
+        ${m.openThreadCount ? `<a href="${link}/overview">Замечаний ${m.openThreadCount}${m.unresolvedBlockerCount ? ` · блокеров ${m.unresolvedBlockerCount}` : ''}</a>` : ''}
       </div>
       <a class="view-link" href="${link}/3d" aria-label="Открыть MR !${m.number} в 3D">${icon('artifacts')} 3D</a>
     </article>`;

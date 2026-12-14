@@ -1,3 +1,4 @@
+import { openCommit } from '../components/commit';
 import {
   api,
   studioUrl,
@@ -125,41 +126,9 @@ export async function renderRepoPage(
   };
 
   const openCommitModal = (branchName: string) => {
-    modalEl.innerHTML = `
-      <div class="modal-backdrop">
-        <div class="modal">
-          <h3 style="margin-top:0;">Закоммитить изменения ветки <span class="mono">${esc(branchName)}</span></h3>
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            <label>
-              <div style="font-size:12px;color:var(--text-muted);">Сообщение коммита</div>
-              <input class="input" id="cm-msg" placeholder="feat: обновил планировку этажа" />
-            </label>
-            <label>
-              <div style="font-size:12px;color:var(--text-muted);">Автор</div>
-              <input class="input" id="cm-author" value="architect" />
-            </label>
-          </div>
-          <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
-            <button class="btn" id="m-cancel">Отмена</button>
-            <button class="btn btn-emerald" id="m-ok">Закоммитить</button>
-          </div>
-        </div>
-      </div>
-    `;
-    modalEl.querySelector('#m-cancel')?.addEventListener('click', () => (modalEl.innerHTML = ''));
-    modalEl.querySelector('#m-ok')?.addEventListener('click', async () => {
-      const message = (modalEl.querySelector<HTMLInputElement>('#cm-msg')?.value ?? '').trim();
-      const author = (modalEl.querySelector<HTMLInputElement>('#cm-author')?.value ?? 'architect').trim();
-      try {
-        const expectedRevision = detail.branches.find((b) => b.name === branchName)?.dirty.liveRevision;
-        await api.createCommit(slug, { branch: branchName, message, author, expectedRevision });
-        modalEl.innerHTML = '';
-        ctx.toast('Коммит создан, открытые MR обновлены');
-        await renderRepoPage(root, slug, ctx, 'branches');
-      } catch (err) {
-        ctx.toast(String(err), true);
-      }
-    });
+    const branch = detail.branches.find(b => b.name === branchName);
+    if (!branch) return;
+    openCommit(modalEl, slug, branch, ctx, () => renderRepoPage(root, slug, ctx, 'branches'));
   };
 
   const openMrModal = (defaultSource = '') => {
@@ -211,7 +180,7 @@ export async function renderRepoPage(
           <div id="pair-status" role="status"></div>
           <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
             <button class="btn" id="m-cancel">Отмена</button>
-            <button class="btn btn-primary" id="m-ok">Создать MR и запустить проверки</button>
+            <button class="btn btn-primary" id="m-ok">Создать MR</button>
           </div>
         </div>
       </div>
@@ -226,7 +195,9 @@ export async function renderRepoPage(
       submit.disabled = source.value === target.value || !!existing;
       status.innerHTML = existing
         ? `<p>Для этих веток уже открыт <a class="item-title" href="#/repos/${encSlug}/mr/${existing.number}">MR !${existing.number} · ${esc(existing.title)}</a></p>`
-        : source.value === target.value ? '<p>Выберите две разные ветки.</p>' : '';
+        : source.value === target.value ? '<p>Выберите две разные ветки.</p>'
+        : detail.branches.find(b => b.name === source.value)?.dirty.isDirty
+          ? '<p>В MR откроется предпросмотр черновика Studio. Перед слиянием понадобится коммит.</p>' : '';
     };
     source.onchange = target.onchange = checkPair;
     checkPair();
@@ -236,8 +207,10 @@ export async function renderRepoPage(
       const title = (modalEl.querySelector<HTMLInputElement>('#mr-title')?.value ?? '').trim();
       const description = (modalEl.querySelector<HTMLTextAreaElement>('#mr-desc')?.value ?? '').trim();
       try {
+        submit.disabled = true;
+        submit.textContent = 'Создаём…';
         const created = await api.createMr(slug, {
-          title,
+          title: title || sourceBranch,
           description,
           sourceBranch,
           targetBranch,
@@ -247,6 +220,8 @@ export async function renderRepoPage(
         ctx.toast(`MR !${created.mr.number} создан`);
         ctx.navigate(`#/repos/${encSlug}/mr/${created.mr.number}`);
       } catch (err) {
+        submit.disabled = false;
+        submit.textContent = 'Создать MR';
         ctx.toast(String(err), true);
       }
     });
@@ -398,6 +373,7 @@ export async function renderRepoPage(
       const expandIdx = selected >= 0 ? selected : runId ? -1 : firstProblem;
       filtered.forEach((run, idx) => {
         const card = createPipelineCard({
+          automaticChecks: detail.automaticChecks,
           slug,
           run,
           mrNumber: run.mrNumber,
@@ -930,7 +906,7 @@ export async function renderRepoPage(
       <div>
         <h1 class="page-title">Стандарты проектирования</h1>
         <p class="page-subtitle">
-          После сохранения все открытые запросы на слияние пройдут проверку заново.
+          ${detail.automaticChecks ? 'Открытые запросы будут проверены заново.' : 'Настройки применятся при следующем запуске проверок в MR.'}
         </p>
       </div>
     </div>
@@ -980,7 +956,7 @@ export async function renderRepoPage(
         </label>
         <label style="display:flex;align-items:center;gap:6px;">
           <input type="checkbox" id="std-soft-block" ${s.blockOnSoftDiagnostics ? 'checked' : ''} />
-          <span>Блокировать merge по мягким проверкам</span>
+          <span>Блокировать слияние при автоматических проверках</span>
         </label>
         <label style="display:flex;align-items:center;gap:6px;">
           <input type="checkbox" id="std-norms-enabled" ${s.norms?.enabled !== false ? 'checked' : ''} />
@@ -1003,7 +979,7 @@ export async function renderRepoPage(
         </div>
       </details>
       <div class="actions-row" style="margin-top:16px;">
-        <button class="btn btn-primary" id="btn-save-standards">Сохранить и перепроверить MR</button>
+        <button class="btn btn-primary" id="btn-save-standards">Сохранить</button>
       </div>
       ${
         (s.waivers?.length ?? 0) > 0
@@ -1036,7 +1012,7 @@ export async function renderRepoPage(
       const wid = btn.dataset.delWaiver ?? '';
       try {
         await api.deleteWaiver(slug, wid);
-        ctx.toast('Исключение удалено, MR перепроверены');
+        ctx.toast('Исключение удалено');
         await renderRepoPage(root, slug, ctx, 'standards');
       } catch (err) {
         ctx.toast(String(err), true);
@@ -1085,7 +1061,7 @@ export async function renderRepoPage(
     };
     try {
       await api.putStandards(slug, next);
-      ctx.toast('Стандарты сохранены, открытые MR перепроверены');
+      ctx.toast('Стандарты сохранены');
       await renderRepoPage(root, slug, ctx, 'standards');
     } catch (err) {
       ctx.toast(String(err), true);

@@ -1,3 +1,5 @@
+import { parseRenderPlanBinary, type RenderPlan } from '../../vendor/bimbo-core/clients/viewer/src/api';
+export type { RenderPlan, RenderMesh, RenderLine } from '../../vendor/bimbo-core/clients/viewer/src/api';
 export type ActorType = 'human' | 'aiAgent' | 'pipeline';
 export type GateStatus = 'pass' | 'warn' | 'fail';
 export type MergeRequestStatus = 'open' | 'merged' | 'closed';
@@ -425,13 +427,14 @@ export interface RoomRow {
 }
 
 export interface MrDetailResponse {
+  draftRevision?: number;
   roomChanges: { id: string; before: RoomRow | null; after: RoomRow | null; outlineChanged: boolean }[];
   repo: RepoRecord;
   mr: MergeRequestRecord;
   latestGateRun?: GateRunRecord | null;
   diff: SemanticDiff;
   tepDiff: TepDiff;
-  deltaClashes: DeltaClashReport;
+  deltaClashes?: DeltaClashReport;
   threads: ReviewThreadRecord[];
   mergeCheck: MergeCheckInfo;
   sourceWorkspaceDocId: string | null;
@@ -441,6 +444,7 @@ export interface MrDetailResponse {
 }
 
 export interface RepoDetailResponse {
+  automaticChecks: boolean;
   repo: RepoRecord;
   branches: BranchView[];
   recentCommits: CommitRecord[];
@@ -592,46 +596,13 @@ export interface InstantiateFamilyResponse {
   evaluated: EvaluatedFamily;
 }
 
-export interface RenderMesh {
-  entityId: string;
-  entityType: string;
-  name: string;
-  buildingId: string | null;
-  storeyId: string | null;
-  materialId: string | null;
-  color: string;
-  opacity: number;
-  positions: Point3[];
-  normals: Point3[];
-  indices: number[];
-  aabb: Aabb3;
-}
-
-export interface RenderLine {
-  entityId: string;
-  entityType: string;
-  label: string;
-  buildingId: string | null;
-  start: Point3;
-  end: Point3;
-  color: string;
-}
-
 export interface InstanceMeshRef {
   entityId: string;
   sha256: string;
   format: string;
   transform: number[];
   bbox: Aabb3;
-  materialOverrideColor?: string;
-}
-
-export interface RenderPlan {
-  revision: number;
-  meshes: RenderMesh[];
-  instances?: InstanceMeshRef[];
-  lines: RenderLine[];
-  worldAabb: Aabb3 | null;
+  materialOverrideColor?: string | null;
 }
 
 export interface CommitDetailResponse {
@@ -782,8 +753,8 @@ export const api = {
       `/factory/api/v1/repos/${encodeURIComponent(slug)}/pipelines?limit=${limit}`,
     ),
 
-  createCommit: (slug: string, payload: { branch: string; message: string; author: string; expectedRevision?: number }) =>
-    fetchJson<CommitRecord>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/commits`, {
+  createCommit: (slug: string, payload: { branch: string; message: string; author: string; expectedRevision?: number; expectedHeadCommit?: string }) =>
+    fetchJson<CommitRecord>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/branches/commit`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -812,22 +783,28 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getMr: (slug: string, num: number) =>
-    fetchJson<MrDetailResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}`),
+  getMr: (slug: string, num: number, preview = false, compact = false) =>
+    fetchJson<MrDetailResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}?preview=${preview}&compact=${compact}`),
 
   listMrPipelines: (slug: string, num: number, limit = 20) =>
     fetchJson<GateRunRecord[]>(
       `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/pipelines?limit=${limit}`,
     ),
 
-  getMrRenderPlan: (slug: string, num: number, side: 'base' | 'head', review: MrDetailResponse) => {
+  getMrRenderPlan: async (slug: string, num: number, side: 'base' | 'head', review: MrDetailResponse) => {
     const query = new URLSearchParams({
-      side, spaces: 'true', grid: 'true',
+      side, spaces: 'true', grid: 'true', binary: 'true',
       expectedBaseCommit: review.mr.baseCommit,
       expectedHeadCommit: review.mr.headCommit,
       expectedMode: review.evaluationMode,
     });
-    return fetchJson<RenderPlan>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/render-plan?${query}`);
+    if (review.draftRevision !== undefined) query.set('expectedDraftRevision', String(review.draftRevision));
+    const response = await fetch(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/render-plan?${query}`);
+    if (!response.ok) {
+      const error = await response.json().catch(() => null);
+      throw new Error(error?.message ?? `Ошибка загрузки 3D (${response.status})`);
+    }
+    return parseRenderPlanBinary(await response.arrayBuffer());
   },
 
   setMrStatus: (slug: string, num: number, status: 'open' | 'closed') =>

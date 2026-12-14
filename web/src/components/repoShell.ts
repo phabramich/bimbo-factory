@@ -99,14 +99,26 @@ export function renderRepoShell(root: HTMLElement, opts: RepoShellOptions): Repo
         b.headCommit,
         b.name + ' · ' + b.headCommit.slice(0, 8),
       ]);
+      const drafts = new Map<string, { hash: string; branch: string; revision: number }>();
+      for (const branch of detail.branches) {
+        if (!branch.dirty.isDirty) continue;
+        const key = 'draft:' + branch.name;
+        drafts.set(key, { hash: branch.headCommit, branch: branch.name, revision: branch.dirty.liveRevision });
+        refs.push([key, branch.name + ' · черновик Studio · рев. ' + branch.dirty.liveRevision]);
+      }
       for (const [hash, message] of histories)
         refs.push([hash, hash.slice(0, 8) + ' · ' + message.slice(0, 75)]);
       openDesign({
-        title: detail.repo.name + ' · зафиксированные версии',
+        title: detail.repo.name,
         refs,
         fromRef: mainBranch.headCommit,
-        toRef: mainBranch.headCommit,
-        request: (query, base, head) => api.design(slug, query, { base, head }),
+        toRef: drafts.size === 1 ? [...drafts.keys()][0] : mainBranch.headCommit,
+        request: (query, base, head) => {
+          const left = drafts.get(base);
+          const right = drafts.get(head);
+          return api.design(slug, query, { base: left?.hash ?? base, head: right?.hash ?? head,
+            baseDraft: left, headDraft: right });
+        },
       });
     } catch (e) {
       ctx.toast(String(e), true);
