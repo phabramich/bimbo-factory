@@ -194,6 +194,12 @@ pub fn evaluate_parking(
                 let (short_s, long_s) = oriented_extents(world_poly);
                 if short_s < cfg.min_stall_width_m - 1e-3 || long_s < cfg.min_stall_length_m - 1e-3
                 {
+                    let (measured, limit) =
+                        if cfg.min_stall_length_m - long_s > cfg.min_stall_width_m - short_s {
+                            (long_s, cfg.min_stall_length_m)
+                        } else {
+                            (short_s, cfg.min_stall_width_m)
+                        };
                     findings.push(ParkingFinding {
                         rule_code: "PARKING_STALL_SIZE".to_owned(),
                         severity: NormStatus::Fail,
@@ -205,8 +211,8 @@ pub fn evaluate_parking(
                         entity_ids: vec![sp.id.clone()],
                         storey_id: Some(storey_id.clone()),
                         point: Some([anchor[0], anchor[1], sp_z0 + 0.5]),
-                        measured: Some(round3(short_s.min(long_s))),
-                        limit: Some(cfg.min_stall_width_m),
+                        measured: Some(round3(measured)),
+                        limit: Some(limit),
                     });
                 }
             }
@@ -323,7 +329,9 @@ pub fn evaluate_parking(
         }
     }
 
-    let status = if findings.iter().any(|f| f.severity == NormStatus::Fail) {
+    let status = if checked_zones == 0 && checked_ramps == 0 {
+        NormStatus::NotApplicable
+    } else if findings.iter().any(|f| f.severity == NormStatus::Fail) {
         NormStatus::Fail
     } else if !findings.is_empty() {
         NormStatus::Warn

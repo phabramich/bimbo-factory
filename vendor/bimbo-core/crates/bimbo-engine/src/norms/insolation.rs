@@ -117,6 +117,8 @@ pub struct RoomInsolationResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storey_id: Option<EntityId>,
     pub habitable: bool,
+    #[serde(default)]
+    pub in_apartment: bool,
     pub window_ids: Vec<EntityId>,
     pub best_continuous_minutes: u32,
     pub best_total_minutes: u32,
@@ -176,7 +178,13 @@ pub fn evaluate_insolation(
         cfg.true_north_rad,
         site_world,
     ) {
-        (Some(lat), Some(lon), tn, _) => (lat, lon, tn.unwrap_or(0.0), "override".to_owned()),
+        (Some(lat), Some(lon), tn, world) => (
+            lat,
+            lon,
+            tn.or_else(|| world.map(|w| w.true_north_rad))
+                .unwrap_or(0.0),
+            "override".to_owned(),
+        ),
         (lat_opt, lon_opt, tn_opt, Some(w)) => (
             lat_opt.unwrap_or(w.latitude),
             lon_opt.unwrap_or(w.longitude),
@@ -198,7 +206,7 @@ pub fn evaluate_insolation(
         .date_day_of_year
         .unwrap_or_else(|| climate_zone.default_day_of_year())
         .clamp(1, 366);
-    let step_min = cfg.step_minutes.max(1);
+    let step_min = cfg.step_minutes.clamp(1, 60);
     let req_cont = climate_zone.required_continuous_minutes();
     let req_inter = climate_zone.required_interrupted_minutes();
     let sun_samples = generate_sun_dirs(
@@ -307,6 +315,10 @@ pub fn evaluate_insolation(
             continue;
         }
         let habitable = matches!(sp.function, SpaceFunction::Living | SpaceFunction::Bedroom);
+        let in_apartment = index
+            .zones_of_space(&sp.id)
+            .iter()
+            .any(|e| matches!(e,Entity::Zone(z) if z.kind==ZoneKind::Apartment));
         let Some(win_indices) = room_windows.get(&sp.id) else {
             if habitable {
                 space_pass_map.insert(sp.id.clone(), false);
@@ -315,6 +327,7 @@ pub fn evaluate_insolation(
                     space_name: sp.name.clone(),
                     storey_id: sp.parent.clone(),
                     habitable,
+                    in_apartment,
                     window_ids: Vec::new(),
                     best_continuous_minutes: 0,
                     best_total_minutes: 0,
@@ -349,6 +362,7 @@ pub fn evaluate_insolation(
             space_name: sp.name.clone(),
             storey_id: sp.parent.clone(),
             habitable,
+            in_apartment,
             window_ids: w_ids,
             best_continuous_minutes: best_cont,
             best_total_minutes: best_tot,
@@ -368,7 +382,9 @@ pub fn evaluate_insolation(
         let mut pass_count = 0usize;
         for sid in &zone.space_ids {
             if let Some(Entity::Space(sp)) = index.get(sid) {
-                if matches!(sp.function, SpaceFunction::Living | SpaceFunction::Bedroom) {
+                if !sp.unheated
+                    && matches!(sp.function, SpaceFunction::Living | SpaceFunction::Bedroom)
+                {
                     hab_count += 1;
                     if space_pass_map.get(sid).copied().unwrap_or(false) {
                         pass_count += 1;
@@ -412,16 +428,16 @@ pub fn evaluate_insolation(
         .filter(|r| r.habitable && r.status == NormStatus::Fail)
         .count();
 
-    let status = if !apartments.is_empty() {
-        if apartments.iter().any(|a| a.status == NormStatus::Fail) {
-            NormStatus::Fail
-        } else {
-            NormStatus::Pass
-        }
-    } else if failed_rooms > 0 || (rooms.is_empty() && failed_windows > 0) {
+    let status = if passed_rooms + failed_rooms == 0 {
+        NormStatus::NotApplicable
+    } else if world_source == "defaultMoscow" {
+        NormStatus::InsufficientData
+    } else if apartments.iter().any(|a| a.status == NormStatus::Fail)
+        || rooms
+            .iter()
+            .any(|r| r.habitable && !r.in_apartment && r.status == NormStatus::Fail)
+    {
         NormStatus::Fail
-    } else if failed_windows > 0 {
-        NormStatus::Warn
     } else {
         NormStatus::Pass
     };
@@ -654,8 +670,9 @@ fn generate_sun_dirs(
         if up > 0.0 && up.asin() >= min_alt_rad {
             let east = -decl.cos() * ha.sin();
             let north = decl.sin() * lat.cos() - decl.cos() * lat.sin() * ha.cos();
-            let dx = east * cos_tn + north * sin_tn;
-            let dy = -east * sin_tn + north * cos_tn;
+            // Positive site angles are CCW in the model, like the SVG north arrow.
+            let dx = east * cos_tn - north * sin_tn;
+            let dy = east * sin_tn + north * cos_tn;
             let len = (dx * dx + dy * dy + up * up).sqrt();
             if len > EPS {
                 out.push((m, [dx / len, dy / len, up / len]));
@@ -697,4 +714,21 @@ fn summarize_intervals(minutes: &[u16], step: u16) -> (u32, u32, Vec<[u16; 2]>) 
 
 fn dot3(a: Point3, b: Point3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn north_rotates_solar_vectors_counterclockwise_in_plan() {
+        let reference = generate_sun_dirs(55., 0., 81, 5, 60, 7.);
+        let rotated = generate_sun_dirs(55., PI * 0.5, 81, 5, 60, 7.);
+        assert!(!reference.is_empty());
+        assert_eq!(reference.len(), rotated.len());
+        for ((time, [x, y, z]), (rot_time, [rx, ry, rz])) in reference.into_iter().zip(rotated) {
+            assert_eq!(time, rot_time);
+            assert!((rx + y).abs() < 1e-10 && (ry - x).abs() < 1e-10 && (rz - z).abs() < 1e-10);
+        }
+    }
 }

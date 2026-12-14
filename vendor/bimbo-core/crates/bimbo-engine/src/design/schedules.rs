@@ -39,97 +39,6 @@ fn curve3_length(curve: &Curve3) -> f64 {
     sum
 }
 
-fn wall_effective_length(
-    index: &ModelIndex<'_>,
-    wall: &WallEntity,
-    active: &dyn Fn(&Entity) -> bool,
-) -> f64 {
-    let len = wall.length();
-    if len <= EPS
-        || wall.join_policy != JoinPolicy::Auto
-        || wall.slant_rad.abs() > EPS
-        || !matches!(wall.curve, Curve2::Line { .. })
-    {
-        return len;
-    }
-    let Some(storey_id) = index.storey_of(&wall.id) else {
-        return len;
-    };
-    let my_thick = match index.get(&wall.type_id) {
-        Some(Entity::AssemblyType(a)) => a.total_thickness(),
-        _ => 0.0,
-    };
-    if my_thick <= EPS {
-        return len;
-    }
-    let p0 = wall.curve.start();
-    let p1 = wall.curve.end();
-    let u = wall.curve.tangent_at_distance(0.0);
-    let mut delta = 0.0_f64;
-
-    for end_pt in [p0, p1] {
-        for sib in index.children_of(storey_id) {
-            let Entity::Wall(other) = sib else {
-                continue;
-            };
-            if other.id == wall.id
-                || !active(sib)
-                || other.join_policy != JoinPolicy::Auto
-                || other.slant_rad.abs() > EPS
-                || (other.base_offset - wall.base_offset).abs() > 1e-3
-                || !matches!(other.curve, Curve2::Line { .. })
-            {
-                continue;
-            }
-            let other_thick = match index.get(&other.type_id) {
-                Some(Entity::AssemblyType(a)) => a.total_thickness(),
-                _ => 0.0,
-            };
-            if other_thick <= EPS {
-                continue;
-            }
-            let ou = other.curve.tangent_at_distance(0.0);
-            let sin_ang = (u[0] * ou[1] - u[1] * ou[0]).abs();
-            if sin_ang < 0.1 {
-                continue;
-            }
-            let op0 = other.curve.start();
-            let olen = other.length();
-            if olen <= EPS {
-                continue;
-            }
-            let rel = [end_pt[0] - op0[0], end_pt[1] - op0[1]];
-            let s_other = rel[0] * ou[0] + rel[1] * ou[1];
-            let perp = (rel[0] * (-ou[1]) + rel[1] * ou[0]).abs();
-            let tol = 0.5 * (my_thick + other_thick) + 0.02;
-            if perp > tol {
-                continue;
-            }
-            if s_other > 0.05 && s_other < olen - 0.05 {
-                // T-junction: this wall terminates into interior of `other`
-                delta -= (0.5 * other_thick / sin_ang).min(len * 0.45);
-                break;
-            }
-            let at_other_end = s_other.abs() <= tol || (s_other - olen).abs() <= tol;
-            if at_other_end {
-                let strict_diff =
-                    wall.structural != other.structural || (my_thick - other_thick).abs() > 1e-3;
-                if strict_diff {
-                    let i_win = (wall.structural, my_thick) > (other.structural, other_thick);
-                    if i_win {
-                        delta += (0.5 * other_thick / sin_ang).min(other_thick);
-                    } else {
-                        delta -= (0.5 * other_thick / sin_ang).min(len * 0.45);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    (len + delta).max(0.0)
-}
-
 pub fn schedule_rows(model: &BimboModel, phase: Option<&str>) -> Vec<ScheduleRow> {
     let index = ModelIndex::build(model);
     let active = |e: &Entity| phase.is_none_or(|p| index.entity_visible_in_phase(e, p));
@@ -229,7 +138,8 @@ pub fn schedule_rows(model: &BimboModel, phase: Option<&str>) -> Vec<ScheduleRow
                                 _ => None,
                             })
                             .sum();
-                        let eff_len = wall_effective_length(&index, w, &active);
+                        let (start, end) = index.wall_axis_interval(w, phase);
+                        let eff_len = end - start;
                         (eff_len * index.resolve_entity_height(e).unwrap_or_default() - holes)
                             .max(0.)
                     }

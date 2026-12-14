@@ -25,6 +25,17 @@ pub fn polygon_difference_area(slab: &Polygon2, shafts: &[Polygon2]) -> f64 {
         return area;
     }
 
+    polygon_difference_cells(slab, shafts, |_| {}).min(area)
+}
+
+/// Visit the non-overlapping CCW trapezoids of the remaining solid and
+/// return their total area. A trapezoid can collapse to a triangle at one
+/// end. The same sweep handles overlapping shafts, cutouts and inner rings.
+pub fn polygon_difference_cells(
+    slab: &Polygon2,
+    shafts: &[Polygon2],
+    mut visit: impl FnMut([Point2; 4]),
+) -> f64 {
     let mut edges = Vec::new();
     let mut events = Vec::new();
     for (i, poly) in std::iter::once(slab).chain(shafts).enumerate() {
@@ -80,20 +91,30 @@ pub fn polygon_difference_area(slab: &Polygon2, shafts: &[Polygon2]) -> f64 {
         crossings.extend(active.iter().map(|edge| (edge.y(x), *edge)));
         crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let (mut depth, mut voids, mut previous) = (0, 0, 0.0);
+        let (mut depth, mut voids) = (0, 0);
+        let mut previous: Option<(f64, &Edge)> = None;
         for &(y, edge) in &crossings {
-            if depth > 0 && voids == 0 {
-                result += width * (y - previous);
+            if let Some((lower_y, lower)) = previous {
+                if depth > 0 && voids == 0 && y > lower_y {
+                    result += width * (y - lower_y);
+                    let (l, r) = (strip[0], strip[1]);
+                    visit([
+                        [l, lower.y(l)],
+                        [r, lower.y(r)],
+                        [r, edge.y(r)],
+                        [l, edge.y(l)],
+                    ]);
+                }
             }
             if edge.slab {
                 depth += edge.winding;
             } else {
                 voids += edge.winding;
             }
-            previous = y;
+            previous = Some((y, edge));
         }
     }
-    result.min(area)
+    result
 }
 
 #[cfg(test)]

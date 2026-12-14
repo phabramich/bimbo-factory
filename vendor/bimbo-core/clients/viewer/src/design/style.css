@@ -260,6 +260,7 @@ dialog.bim-design[open],
   background: #ecfdf5;
   color: #047857;
 }
+.bim-design .bd-badge.insufficientData,
 .bim-design .bd-badge.warn {
   background: #fffbeb;
   color: #b45309;

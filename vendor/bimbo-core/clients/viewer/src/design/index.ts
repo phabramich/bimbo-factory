@@ -89,7 +89,7 @@ const groups: Record<string, string> = {
 interface NormFindingItem {
   domain: string;
   ruleCode: string;
-  status: string;
+  severity: string;
   title: string;
   message: string;
   entityIds: string[];
@@ -99,29 +99,40 @@ interface NormFindingItem {
 }
 
 interface NormsReport {
-  overallStatus: string;
-  insolation: { requiredContinuousMinutes: number; windows: { status: string }[] };
-  keo: { spaces: { status: string; keoPct: number }[] };
-  fire: { checkedEgressSpaces: number; maxTravelDistanceM: number; status: string };
-  parking: { checkedStalls: number; checkedRamps: number; status: string };
+  methodVersion: number;
+  insolation: {
+    status: string; worldSource: string; latitudeDeg: number; longitudeDeg: number;
+    passedRooms: number; failedRooms: number;
+    apartments: { status: string }[];
+  };
+  keo: { status: string; passedCount: number; failedCount: number };
+  fire: { checkedEgressSpaces: number; uncheckedEgressSpaces: number; maxTravelDistanceM: number; status: string };
+  parking: { checkedZones: number; checkedRamps: number; status: string };
   findings: NormFindingItem[];
 }
 
 function normsView(host: HTMLElement, rep: NormsReport, open: Open) {
   const statusLabel: Record<string, string> = {
     pass: 'Норма',
-    warn: 'Предупр.',
+    warn: 'Предупреждение',
     fail: 'Нарушение',
-    notApplicable: 'Н/П',
+    notApplicable: 'Неприменимо',
+    insufficientData: 'Недостаточно данных',
   };
+  const { insolation: sun, keo, fire, parking } = rep;
+  const site = sun.worldSource === 'defaultMoscow' ? 'Координаты по умолчанию' : 'Участок';
+  add(host, 'small', `Предварительная проверка · методика v${rep.methodVersion} · ${site} ${sun.latitudeDeg.toFixed(4)}°, ${sun.longitudeDeg.toFixed(4)}°`);
   const grid = add(host, 'div', '', 'bd-norms-grid');
-  const insolFail = rep.insolation.windows.filter((w) => w.status === 'fail').length;
-  const keoFail = rep.keo.spaces.filter((s) => s.status === 'fail').length;
+  const rooms = sun.passedRooms + sun.failedRooms;
+  const routes = fire.checkedEgressSpaces + fire.uncheckedEgressSpaces;
   const cards: [string, string, string][] = [
-    ['Инсоляция', `${rep.insolation.windows.length - insolFail} / ${rep.insolation.windows.length}`, insolFail ? 'fail' : 'pass'],
-    ['КЕО (СП 52)', `${rep.keo.spaces.length - keoFail} / ${rep.keo.spaces.length}`, keoFail ? 'fail' : 'pass'],
-    ['Пожарная (СП 1)', `Путь ${rep.fire.maxTravelDistanceM.toFixed(1)} м`, rep.fire.status],
-    ['Паркинг (СП 113)', `${rep.parking.checkedStalls} м/м · ${rep.parking.checkedRamps} рамп`, rep.parking.status],
+    ['Инсоляция', sun.apartments.length
+      ? `Квартир в норме ${sun.apartments.filter(a => a.status === 'pass').length} / ${sun.apartments.length}`
+      : `Комнат в норме ${sun.passedRooms} / ${rooms}`, sun.status],
+    ['КЕО (СП 52)', `В норме ${keo.passedCount} / ${keo.passedCount + keo.failedCount}`, keo.status],
+    ['Пути эвакуации', (routes ? `Проверено ${fire.checkedEgressSpaces} / ${routes}` : 'Нет помещений') +
+      (fire.checkedEgressSpaces ? ` · до ${fire.maxTravelDistanceM.toFixed(1)} м` : ''), fire.status],
+    ['Паркинг', `Зон ${parking.checkedZones} · рамп ${parking.checkedRamps}`, parking.status],
   ];
   for (const [title, val, st] of cards) {
     const c = add(grid, 'div', '', 'bd-norm-card');
@@ -138,21 +149,31 @@ function normsView(host: HTMLElement, rep: NormsReport, open: Open) {
   const q = input(bar, 'Поиск', '');
   q.placeholder = 'Код, помещение, ID…';
   const summary = add(bar, 'strong');
+  let offset = 0;
+  const size = 100;
+  const previous = button(bar, 'Назад', () => { offset -= size; drawTable(); });
+  const next = button(bar, 'Далее', () => { offset += size; drawTable(); });
   const t = table(host, ['Раздел', 'Код', 'Статус', 'Проверка', 'Замер / Норма', '']);
   const drawTable = () => {
     const query = q.value.trim().toLowerCase();
     const list = rep.findings.filter(
       (f) =>
-        (!sev.value || f.status === sev.value) &&
+        (!sev.value || f.severity === sev.value) &&
         (!query || [f.domain, f.ruleCode, f.title, f.message, ...f.entityIds].join(' ').toLowerCase().includes(query)),
     );
-    summary.textContent = `${list.length} из ${rep.findings.length}`;
+    previous.hidden = next.hidden = list.length <= size;
+    previous.disabled = offset === 0;
+    next.disabled = offset + size >= list.length;
+    summary.textContent = list.length > size
+      ? `${offset + 1}–${Math.min(offset + size, list.length)} из ${list.length}`
+      : `${list.length} из ${rep.findings.length}`;
     t.replaceChildren();
-    for (const f of list.slice(0, 200)) {
+    t.closest('.bd-table')?.scrollTo(0, 0);
+    for (const f of list.slice(offset, offset + size)) {
       const val = f.measured !== undefined && f.measured !== null
         ? `${f.measured}${f.limit !== undefined && f.limit !== null ? ' / ' + f.limit : ''}`
         : '—';
-      const cell = row(t, [f.domain, f.ruleCode, statusLabel[f.status] ?? f.status, f.title + ' — ' + f.message, val]);
+      const cell = row(t, [f.domain, f.ruleCode, statusLabel[f.severity] ?? f.severity, f.title + ' — ' + f.message, val]);
       const eid = f.entityIds[0];
       if (eid) {
         button(cell, 'Связи', () => open.impact(eid));
@@ -160,7 +181,7 @@ function normsView(host: HTMLElement, rep: NormsReport, open: Open) {
       }
     }
   };
-  sev.onchange = q.oninput = drawTable;
+  sev.onchange = q.oninput = () => { offset = 0; drawTable(); };
   drawTable();
 }
 const reasons: Record<string, string> = {
@@ -324,13 +345,14 @@ export function openDesign(o: Options) {
   const a = source('А', o.fromRef),
     b = source('Б', o.toRef);
   if (a && b) a.onchange = b.onchange = () => void load(true);
-  if (o.revision !== undefined) add(sources, 'small', 'Выберите одинаковый этаж для сравнения ревизий.');
+  const hint = o.revision !== undefined ? add(sources, 'small') : undefined;
   const ask = async <T>(query: Record<string, unknown>): Promise<T> => {
     if (o.revision !== undefined && a && b) {
-      if (!a.value || !b.value || !a.checkValidity() || !b.checkValidity())
+      if (!b.value || !b.checkValidity() || (mode !== Mode.Norms && (!a.value || !a.checkValidity())))
         throw Error('Проверьте номера ревизий.');
       query.revision = Number(b.value);
-      if (a.value !== b.value) query.baseRevision = Number(a.value);
+      if (query.action !== Mode.Norms && a.value && a.checkValidity() && a.value !== b.value)
+        query.baseRevision = Number(a.value);
     }
     return (await o.request(query, a?.value ?? '', b?.value ?? '')) as T;
   };
@@ -366,6 +388,12 @@ export function openDesign(o: Options) {
       el.classList.toggle('active', active);
       el.setAttribute('aria-pressed', String(active));
     });
+    if (hint) {
+      hint.textContent = mode === Mode.Norms
+        ? 'Расчёт для всей модели в ревизии Б.'
+        : mode === Mode.Compare ? 'Выберите одинаковый этаж для сравнения ревизий.' : '';
+      if (a) a.disabled = mode === Mode.Norms;
+    }
     filters.replaceChildren();
     const refresh = () => void load(false);
     if (mode === Mode.Compare || mode === Mode.Rank) {
@@ -456,7 +484,7 @@ export function openDesign(o: Options) {
         if (e.key === 'Enter') run();
       };
       button(filters, 'Показать', run);
-    } else if (metadata.phases.length) {
+    } else if (mode !== Mode.Norms && metadata.phases.length) {
       const p = select(
         filters,
         'Фаза',
@@ -468,7 +496,7 @@ export function openDesign(o: Options) {
         phase = p.value;
         refresh();
       };
-    } else phase = '';
+    } else if (mode !== Mode.Norms) phase = '';
   }
   async function load(meta: boolean) {
     const token = ++seq;
@@ -493,7 +521,7 @@ export function openDesign(o: Options) {
         to,
         entity,
         layer: mode === Mode.Vertical ? '' : layer,
-        phaseId: phase || undefined,
+        phaseId: mode === Mode.Norms ? undefined : phase || undefined,
         toleranceMm: tol,
       });
       if (token !== seq || !dialog.open) return;

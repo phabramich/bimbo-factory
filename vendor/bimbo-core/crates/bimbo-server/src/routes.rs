@@ -758,12 +758,14 @@ pub async fn trace_mep_system(
 pub async fn design(
     State(state): State<ServerState>,
     Path(doc_id): Path<String>,
+    config: Option<axum::Extension<NormsConfig>>,
     Json(query): Json<bimbo_engine::design::DesignQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    Ok(Json(bimbo_engine::design::query_document(
+    Ok(Json(bimbo_engine::design::query_document_with_norms(
         &state.engine,
         &doc_id,
         &query,
+        &config.map(|c| c.0).unwrap_or_default(),
     )?))
 }
 
@@ -793,9 +795,13 @@ pub async fn get_quantities(
 pub async fn get_norms(
     State(state): State<ServerState>,
     Path(doc_id): Path<String>,
+    config: Option<axum::Extension<NormsConfig>>,
 ) -> Result<Json<NormsReport>, ApiError> {
     let snapshot = state.engine.get_snapshot(&doc_id)?;
-    Ok(Json(evaluate_norms(&snapshot, &NormsConfig::default())))
+    Ok(Json(evaluate_norms(
+        &snapshot,
+        &config.map(|c| c.0).unwrap_or_default(),
+    )))
 }
 
 pub async fn export_glb(

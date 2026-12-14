@@ -262,8 +262,6 @@ struct WallSegGeom {
     s_start: f64,
     y_min: f64,
     y_max: f64,
-    z_min: f64,
-    z_max: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -278,7 +276,7 @@ struct WallOpeningRect {
 struct SlabShape {
     outer: Vec<Point2>,
     holes: Vec<Vec<Point2>>,
-    shafts: Vec<Polygon2>,
+    cutters: Vec<Polygon2>,
     z0: f64,
     z1: f64,
 }
@@ -878,7 +876,8 @@ fn profile_bounding_radius(index: &ModelIndex<'_>, type_id: &str) -> f64 {
     match index.get(type_id) {
         Some(Entity::ProfileType(pt)) => match &pt.profile {
             Profile2::Circle { radius } => *radius,
-            Profile2::Rect { width, height } => 0.5 * width.min(*height),
+            Profile2::Rect { width, height } => 0.5 * width.hypot(*height),
+            Profile2::Pipe { outer_diameter, .. } => 0.5 * outer_diameter,
             other => other
                 .aabb2()
                 .map(|b| 0.5 * (b.max[0] - b.min[0]).hypot(b.max[1] - b.min[1]))
@@ -967,8 +966,6 @@ fn build_wall_shape(index: &ModelIndex<'_>, wall_ent: &Entity, wall: &WallEntity
             s_start: s_acc,
             y_min,
             y_max,
-            z_min,
-            z_max,
         });
         s_acc += len;
     }
@@ -1015,41 +1012,39 @@ fn build_slab_shape(index: &ModelIndex<'_>, slab: &bimbo_schema::SlabEntity) -> 
         .map(|h| h.iter().map(|p| transform_point2(*p, &placement)).collect())
         .collect();
 
-    let mut shafts = Vec::new();
-    if let Some(storey_id) = index.storey_of(slab.id.as_str()) {
-        for sh_ent in index.shafts_intersecting_storey(storey_id) {
-            if let Entity::Shaft(sh) = sh_ent {
-                let sh_frame = index.storey_placement_for_compat(sh.id.as_str());
-                let sh_poly = sh.geometry.to_polygon(0.05);
-                shafts.push(Polygon2 {
-                    outer: sh_poly
-                        .outer
-                        .iter()
-                        .map(|p| transform_point2(*p, &sh_frame))
-                        .collect(),
-                    holes: Vec::new(),
-                });
-            }
+    let mut cutters = index.shaft_cutters_for_slab(slab, None, 0.002);
+    cutters.extend(planar_openings(index, &slab.id));
+    for cutter in &mut cutters {
+        for p in cutter
+            .outer
+            .iter_mut()
+            .chain(cutter.holes.iter_mut().flatten())
+        {
+            *p = transform_point2(*p, &placement);
         }
     }
 
     PhysicalShape::Slab(SlabShape {
         outer,
         holes,
-        shafts,
+        cutters,
         z0,
         z1,
     })
 }
 
-trait ModelIndexCompat {
-    fn storey_placement_for_compat(&self, entity_id: &str) -> Placement2;
-}
-
-impl ModelIndexCompat for ModelIndex<'_> {
-    fn storey_placement_for_compat(&self, entity_id: &str) -> Placement2 {
-        storey_placement_for(self, entity_id)
-    }
+pub(crate) fn planar_openings(index: &ModelIndex<'_>, host: &str) -> Vec<Polygon2> {
+    index
+        .openings_of(host)
+        .into_iter()
+        .filter_map(|e| match e {
+            Entity::Opening(OpeningEntity {
+                placement: OpeningPlacement::Planar { geometry },
+                ..
+            }) => Some(geometry.to_polygon(0.002)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn build_opening_obb(index: &ModelIndex<'_>, op: &OpeningEntity) -> Option<(Aabb3, Obb3)> {
@@ -1464,7 +1459,23 @@ fn capsule_vs_wall(
             let Some((pen, pt)) = segment_vs_obb(seg[0], seg[1], radius, &ws.obb, clearance) else {
                 continue;
             };
-            if point_in_wall_opening(pt, radius, ws, openings) {
+            let margin = radius + clearance;
+            let across =
+                |p: Point3| (p[0] - ws.origin[0]) * ws.n[0] + (p[1] - ws.origin[1]) * ws.n[1];
+            if clip_z_range(
+                across(seg[0]),
+                across(seg[1]),
+                ws.y_min - margin,
+                ws.y_max + margin,
+            )
+            .is_some_and(|(lo, hi)| {
+                openings.iter().any(|op| {
+                    [lo, hi].iter().all(|t| {
+                        let p = std::array::from_fn(|i| seg[0][i] + t * (seg[1][i] - seg[0][i]));
+                        in_wall_opening(p, margin, margin, ws, op)
+                    })
+                })
+            }) {
                 continue;
             }
             if best.is_none_or(|(bp, _)| pen > bp) {
@@ -1483,12 +1494,20 @@ fn obbs_vs_wall(
 ) -> Option<(f64, Point3)> {
     let mut best: Option<(f64, Point3)> = None;
     for oa in obbs {
-        let approx_r = oa.half[1].max(oa.half[2]);
         for ws in segments {
             let Some((pen, pt)) = obb_vs_obb(oa, &ws.obb, clearance) else {
                 continue;
             };
-            if point_in_wall_opening(pt, approx_r, ws, openings) {
+            let extent = |axis| projected_radius(oa, axis) + clearance;
+            if openings.iter().any(|op| {
+                in_wall_opening(
+                    oa.center,
+                    extent(ws.obb.axes[0]),
+                    extent([0., 0., 1.]),
+                    ws,
+                    op,
+                )
+            }) {
                 continue;
             }
             if best.is_none_or(|(bp, _)| pen > bp) {
@@ -1499,36 +1518,26 @@ fn obbs_vs_wall(
     best
 }
 
-fn point_in_wall_opening(
+fn projected_radius(obb: &Obb3, axis: Point3) -> f64 {
+    obb.axes
+        .iter()
+        .zip(obb.half)
+        .map(|(&u, r)| dot3(u, axis).abs() * r)
+        .sum()
+}
+
+fn in_wall_opening(
     pt: Point3,
-    radius: f64,
+    half_width: f64,
+    half_height: f64,
     ws: &WallSegGeom,
-    openings: &[WallOpeningRect],
+    op: &WallOpeningRect,
 ) -> bool {
-    let dx = pt[0] - ws.origin[0];
-    let dy = pt[1] - ws.origin[1];
-    let s = ws.s_start + dx * ws.u[0] + dy * ws.u[1];
-    let y = dx * ws.n[0] + dy * ws.n[1];
-    if y < ws.y_min - radius - 0.1 || y > ws.y_max + radius + 0.1 {
-        return false;
-    }
-    if pt[2] < ws.z_min - radius || pt[2] > ws.z_max + radius {
-        return false;
-    }
-    for op in openings {
-        let w = op.s1 - op.s0;
-        let h = op.z1 - op.z0;
-        if 2.0 * radius <= w + 1e-4
-            && 2.0 * radius <= h + 1e-4
-            && s >= op.s0 - 1e-4
-            && s <= op.s1 + 1e-4
-            && pt[2] >= op.z0 - 1e-4
-            && pt[2] <= op.z1 + 1e-4
-        {
-            return true;
-        }
-    }
-    false
+    let s = ws.s_start + (pt[0] - ws.origin[0]) * ws.u[0] + (pt[1] - ws.origin[1]) * ws.u[1];
+    s - half_width >= op.s0 - EPS
+        && s + half_width <= op.s1 + EPS
+        && pt[2] - half_height >= op.z0 - EPS
+        && pt[2] + half_height <= op.z1 + EPS
 }
 
 fn capsule_vs_slab(
@@ -1560,7 +1569,7 @@ fn capsule_vs_slab(
                 a[2] + (b[2] - a[2]) * t,
             ];
             let p2 = [p[0], p[1]];
-            if point_in_slab_solid(p2, slab) {
+            if point_in_slab_solid(p2, slab, |_| margin) {
                 let dz_dist = if p[2] < slab.z0 {
                     slab.z0 - p[2]
                 } else if p[2] > slab.z1 {
@@ -1591,7 +1600,12 @@ fn obbs_vs_slab(obbs: &[Obb3], slab: &SlabShape, clearance: f64) -> Option<(f64,
         let Some((pen, pt)) = obb_vs_obb(oa, &slab_obb, clearance) else {
             continue;
         };
-        if !point_in_slab_solid([pt[0], pt[1]], slab) {
+        // Use the actual section centre of the member, never the midpoint
+        // between its box and the centre of a potentially very large slab.
+        let pt = [oa.center[0], oa.center[1], pt[2].clamp(slab.z0, slab.z1)];
+        if !point_in_slab_solid([pt[0], pt[1]], slab, |n| {
+            projected_radius(oa, [n[0], n[1], 0.]) + clearance
+        }) {
             continue;
         }
         if best.is_none_or(|(bp, _)| pen > bp) {
@@ -1620,41 +1634,32 @@ fn slab_aabb(slab: &SlabShape) -> Option<Aabb3> {
     })
 }
 
-fn point_in_slab_solid(p: Point2, slab: &SlabShape) -> bool {
-    if !point_in_ring(p, &slab.outer) {
-        return false;
-    }
-    for hole in &slab.holes {
-        if point_in_ring(p, hole) {
-            return false;
-        }
-    }
-    for sh in &slab.shafts {
-        if point_in_ring(p, &sh.outer) {
-            return false;
-        }
-    }
-    true
-}
-
-fn point_in_ring(p: Point2, ring: &[Point2]) -> bool {
-    if ring.len() < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let n = ring.len();
-    let mut j = n - 1;
-    for i in 0..n {
-        let pi = ring[i];
-        let pj = ring[j];
-        let intersects = ((pi[1] > p[1]) != (pj[1] > p[1]))
-            && (p[0] < (pj[0] - pi[0]) * (p[1] - pi[1]) / (pj[1] - pi[1] + 1e-30) + pi[0]);
-        if intersects {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
+// A centre line inside a void is insufficient. The section, insulation
+// and design clearance must fit between every edge of the opening.
+fn point_in_slab_solid(p: Point2, slab: &SlabShape, radius: impl Fn(Point2) -> f64) -> bool {
+    let fits = |ring: &[Point2]| {
+        ring.iter().zip(ring.iter().cycle().skip(1)).all(|(a, b)| {
+            let (x, y) = (b[0] - a[0], b[1] - a[1]);
+            let l2 = x * x + y * y;
+            if l2 <= EPS * EPS {
+                return true;
+            }
+            let t = (((p[0] - a[0]) * x + (p[1] - a[1]) * y) / l2).clamp(0., 1.);
+            let (dx, dy) = (p[0] - a[0] - t * x, p[1] - a[1] - t * y);
+            let dist = dx.hypot(dy);
+            dist > EPS && dist + EPS >= radius([dx / dist, dy / dist])
+        })
+    };
+    bimbo_schema::point_in_ring(p, &slab.outer)
+        && !slab
+            .holes
+            .iter()
+            .any(|hole| bimbo_schema::point_in_ring(p, hole) && fits(hole))
+        && !slab.cutters.iter().any(|poly| {
+            bimbo_schema::point_in_polygon(p, poly)
+                && fits(&poly.outer)
+                && poly.holes.iter().all(|ring| fits(ring))
+        })
 }
 
 fn clip_z_range(z_a: f64, z_b: f64, z_min: f64, z_max: f64) -> Option<(f64, f64)> {
