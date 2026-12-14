@@ -6,7 +6,7 @@ use bimbo_schema::{
     MepSegmentKind, ModelIndex, OpeningKind, OpeningPlacement, SpaceEntity,
 };
 
-use crate::types::{RenderError, RenderMesh, RenderPlan, RenderPlanError};
+use crate::types::{InstanceMeshRef, RenderError, RenderMesh, RenderPlan, RenderPlanError};
 
 const IFC_B64_CHARS: &[u8; 64] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
@@ -239,6 +239,77 @@ fn build_tessellation_shape(
     Some(w.emit(&format!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{shape_rep_id}))")))
 }
 
+fn build_bbox_tessellation_shape(
+    w: &mut StepWriter,
+    body_subcontext_id: usize,
+    bbox: bimbo_schema::Aabb3,
+) -> Option<usize> {
+    if !bbox
+        .min
+        .iter()
+        .chain(bbox.max.iter())
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let [x0, y0, z0] = bbox.min;
+    let [x1, y1, z1] = bbox.max;
+    if (x1 - x0).abs() <= 1e-6 && (y1 - y0).abs() <= 1e-6 && (z1 - z0).abs() <= 1e-6 {
+        return None;
+    }
+    let pts = [
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
+    ];
+    let mut pt_buf = String::from("IFCCARTESIANPOINTLIST3D((");
+    for (i, p) in pts.iter().enumerate() {
+        if i > 0 {
+            pt_buf.push(',');
+        }
+        let _ = write!(
+            pt_buf,
+            "({},{},{})",
+            fmt_real(p[0]),
+            fmt_real(p[1]),
+            fmt_real(p[2])
+        );
+    }
+    pt_buf.push_str("),$)");
+    let pt_list_id = w.emit(&pt_buf);
+    const TRIS: [[usize; 3]; 12] = [
+        [1, 3, 2],
+        [1, 4, 3],
+        [5, 6, 7],
+        [5, 7, 8],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 4, 8],
+        [3, 8, 7],
+        [4, 1, 5],
+        [4, 5, 8],
+    ];
+    let face_ids: Vec<usize> = TRIS
+        .into_iter()
+        .map(|[a, b, c]| w.emit(&format!("IFCINDEXEDPOLYGONALFACE(({a},{b},{c}))")))
+        .collect();
+    let faces_refs = StepWriter::emit_refs(&face_ids);
+    let faceset_id = w.emit(&format!(
+        "IFCPOLYGONALFACESET(#{pt_list_id},.T.,{faces_refs},$)"
+    ));
+    let shape_rep_id = w.emit(&format!(
+        "IFCSHAPEREPRESENTATION(#{body_subcontext_id},'Body','Tessellation',(#{faceset_id}))"
+    ));
+    Some(w.emit(&format!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{shape_rep_id}))")))
+}
+
 fn ifc_class_for_entity(index: &ModelIndex<'_>, entity: &Entity) -> String {
     match entity {
         Entity::Wall(_) => "IFCWALL".to_owned(),
@@ -436,6 +507,67 @@ fn emit_room_quantities(w: &mut StepWriter, owner: usize, room: &SpaceEntity, st
     ));
 }
 
+fn emit_space_pset(w: &mut StepWriter, owner: usize, room: &SpaceEntity, step: usize) {
+    let is_ext = w.emit("IFCPROPERTYSINGLEVALUE('IsExternal',$,IFCBOOLEAN(.F.),$)");
+    let unheated = if room.unheated { ".T." } else { ".F." };
+    let is_unheated = w.emit(&format!(
+        "IFCPROPERTYSINGLEVALUE('Unheated',$,IFCBOOLEAN({unheated}),$)"
+    ));
+    let ref_val = escape_step_string(
+        room.number
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&room.name),
+    );
+    let prop_ref = w.emit(&format!(
+        "IFCPROPERTYSINGLEVALUE('Reference',$,IFCIDENTIFIER({ref_val}),$)"
+    ));
+    let guid = encode_ifc_guid_from_key(&format!("pset:space:{}", room.id));
+    let rel = encode_ifc_guid_from_key(&format!("relpset:space:{}", room.id));
+    let pset = w.emit(&format!(
+        "IFCPROPERTYSET('{guid}',#{owner},'Pset_SpaceCommon',$,(#{is_ext},#{is_unheated},#{prop_ref}))"
+    ));
+    w.emit(&format!(
+        "IFCRELDEFINESBYPROPERTIES('{rel}',#{owner},$,$,(#{step}),#{pset})"
+    ));
+}
+
+fn emit_wall_pset(
+    w: &mut StepWriter,
+    owner: usize,
+    index: &ModelIndex<'_>,
+    wall: &bimbo_schema::WallEntity,
+    step: usize,
+) {
+    let lb = if wall.structural { ".T." } else { ".F." };
+    let mut props = vec![w.emit(&format!(
+        "IFCPROPERTYSINGLEVALUE('LoadBearing',$,IFCBOOLEAN({lb}),$)"
+    ))];
+    if let Some(Entity::AssemblyType(asm)) = index.get(&wall.type_id) {
+        if let Some(ref fr) = asm.fire_rating {
+            let v = escape_step_string(fr);
+            props.push(w.emit(&format!(
+                "IFCPROPERTYSINGLEVALUE('FireRating',$,IFCLABEL({v}),$)"
+            )));
+        }
+        if let Some(ac) = asm.acoustic_rw_db {
+            let v = escape_step_string(&format!("{ac} dB"));
+            props.push(w.emit(&format!(
+                "IFCPROPERTYSINGLEVALUE('AcousticRating',$,IFCLABEL({v}),$)"
+            )));
+        }
+    }
+    let refs = StepWriter::emit_refs(&props);
+    let guid = encode_ifc_guid_from_key(&format!("pset:wall:{}", wall.id));
+    let rel = encode_ifc_guid_from_key(&format!("relpset:wall:{}", wall.id));
+    let pset = w.emit(&format!(
+        "IFCPROPERTYSET('{guid}',#{owner},'Pset_WallCommon',$,{refs})"
+    ));
+    w.emit(&format!(
+        "IFCRELDEFINESBYPROPERTIES('{rel}',#{owner},$,$,(#{step}),#{pset})"
+    ));
+}
+
 /// Build geometry and semantic relationships from the same phase.
 pub fn export_ifc43_snapshot(
     model: &BimboModel,
@@ -503,8 +635,49 @@ fn write_ifc43(
             .or_default()
             .push(m);
     }
+    let mut instances_by_entity: BTreeMap<&str, &InstanceMeshRef> = BTreeMap::new();
+    for inst in &plan.instances {
+        instances_by_entity
+            .entry(inst.entity_id.as_str())
+            .or_insert(inst);
+    }
 
     let mut w = StepWriter::new();
+
+    // Pre-emit IFCMATERIAL and IFCMATERIALLAYERSET dictionaries
+    let mut mat_step_by_id: BTreeMap<&str, usize> = BTreeMap::new();
+    for ent in index.entities_of_type(EntityType::Material) {
+        if let Entity::Material(mat) = ent {
+            let mname = escape_step_string(&mat.name);
+            let mcat = escape_step_string(&format!("{:?}", mat.category));
+            let step = w.emit(&format!("IFCMATERIAL({mname},$,{mcat})"));
+            mat_step_by_id.insert(mat.id.as_str(), step);
+        }
+    }
+    let mut layer_set_by_assembly: BTreeMap<&str, usize> = BTreeMap::new();
+    for ent in index.entities_of_type(EntityType::AssemblyType) {
+        if let Entity::AssemblyType(asm) = ent {
+            let mut layer_steps = Vec::new();
+            for l in &asm.layers {
+                let Some(&mat_step) = mat_step_by_id.get(l.material_id.as_str()) else {
+                    continue;
+                };
+                let lrole = escape_step_string(&format!("{:?}", l.role));
+                let lstep = w.emit(&format!(
+                    "IFCMATERIALLAYER(#{mat_step},{},.F.,{lrole},$,$,$)",
+                    fmt_real(l.thickness)
+                ));
+                layer_steps.push(lstep);
+            }
+            if !layer_steps.is_empty() {
+                let lrefs = StepWriter::emit_refs(&layer_steps);
+                let aname = escape_step_string(&asm.name);
+                let set_step = w.emit(&format!("IFCMATERIALLAYERSET({lrefs},{aname},$)"));
+                layer_set_by_assembly.insert(asm.id.as_str(), set_step);
+            }
+        }
+    }
+    let mut assoc_by_material_step: BTreeMap<(String, usize), Vec<usize>> = BTreeMap::new();
 
     // Shared boilerplate entities
     let person_id = w.emit("IFCPERSON($,$,'BIMbo',$,$,$,$,$)");
@@ -657,6 +830,7 @@ fn write_ifc43(
                         "IFCSPACE({sp_guid},#{owner_id},{number},$,{function},#{world_placement_id},{shape_ref},{sp_name},.ELEMENT.,.NOTDEFINED.,$)"
                     ));
                     emit_room_quantities(&mut w, owner_id, sp, sp_step);
+                    emit_space_pset(&mut w, owner_id, sp, sp_step);
                     space_steps.push(sp_step);
                     bimbo_to_step.insert(sp.id.clone(), sp_step);
                 }
@@ -740,10 +914,82 @@ fn write_ifc43(
         }
         let shape_id = meshes_by_entity
             .get(eid.as_str())
-            .and_then(|ms| build_tessellation_shape(&mut w, body_subcontext_id, ms));
+            .and_then(|ms| build_tessellation_shape(&mut w, body_subcontext_id, ms))
+            .or_else(|| {
+                instances_by_entity.get(eid.as_str()).and_then(|inst| {
+                    build_bbox_tessellation_shape(&mut w, body_subcontext_id, inst.bbox)
+                })
+            });
         let elem_step =
             emit_physical_element(&mut w, &index, ent, owner_id, world_placement_id, shape_id);
         bimbo_to_step.insert(eid.clone(), elem_step);
+
+        if let Entity::Wall(wall) = ent {
+            emit_wall_pset(&mut w, owner_id, &index, wall, elem_step);
+        }
+        match ent {
+            Entity::Wall(wall) => {
+                if let Some(&ls) = layer_set_by_assembly.get(wall.type_id.as_str()) {
+                    assoc_by_material_step
+                        .entry((format!("asm:{}", wall.type_id), ls))
+                        .or_default()
+                        .push(elem_step);
+                }
+            }
+            Entity::Slab(slab) => {
+                if let Some(&ls) = layer_set_by_assembly.get(slab.type_id.as_str()) {
+                    assoc_by_material_step
+                        .entry((format!("asm:{}", slab.type_id), ls))
+                        .or_default()
+                        .push(elem_step);
+                }
+            }
+            Entity::Roof(roof) => {
+                if let Some(&ls) = layer_set_by_assembly.get(roof.type_id.as_str()) {
+                    assoc_by_material_step
+                        .entry((format!("asm:{}", roof.type_id), ls))
+                        .or_default()
+                        .push(elem_step);
+                }
+            }
+            Entity::Covering(cov) => {
+                if let Some(&ls) = layer_set_by_assembly.get(cov.type_id.as_str()) {
+                    assoc_by_material_step
+                        .entry((format!("asm:{}", cov.type_id), ls))
+                        .or_default()
+                        .push(elem_step);
+                }
+            }
+            Entity::Column(c) => {
+                if let Some(Entity::ProfileType(pt)) = index.get(&c.type_id) {
+                    if let Some(&ms) = mat_step_by_id.get(pt.material_id.as_str()) {
+                        assoc_by_material_step
+                            .entry((format!("mat:{}", pt.material_id), ms))
+                            .or_default()
+                            .push(elem_step);
+                    }
+                }
+            }
+            Entity::Member(m) => {
+                if let Some(Entity::ProfileType(pt)) = index.get(&m.type_id) {
+                    if let Some(&ms) = mat_step_by_id.get(pt.material_id.as_str()) {
+                        assoc_by_material_step
+                            .entry((format!("mat:{}", pt.material_id), ms))
+                            .or_default()
+                            .push(elem_step);
+                    }
+                }
+            }
+            Entity::Reinforcement(r) => {
+                if let Some(&ms) = mat_step_by_id.get(r.material_id.as_str()) {
+                    assoc_by_material_step
+                        .entry((format!("mat:{}", r.material_id), ms))
+                        .or_default()
+                        .push(elem_step);
+                }
+            }
+            _ => {}
+        }
 
         let container_step = index
             .storey_of(eid)
@@ -831,6 +1077,17 @@ fn write_ifc43(
         let refs = StepWriter::emit_refs(&elem_steps);
         w.emit(&format!(
             "IFCRELCONTAINEDINSPATIALSTRUCTURE({rel_guid},#{owner_id},$,$,{refs},#{container_step})"
+        ));
+    }
+
+    for ((key, mat_or_set_step), elem_steps) in assoc_by_material_step {
+        if elem_steps.is_empty() {
+            continue;
+        }
+        let rel_guid = escape_step_string(&encode_ifc_guid_from_key(&format!("relmat:{key}")));
+        let refs = StepWriter::emit_refs(&elem_steps);
+        w.emit(&format!(
+            "IFCRELASSOCIATESMATERIAL({rel_guid},#{owner_id},$,$,{refs},#{mat_or_set_step})"
         ));
     }
 
@@ -1290,5 +1547,82 @@ mod tests {
         assert!(step1.contains("IFCPOLYGONALFACESET("));
         assert!(step1.contains("IFCCARTESIANPOINTLIST3D("));
         assert!(step1.contains("IFCINDEXEDPOLYGONALFACE("));
+        assert!(step1.contains("IFCMATERIAL("));
+        assert!(step1.contains("IFCMATERIALLAYERSET("));
+        assert!(step1.contains("IFCRELASSOCIATESMATERIAL("));
+        assert!(step1.contains("'Pset_WallCommon'"));
+        assert!(step1.contains("'Pset_SpaceCommon'"));
+    }
+
+    #[test]
+    fn ifc43_export_emits_bbox_faceset_for_external_mesh_family_instance() {
+        let mut model = BimboModel::empty_site("site:ext", "Site");
+        add(
+            &mut model,
+            Entity::Building(BuildingEntity {
+                id: "b:1".into(),
+                name: "B".into(),
+                parent: Some("site:ext".into()),
+                meta: EntityMeta::default(),
+                placement: Placement2::default(),
+                kind: BuildingKind::Residential,
+            }),
+        );
+        add(
+            &mut model,
+            Entity::Storey(StoreyEntity {
+                id: "st:1".into(),
+                name: "L1".into(),
+                parent: Some("b:1".into()),
+                meta: EntityMeta::default(),
+                elevation: 0.0,
+                height: 3.0,
+                kind: StoreyKind::Ground,
+            }),
+        );
+        add(
+            &mut model,
+            Entity::FamilyType(FamilyTypeEntity {
+                id: "ft:ahu".into(),
+                name: "AHU".into(),
+                parent: Some("site:ext".into()),
+                meta: EntityMeta::default(),
+                category: ComponentCategory::HvacEquipment,
+                hosting: HostingMode::Free,
+                shape: ShapeAsset::MeshRef {
+                    sha256: "deadbeef".into(),
+                    format: bimbo_schema::MeshFormat::Glb,
+                    bbox_min: [0.0, 0.0, 0.0],
+                    bbox_max: [1.2, 0.8, 1.0],
+                },
+                connectors: Vec::new(),
+                ifc_class_hint: Some("IFCUNITARYEQUIPMENT".into()),
+                allow_scale_override: true,
+            }),
+        );
+        add(
+            &mut model,
+            Entity::FamilyInstance(FamilyInstanceEntity {
+                id: "fi:ahu1".into(),
+                name: "AHU-1".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "ft:ahu".into(),
+                placement: HostPlacement::Free {
+                    placement: Placement3 {
+                        position: [2.0, 3.0, 0.0],
+                        rotation: quat_identity(),
+                    },
+                },
+                mirrored: false,
+                material_override_id: None,
+                scale: None,
+            }),
+        );
+        let plan = build_render_plan(&model, &RenderPlanOptions::default());
+        assert_eq!(plan.instances.len(), 1);
+        let step = export_model_to_ifc43(&model, &plan).unwrap();
+        assert!(step.contains("IFCUNITARYEQUIPMENT("));
+        assert!(step.contains("IFCPOLYGONALFACESET("));
     }
 }

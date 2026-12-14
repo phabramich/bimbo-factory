@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use bimbo_engine::{
-    canonical_json_bytes, BimEngine, ChangeSet, CommitMetadata, CommitResult, EngineError,
-    EntityQuery, InspectOptions, RejectCode,
+    canonical_json_bytes, evaluate_norms, norms_summary_csv, BimEngine, ChangeSet, CommitMetadata,
+    CommitResult, EngineError, EntityQuery, InspectOptions, NormsConfig, RejectCode,
 };
 use bimbo_intents::{
     check_model, compile_intent, intent_json_schema, IdGenerator, Intent, IntentError,
@@ -255,6 +255,14 @@ enum Commands {
         #[arg(long, default_value_t = DEFAULT_LOG_LIMIT)]
         limit: usize,
     },
+    /// Run Russian engineering norms (insolation, daylight KEO, fire egress, parking)
+    Norms {
+        /// Document ID in SQLite DB or path to a .bim.json snapshot file
+        target: String,
+        /// Emit CSV summary instead of JSON report
+        #[arg(long)]
+        csv: bool,
+    },
     /// Run soft diagnostics check on a document
     Check {
         /// Document ID
@@ -310,6 +318,9 @@ enum Commands {
         /// SVG canvas height in pixels
         #[arg(long, default_value_t = 900)]
         height: u32,
+        /// Render monochrome CAD drafting view with hatches, dimensions, north arrow, and stamp
+        #[arg(long)]
+        drafting: bool,
     },
     /// Build 3D RenderPlan JSON for a document
     RenderPlan {
@@ -1113,6 +1124,24 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             write_json_stdout!(&records, pretty)?;
             Ok(EXIT_OK)
         }
+        Commands::Norms { target, csv } => {
+            let path = Path::new(&target);
+            let snapshot = if path.exists() && path.is_file() {
+                let raw = fs::read_to_string(path)?;
+                let value: Value = serde_json::from_str(&raw)?;
+                migrate_to_current(value)?
+            } else {
+                let engine = BimEngine::open_sqlite(&db_path)?;
+                engine.get_snapshot(&target)?
+            };
+            let report = evaluate_norms(&snapshot, &NormsConfig::default());
+            if csv {
+                write_output_string(None, &norms_summary_csv(&report))?;
+            } else {
+                write_json_stdout!(&report, pretty)?;
+            }
+            Ok(EXIT_OK)
+        }
         Commands::Check { doc_id } => {
             let engine = BimEngine::open_sqlite(&db_path)?;
             let snapshot = engine.get_snapshot(&doc_id)?;
@@ -1173,12 +1202,14 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             out,
             width,
             height,
+            drafting,
         } => {
             let engine = BimEngine::open_sqlite(&db_path)?;
             let snapshot = engine.get_snapshot(&doc_id)?;
             let opts = SvgOptions {
                 width_px: width,
                 height_px: height,
+                drafting,
                 ..SvgOptions::default()
             };
             let svg = render_storey_svg(&snapshot, &storey_id, &opts)?;

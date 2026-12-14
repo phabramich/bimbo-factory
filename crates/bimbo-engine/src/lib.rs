@@ -6,6 +6,7 @@ pub mod coordination;
 pub mod design;
 pub mod engine;
 pub mod error;
+pub mod norms;
 pub mod query;
 pub mod sqlite;
 pub mod store;
@@ -19,6 +20,10 @@ pub use coordination::{
 };
 pub use engine::BimEngine;
 pub use error::EngineError;
+pub use norms::{
+    corridor_clear_width_m, evaluate_norms, norms_summary_csv, NormFindingItem, NormStatus,
+    NormsConfig, NormsReport,
+};
 pub use query::{
     build_summary_view, compute_quantities, dependent_entity_ids, list_model_links, run_inspect,
     run_query, BuildingOverview, DocumentSummaryView, EntityQuery, InspectOptions, InspectResult,

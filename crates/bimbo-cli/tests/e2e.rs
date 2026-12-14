@@ -890,14 +890,14 @@ fn direct_sqlite_mcp_mode_end_to_end() {
         &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     );
 
-    // 2. tools/list -> 18 tools
+    // 2. tools/list -> 19 tools
     send_mcp_request(
         &mut stdin,
         &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
     );
     let list = read_mcp_response(&mut reader, &mut stdout_lines);
     assert_eq!(list["id"], 2);
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 19);
 
     // 3. doc_create
     send_mcp_request(

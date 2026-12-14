@@ -98,6 +98,8 @@ pub struct SvgOptions {
     pub show_grid: bool,
     pub show_spaces: bool,
     pub show_labels: bool,
+    #[serde(default)]
+    pub drafting: bool,
 }
 
 impl Default for SvgOptions {
@@ -109,6 +111,7 @@ impl Default for SvgOptions {
             show_grid: true,
             show_spaces: true,
             show_labels: true,
+            drafting: false,
         }
     }
 }

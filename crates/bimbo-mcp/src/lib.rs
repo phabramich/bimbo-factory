@@ -326,6 +326,7 @@ mod tests {
             "detect_clashes",
             "trace_mep_system",
             "compute_quantities",
+            "check_norms",
             "coordination",
             "render_storey_svg",
         ];

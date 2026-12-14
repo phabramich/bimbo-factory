@@ -105,6 +105,7 @@ pub fn build_router_with_viewer(state: ServerState, viewer_dir: Option<PathBuf>)
             get(routes::inspect_entity),
         )
         .route("/api/v1/docs/{doc_id}/check", get(routes::check_doc))
+        .route("/api/v1/docs/{doc_id}/norms", get(routes::get_norms))
         .route("/api/v1/docs/{doc_id}/log", get(routes::get_log))
         .route("/api/v1/docs/{doc_id}/plan", post(routes::plan_intent))
         .route(

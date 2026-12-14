@@ -7,13 +7,13 @@ use bimbo_schema::{
     transform_point3_by_placement3, Aabb2, Aabb3, BimboModel, BrepFormat, ColumnEntity,
     CoveringEntity, CoveringSurface, CurtainGridEdgeRef, CurtainPanelReplacement,
     CurtainWallEntity, Curve2, Curve3, Entity, EntityId, EntityType, FamilyInstanceEntity,
-    FootingEntity, FootingGeometry, GridLayoutRule, HostPlacement, LayerRole, MassEntity, MassForm,
-    MassOperation, MassUsage, MaterialLayer, MemberEntity, MepNodeEntity, MepSegmentEntity,
-    MeshFormat, ModelIndex, OpeningEntity, OpeningKind, OpeningPlacement, Placement2, Placement3,
-    Point2, Point3, Polygon2, Profile2, RailingEntity, RailingSource, RampEntity, RampPart,
-    RebarSpec, ReinforcementEntity, RoofEntity, RoofForm, SectionJustify, ShapeAsset,
-    SiteElementEntity, SiteElementKind, SiteGeometry, SlabEntity, SolidPrim, SpaceEntity,
-    SpaceFunction, StairEntity, StairPart, TerrainEntity, WallEntity, WallSide, EPS,
+    FootingEntity, FootingGeometry, GridLayoutRule, HostPlacement, JoinPolicy, LayerRole,
+    MassEntity, MassForm, MassOperation, MassUsage, MaterialLayer, MemberEntity, MepNodeEntity,
+    MepSegmentEntity, MeshFormat, ModelIndex, OpeningEntity, OpeningKind, OpeningPlacement,
+    Placement2, Placement3, Point2, Point3, Polygon2, Profile2, RailingEntity, RailingSource,
+    RampEntity, RampPart, RebarSpec, ReinforcementEntity, RoofEntity, RoofForm, SectionJustify,
+    ShapeAsset, SiteElementEntity, SiteElementKind, SiteGeometry, SlabEntity, SolidPrim,
+    SpaceEntity, SpaceFunction, StairEntity, StairPart, TerrainEntity, WallEntity, WallSide, EPS,
 };
 
 use crate::poly2d::{
@@ -857,6 +857,115 @@ struct WallOpeningRect {
     z1: f64,
 }
 
+fn wall_corner_setbacks(
+    index: &ModelIndex<'_>,
+    wall: &WallEntity,
+    wall_thick: f64,
+    phase: Option<&str>,
+    openings: &[WallOpeningRect],
+) -> (f64, f64) {
+    let len = wall.length();
+    if len <= EPS
+        || wall.join_policy != JoinPolicy::Auto
+        || wall.slant_rad.abs() > EPS
+        || !matches!(wall.curve, Curve2::Line { .. })
+    {
+        return (0.0, len);
+    }
+    let Some(storey_id) = index.storey_of(&wall.id) else {
+        return (0.0, len);
+    };
+    let active = |e: &Entity| phase.is_none_or(|id| index.entity_visible_in_phase(e, id));
+    let p0 = wall.curve.start();
+    let p1 = wall.curve.end();
+    let u = wall.curve.tangent_at_distance(0.0);
+
+    let mut deltas = [0.0_f64; 2];
+    for (idx, end_pt) in [p0, p1].into_iter().enumerate() {
+        for sib in index.children_of(storey_id) {
+            let Entity::Wall(other) = sib else {
+                continue;
+            };
+            if other.id == wall.id
+                || !active(sib)
+                || other.join_policy != JoinPolicy::Auto
+                || other.slant_rad.abs() > EPS
+                || (other.base_offset - wall.base_offset).abs() > 1e-3
+                || !matches!(other.curve, Curve2::Line { .. })
+            {
+                continue;
+            }
+            let other_thick = match index.get(&other.type_id) {
+                Some(Entity::AssemblyType(a)) => a.total_thickness(),
+                _ => 0.0,
+            };
+            if other_thick <= EPS {
+                continue;
+            }
+            let ou = other.curve.tangent_at_distance(0.0);
+            let sin_ang = (u[0] * ou[1] - u[1] * ou[0]).abs();
+            if sin_ang < 0.1 {
+                continue;
+            }
+            let op0 = other.curve.start();
+            let olen = other.length();
+            if olen <= EPS {
+                continue;
+            }
+            let rel = [end_pt[0] - op0[0], end_pt[1] - op0[1]];
+            let s_other = rel[0] * ou[0] + rel[1] * ou[1];
+            let perp = (rel[0] * (-ou[1]) + rel[1] * ou[0]).abs();
+            let tol = 0.5 * (wall_thick + other_thick) + 0.02;
+            if perp > tol {
+                continue;
+            }
+            if s_other > 0.05 && s_other < olen - 0.05 {
+                // T-junction: this wall meets interior of `other`, trim inward
+                deltas[idx] = (0.5 * other_thick / sin_ang).min(len * 0.45);
+                break;
+            }
+            let at_other_end = s_other.abs() <= tol || (s_other - olen).abs() <= tol;
+            if at_other_end {
+                let strict_diff =
+                    wall.structural != other.structural || (wall_thick - other_thick).abs() > 1e-3;
+                if strict_diff {
+                    let i_win = (wall.structural, wall_thick) > (other.structural, other_thick);
+                    if i_win {
+                        deltas[idx] = -(0.5 * other_thick / sin_ang).min(other_thick);
+                    } else {
+                        deltas[idx] = (0.5 * other_thick / sin_ang).min(len * 0.45);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let min_op_s0 = openings
+        .iter()
+        .map(|o| o.s0)
+        .reduce(f64::min)
+        .unwrap_or(len * 0.45);
+    let max_op_s1 = openings
+        .iter()
+        .map(|o| o.s1)
+        .reduce(f64::max)
+        .unwrap_or(len * 0.55);
+
+    let mut s_start = deltas[0];
+    if s_start > 0.0 {
+        s_start = s_start.min(min_op_s0).min(len * 0.45);
+    }
+    let mut s_end = len - deltas[1];
+    if deltas[1] > 0.0 {
+        s_end = s_end.max(max_op_s1).max(len * 0.55);
+    }
+    if s_end <= s_start + 0.05 {
+        return (0.0, len);
+    }
+    (s_start, s_end)
+}
+
 fn build_wall_mesh(
     index: &ModelIndex<'_>,
     wall: &WallEntity,
@@ -901,6 +1010,8 @@ fn build_wall_mesh(
         })
         .collect();
 
+    let (s_start, s_end) = wall_corner_setbacks(index, wall, thickness, phase, &openings);
+
     // Fast exact box when straight, unslanted, and no openings
     if matches!(wall.curve, Curve2::Line { .. })
         && wall.slant_rad.abs() <= EPS
@@ -914,8 +1025,8 @@ fn build_wall_mesh(
             start,
             u,
             n,
-            0.0,
-            len,
+            s_start,
+            s_end,
             y_min,
             y_max,
             z_base,
@@ -933,15 +1044,15 @@ fn build_wall_mesh(
     }
 
     let mut x_stops = Vec::with_capacity(2 + openings.len() * 2);
-    x_stops.push(0.0);
-    x_stops.push(len);
+    x_stops.push(s_start);
+    x_stops.push(s_end);
     let mut z_stops = Vec::with_capacity(2 + openings.len() * 2);
     z_stops.push(0.0);
     z_stops.push(wall_h);
 
     for o in &openings {
-        x_stops.push(o.s0.clamp(0.0, len));
-        x_stops.push(o.s1.clamp(0.0, len));
+        x_stops.push(o.s0.clamp(s_start, s_end));
+        x_stops.push(o.s1.clamp(s_start, s_end));
         z_stops.push(o.z0.clamp(0.0, wall_h));
         z_stops.push(o.z1.clamp(0.0, wall_h));
     }
@@ -955,9 +1066,22 @@ fn build_wall_mesh(
             .any(|o| sm >= o.s0 && sm <= o.s1 && zm >= o.z0 && zm <= o.z1)
     };
 
+    let is_line = matches!(wall.curve, Curve2::Line { .. });
+    let line_p0 = wall.curve.start();
+    let line_u = wall.curve.tangent_at_distance(0.0);
+
     let pt = |s: f64, y: f64, z: f64| -> Point3 {
-        let p = wall.curve.point_at_distance(s);
-        let u = wall.curve.tangent_at_distance(s);
+        let (p, u) = if is_line {
+            (
+                [line_p0[0] + line_u[0] * s, line_p0[1] + line_u[1] * s],
+                line_u,
+            )
+        } else {
+            (
+                wall.curve.point_at_distance(s),
+                wall.curve.tangent_at_distance(s),
+            )
+        };
         let n = [-u[1], u[0]];
         let y_eff = y + z * slant_tan;
         transform_point3(
@@ -988,8 +1112,8 @@ fn build_wall_mesh(
 
             let emit_bot = z0 <= EPS || is_covered(xm, z0 - 1e-4);
             let emit_top = z1 >= wall_h - EPS || is_covered(xm, z1 + 1e-4);
-            let emit_start = x0 <= EPS || is_covered(x0 - 1e-4, zm);
-            let emit_end = x1 >= len - EPS || is_covered(x1 + 1e-4, zm);
+            let emit_start = x0 <= s_start + EPS || is_covered(x0 - 1e-4, zm);
+            let emit_end = x1 >= s_end - EPS || is_covered(x1 + 1e-4, zm);
 
             for k in 0..steps {
                 let sa = x0 + (x1 - x0) * (k as f64) / (steps as f64);
@@ -4279,5 +4403,140 @@ fn mass_usage_color(usage: MassUsage) -> &'static str {
         MassUsage::Technical => "#8B5CF6",
         MassUsage::Mixed => "#14B8A6",
         MassUsage::Other => "#94A3B8",
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use bimbo_schema::{
+        AssemblyTypeEntity, AssemblyUsage, BuildingEntity, BuildingKind, EntityMeta,
+        MaterialCategory, MaterialEntity, StoreyEntity, StoreyKind, VerticalSpan, WallAlignment,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn wall_l_and_t_junctions_trim_cleanly_without_overlap() {
+        let mut m = BimboModel::empty_site("site:1", "Site");
+        for e in [
+            Entity::Material(MaterialEntity {
+                id: "mat:c".into(),
+                name: "Conc".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                category: MaterialCategory::Concrete,
+                color: "#AAA".into(),
+                opacity: 1.0,
+                density_kg_m3: None,
+                thermal_conductivity_wmk: None,
+                fire_class: None,
+                strength_grade: None,
+            }),
+            Entity::AssemblyType(AssemblyTypeEntity {
+                id: "asm:w".into(),
+                name: "W200".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                usage: AssemblyUsage::Wall,
+                layers: vec![MaterialLayer {
+                    material_id: "mat:c".into(),
+                    thickness: 0.2,
+                    role: LayerRole::Structure,
+                }],
+                fire_rating: None,
+                acoustic_rw_db: None,
+            }),
+            Entity::Building(BuildingEntity {
+                id: "b:1".into(),
+                name: "B".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                placement: Placement2::default(),
+                kind: BuildingKind::Residential,
+            }),
+            Entity::Storey(StoreyEntity {
+                id: "st:1".into(),
+                name: "L1".into(),
+                parent: Some("b:1".into()),
+                meta: EntityMeta::default(),
+                elevation: 0.0,
+                height: 3.0,
+                kind: StoreyKind::Ground,
+            }),
+            // Structural L-priority wall along X: [0, 0] -> [6, 0]
+            Entity::Wall(WallEntity {
+                id: "wall:a".into(),
+                name: "A".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:w".into(),
+                curve: Curve2::line([0.0, 0.0], [6.0, 0.0]),
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                alignment: WallAlignment::Center,
+                structural: true,
+                room_bounding: true,
+                join_policy: JoinPolicy::Auto,
+                slant_rad: 0.0,
+            }),
+            // Non-structural L-junction wall along Y from [0, 0] -> [0, 4]
+            Entity::Wall(WallEntity {
+                id: "wall:b".into(),
+                name: "B".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:w".into(),
+                curve: Curve2::line([0.0, 0.0], [0.0, 4.0]),
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                alignment: WallAlignment::Center,
+                structural: false,
+                room_bounding: true,
+                join_policy: JoinPolicy::Auto,
+                slant_rad: 0.0,
+            }),
+            // T-junction partition from [3, 0] -> [3, 3]
+            Entity::Wall(WallEntity {
+                id: "wall:t".into(),
+                name: "T".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:w".into(),
+                curve: Curve2::line([3.0, 0.0], [3.0, 3.0]),
+                base_offset: 0.0,
+                span: VerticalSpan::Fixed { height: 3.0 },
+                alignment: WallAlignment::Center,
+                structural: false,
+                room_bounding: true,
+                join_policy: JoinPolicy::Auto,
+                slant_rad: 0.0,
+            }),
+        ] {
+            m.entities.insert(e.id().to_owned(), Arc::new(e));
+        }
+
+        let plan = build_render_plan(&m, &RenderPlanOptions::default());
+        let ma = plan
+            .meshes
+            .iter()
+            .find(|m| m.entity_id == "wall:a")
+            .unwrap();
+        let mb = plan
+            .meshes
+            .iter()
+            .find(|m| m.entity_id == "wall:b")
+            .unwrap();
+        let mt = plan
+            .meshes
+            .iter()
+            .find(|m| m.entity_id == "wall:t")
+            .unwrap();
+        // Priority wall:a extends outward by 0.1 at corner -> min.x = -0.1
+        assert!((ma.aabb.min[0] - (-0.1)).abs() < 1e-6);
+        assert!((ma.aabb.max[1] - 0.1).abs() < 1e-6);
+        // Secondary wall:b and T-wall:t start cleanly at y = +0.1 (butt contact with zero overlap)
+        assert!((mb.aabb.min[1] - 0.1).abs() < 1e-6);
+        assert!((mt.aabb.min[1] - 0.1).abs() < 1e-6);
     }
 }

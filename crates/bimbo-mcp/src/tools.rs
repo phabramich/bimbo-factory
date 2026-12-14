@@ -403,6 +403,18 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "check_norms",
+            description: "Run Russian developer engineering norm checks (insolation, daylight factor KEO, fire egress, and parking clearances) against the document.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "docId": { "type": "string", "description": "Target document ID." }
+                },
+                "required": ["docId"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "render_storey_svg",
             description: "Render a 2D architectural SVG floorplan for a specific Storey.",
             input_schema: json!({
@@ -414,7 +426,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "heightPx": { "type": "integer", "minimum": 100, "default": 900 },
                     "showGrid": { "type": "boolean", "default": true },
                     "showSpaces": { "type": "boolean", "default": true },
-                    "showLabels": { "type": "boolean", "default": true }
+                    "showLabels": { "type": "boolean", "default": true },
+                    "drafting": { "type": "boolean", "default": false }
                 },
                 "required": ["docId", "storeyId"],
                 "additionalProperties": false
@@ -578,6 +591,8 @@ struct RenderStoreySvgArgs {
     show_spaces: Option<bool>,
     #[serde(default)]
     show_labels: Option<bool>,
+    #[serde(default)]
+    drafting: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -813,6 +828,16 @@ pub fn call_tool(backend: &dyn McpBackend, name: &str, arguments: Value) -> Tool
                 Err(err) => ToolCallOutcome::from_backend_err(err),
             }
         }
+        "check_norms" => {
+            let parsed: DocIdArgs = match parse_args(args) {
+                Ok(v) => v,
+                Err(outcome) => return outcome,
+            };
+            match backend.check_norms(&parsed.doc_id) {
+                Ok(rep) => ToolCallOutcome::ok_json(&rep),
+                Err(err) => ToolCallOutcome::from_backend_err(err),
+            }
+        }
         "render_storey_svg" => {
             let parsed: RenderStoreySvgArgs = match parse_args(args) {
                 Ok(v) => v,
@@ -826,6 +851,7 @@ pub fn call_tool(backend: &dyn McpBackend, name: &str, arguments: Value) -> Tool
                 show_grid: parsed.show_grid.unwrap_or(defaults.show_grid),
                 show_spaces: parsed.show_spaces.unwrap_or(defaults.show_spaces),
                 show_labels: parsed.show_labels.unwrap_or(defaults.show_labels),
+                drafting: parsed.drafting.unwrap_or(defaults.drafting),
             };
             match backend.render_storey_svg(&parsed.doc_id, &parsed.storey_id, &opts) {
                 Ok(svg) => ToolCallOutcome::ok_text(svg),

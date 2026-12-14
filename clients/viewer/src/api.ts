@@ -114,7 +114,13 @@ export interface RenderPlanOptions {
   sinceRevision?: number;
 }
 
-export type ClashKind = 'mepStructural' | 'mepArchitectural' | 'mepMep';
+export type ClashKind =
+  | 'mepStructural'
+  | 'mepArchitectural'
+  | 'mepMep'
+  | 'structuralArchitectural'
+  | 'architecturalArchitectural'
+  | 'structuralStructural';
 
 export interface ClashReport {
   kind: ClashKind;
@@ -541,11 +547,13 @@ export async function getStoreySvg(
     labels?: boolean;
     phase?: string;
     working?: boolean;
+    style?: 'drafting' | 'standard';
   } = {},
 ): Promise<string> {
   const params = new URLSearchParams();
   if (opts.working) params.set('working','true');
   if (opts.phase) params.set('phase',opts.phase);
+  if (opts.style) params.set('style', opts.style);
   params.set('width', String(opts.width ?? 1200));
   params.set('height', String(opts.height ?? 800));
   params.set('grid', String(opts.grid ?? true));
@@ -773,4 +781,8 @@ export function getCoordination(docId: string, phaseId?: string): Promise<Coordi
 
 export function getChecks(docId: string): Promise<{ revision: number; diagnostics: Diagnostic[] }> {
   return fetchJson(`/api/v1/docs/${encodeURIComponent(docId)}/check`);
+}
+
+export function getNorms(docId: string): Promise<unknown> {
+  return fetchJson(`/api/v1/docs/${encodeURIComponent(docId)}/norms`);
 }

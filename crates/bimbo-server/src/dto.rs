@@ -197,6 +197,7 @@ pub struct SvgQuery {
     pub grid: Option<bool>,
     pub spaces: Option<bool>,
     pub labels: Option<bool>,
+    pub style: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
