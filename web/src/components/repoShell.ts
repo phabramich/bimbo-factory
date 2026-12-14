@@ -70,7 +70,7 @@ export function renderRepoShell(root: HTMLElement, opts: RepoShellOptions): Repo
           </nav>
           <button id="analyze-project" class="forge-nav-item">${icon('analysis')} Анализ модели</button>
           <div class="sidebar-footer">
-            <a class="forge-nav-item" target="_blank" rel="noreferrer" href="${studioUrl(mainWsDocId)}">
+            <a class="forge-nav-item" target="_blank" rel="noreferrer" href="${studioUrl(mainWsDocId, { repo: slug, branch: mainBranch?.name ?? detail.repo.defaultBranch, readonly: mainBranch?.protected ?? true })}">
               ${icon('artifacts')} Открыть в Studio ${icon('external')}
             </a>
             <button class="forge-nav-item" id="sidebar-copy-mcp" title="Скопировать ID документа для MCP · ${esc(mainWsDocId)}">

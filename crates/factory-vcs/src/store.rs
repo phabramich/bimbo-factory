@@ -584,6 +584,57 @@ impl VcsStore {
                 "invalid storey height or corridor width bounds in standards".to_owned(),
             ));
         }
+        let n = &config.norms.config;
+        let solar = &n.insolation;
+        let k = &n.keo;
+        let f = &n.fire;
+        let p = &n.parking;
+        if [
+            config.clearance_m,
+            config.worsening_clash_threshold_m,
+            k.working_plane_height_m,
+        ]
+        .iter()
+        .any(|v| !v.is_finite() || *v < 0.)
+            || [
+                k.min_residential_pct,
+                k.min_office_pct,
+                f.max_dead_end_egress_m,
+                f.max_two_way_egress_m,
+                f.min_corridor_width_m,
+                f.min_egress_door_width_m,
+                f.min_habitable_door_width_m,
+                f.min_stair_width_m,
+                p.min_headroom_m,
+                p.max_ramp_slope,
+                p.min_ramp_width_m,
+                p.min_stall_width_m,
+                p.min_stall_length_m,
+            ]
+            .iter()
+            .any(|v| !v.is_finite() || *v <= 0.)
+            || !(0.0..=1.0).contains(&k.glazing_transmittance)
+            || !(0.05..=0.85).contains(&k.avg_reflectance)
+            || !(2..=16).contains(&k.grid_samples)
+            || solar
+                .latitude_deg
+                .is_some_and(|v| !(-90.0..=90.0).contains(&v))
+            || solar
+                .longitude_deg
+                .is_some_and(|v| !(-180.0..=180.0).contains(&v))
+            || solar.true_north_rad.is_some_and(|v| !v.is_finite())
+            || solar
+                .date_day_of_year
+                .is_some_and(|v| !(1..=366).contains(&v))
+            || !(1..=60).contains(&solar.step_minutes)
+            || solar.edge_exclusion_minutes >= 720
+            || !(0.0..90.0).contains(&solar.min_sun_altitude_deg)
+            || !(0.0..90.0).contains(&solar.grazing_angle_deg)
+        {
+            return Err(VcsError::InvalidArgument(
+                "Недопустимые параметры расчёта норм или коллизий".into(),
+            ));
+        }
         for (func, min_area) in &config.min_area_by_function {
             if !min_area.is_finite() || *min_area < 0.0 {
                 return Err(VcsError::InvalidArgument(format!(
@@ -622,6 +673,7 @@ impl VcsStore {
             message,
             intent_summary,
             None,
+            &[],
         )
     }
 
@@ -659,6 +711,60 @@ impl VcsStore {
             message,
             intent_summary,
             Some((branch, merge)),
+            &[],
+        )
+    }
+
+    pub fn commit_sync(
+        &mut self,
+        branch: &BranchRecord,
+        target: &BranchRecord,
+        model: &BimboModel,
+        author: &str,
+    ) -> Result<CommitRecord, VcsError> {
+        if branch.protected {
+            return Err(VcsError::ProtectedBranch(branch.name.clone()));
+        }
+        if branch.repo_id != target.repo_id {
+            return Err(VcsError::InvalidArgument("Different repositories".into()));
+        }
+        self.write_commit(
+            &branch.repo_id,
+            vec![branch.head_commit.clone(), target.head_commit.clone()],
+            model,
+            author,
+            ActorType::Human,
+            &format!("chore(sync): подтянуть {} в {}", target.name, branch.name),
+            Some("ThreeWayMerge"),
+            Some((branch, None)),
+            &[],
+        )
+    }
+
+    pub fn commit_openings(
+        &mut self,
+        branch: &BranchRecord,
+        model: &BimboModel,
+        author: &str,
+        number: u64,
+        pairs: &[(String, String)],
+    ) -> Result<CommitRecord, VcsError> {
+        if branch.protected {
+            return Err(VcsError::ProtectedBranch(branch.name.clone()));
+        }
+        self.write_commit(
+            &branch.repo_id,
+            vec![branch.head_commit.clone()],
+            model,
+            author,
+            ActorType::Human,
+            &format!(
+                "feat(openings): устройство {} отверстий по заданиям MR !{number}",
+                pairs.len()
+            ),
+            Some("CreateOpening(Void)"),
+            Some((branch, None)),
+            pairs,
         )
     }
 
@@ -673,6 +779,7 @@ impl VcsStore {
         message: &str,
         intent_summary: Option<&str>,
         publish: Option<(&BranchRecord, Option<&MergeRequestRecord>)>,
+        applied: &[(String, String)],
     ) -> Result<CommitRecord, VcsError> {
         if let Err(errors) = validate_model(model) {
             return Err(VcsError::Validation(errors));
@@ -701,6 +808,7 @@ impl VcsStore {
             intent_summary,
             ts,
         )?;
+        Self::apply_task_statuses(&tx, applied)?;
         if let Some((branch, merge)) = publish {
             let updated = tx.execute(
                 "UPDATE branch SET head_commit=?1, updated_at_ms=?2
@@ -2425,83 +2533,63 @@ impl VcsStore {
         rec.ok_or_else(|| VcsError::NotFound(format!("opening task '{id}' not found")))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_opening_task(
+    /// Reconcile the entire set in one transaction. A changed proposal gets
+    /// a fresh ID so a decision from an old browser tab cannot approve it.
+    pub fn reconcile_opening_tasks(
         &mut self,
         repo_id: &str,
-        mr_number: u64,
-        mep_entity_id: &str,
-        host_entity_id: &str,
-        host_kind: &str,
-        storey_id: Option<&str>,
-        point: [f64; 3],
-        width_m: f64,
-        height_m: f64,
-        margin_m: f64,
-        created_by: &str,
-    ) -> Result<OpeningTaskRecord, VcsError> {
-        let mr_i = i64::try_from(mr_number)
-            .map_err(|_| VcsError::InvalidArgument("invalid MR number".to_owned()))?;
-        let now = now_ms();
-        let existing: Option<(String, String)> = self
+        number: u64,
+        proposals: &[crate::model::OpeningProposal],
+        actor: &str,
+    ) -> Result<Vec<OpeningTaskRecord>, VcsError> {
+        let prior = self.list_opening_tasks(repo_id, number)?;
+        let tx = self
             .conn
-            .query_row(
-                "SELECT id, status FROM opening_task
-                 WHERE repo_id = ?1 AND mr_number = ?2 AND mep_entity_id = ?3 AND host_entity_id = ?4",
-                params![repo_id, mr_i, mep_entity_id, host_entity_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((existing_id, status_str)) = existing {
-            if status_str == "pending" {
-                self.conn.execute(
-                    "UPDATE opening_task
-                     SET host_kind = ?1, storey_id = ?2, point_x = ?3, point_y = ?4, point_z = ?5,
-                         width_m = ?6, height_m = ?7, margin_m = ?8, updated_at_ms = ?9
-                     WHERE id = ?10",
-                    params![
-                        host_kind,
-                        storey_id,
-                        point[0],
-                        point[1],
-                        point[2],
-                        width_m,
-                        height_m,
-                        margin_m,
-                        now,
-                        existing_id
-                    ],
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let mut unchanged = BTreeSet::new();
+        for task in &prior {
+            if task.status != OpeningTaskStatus::Obsolete
+                && proposals.iter().any(|p| p.matches(task))
+                && task.status != OpeningTaskStatus::Applied
+            {
+                unchanged.insert((&task.mep_entity_id, &task.host_entity_id));
+            } else if !matches!(
+                task.status,
+                OpeningTaskStatus::Applied | OpeningTaskStatus::Obsolete
+            ) {
+                tx.execute(
+                    "UPDATE opening_task SET status='obsolete',updated_at_ms=?2 WHERE id=?1",
+                    params![task.id, now],
                 )?;
             }
-            return self.get_opening_task(&existing_id);
         }
-
-        let id = format!("otask:{}", Uuid::new_v4());
-        self.conn.execute(
-            "INSERT INTO opening_task (
-               id, repo_id, mr_number, mep_entity_id, host_entity_id, host_kind, storey_id,
-               point_x, point_y, point_z, width_m, height_m, margin_m, status,
-               created_by, decided_by, comment, applied_opening_id, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pending', ?14, NULL, NULL, NULL, ?15, ?15)",
-            params![
-                id,
-                repo_id,
-                mr_i,
-                mep_entity_id,
-                host_entity_id,
-                host_kind,
-                storey_id,
-                point[0],
-                point[1],
-                point[2],
-                width_m,
-                height_m,
-                margin_m,
-                normalize_author(created_by),
-                now
-            ],
-        )?;
-        self.get_opening_task(&id)
+        for p in proposals {
+            if unchanged.contains(&(&p.mep_entity_id, &p.host_entity_id)) {
+                continue;
+            }
+            if !p
+                .point
+                .iter()
+                .chain([&p.margin_m, &p.width_m, &p.height_m])
+                .all(|n| n.is_finite())
+            {
+                return Err(VcsError::InvalidArgument("Invalid opening geometry".into()));
+            }
+            tx.execute("INSERT INTO opening_task (id,repo_id,mr_number,mep_entity_id,host_entity_id,host_kind,storey_id,
+                point_x,point_y,point_z,width_m,height_m,margin_m,status,created_by,created_at_ms,updated_at_ms)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'pending',?14,?15,?15)
+                ON CONFLICT(repo_id,mr_number,mep_entity_id,host_entity_id) DO UPDATE SET
+                 id=excluded.id,host_kind=excluded.host_kind,storey_id=excluded.storey_id,
+                 point_x=excluded.point_x,point_y=excluded.point_y,point_z=excluded.point_z,
+                 width_m=excluded.width_m,height_m=excluded.height_m,margin_m=excluded.margin_m,
+                 status='pending',decided_by=NULL,comment=NULL,applied_opening_id=NULL,
+                 created_by=excluded.created_by,created_at_ms=excluded.created_at_ms,updated_at_ms=excluded.updated_at_ms",
+               params![format!("otask:{}",Uuid::new_v4()),repo_id,number,p.mep_entity_id,p.host_entity_id,p.host_kind,p.storey_id,
+               p.point[0],p.point[1],p.point[2],p.width_m,p.height_m,p.margin_m,normalize_author(actor),now])?;
+        }
+        tx.commit()?;
+        self.list_opening_tasks(repo_id, number)
     }
 
     pub fn decide_opening_task(
@@ -2527,7 +2615,7 @@ impl VcsStore {
         let changed = self.conn.execute(
             "UPDATE opening_task
              SET status = ?1, decided_by = ?2, comment = COALESCE(?3, comment), updated_at_ms = ?4
-             WHERE id = ?5 AND repo_id = ?6 AND mr_number = ?7 AND status != 'applied'",
+             WHERE id = ?5 AND repo_id = ?6 AND mr_number = ?7 AND status NOT IN ('applied','obsolete')",
             params![
                 status.as_str(),
                 normalize_author(decided_by),
@@ -2546,22 +2634,32 @@ impl VcsStore {
         self.get_opening_task(id)
     }
 
-    pub fn mark_opening_task_applied(
-        &mut self,
-        id: &str,
-        applied_opening_id: &str,
-    ) -> Result<OpeningTaskRecord, VcsError> {
-        let now = now_ms();
-        let changed = self.conn.execute(
-            "UPDATE opening_task
-             SET status = 'applied', applied_opening_id = ?1, updated_at_ms = ?2
-             WHERE id = ?3",
-            params![applied_opening_id, now, id],
-        )?;
-        if changed == 0 {
-            return Err(VcsError::NotFound(format!("opening task '{id}' not found")));
+    pub fn mark_openings_applied(&mut self, pairs: &[(String, String)]) -> Result<(), VcsError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::apply_task_statuses(&tx, pairs)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn apply_task_statuses(
+        tx: &rusqlite::Transaction<'_>,
+        pairs: &[(String, String)],
+    ) -> Result<(), VcsError> {
+        for (task, opening) in pairs {
+            if tx.execute(
+                "UPDATE opening_task SET status='applied', applied_opening_id=?1, updated_at_ms=?2
+                WHERE id=?3 AND status='approved'",
+                params![opening, now_ms(), task],
+            )? != 1
+            {
+                return Err(VcsError::MergeBlocked(
+                    "Согласование отверстия изменилось".into(),
+                ));
+            }
         }
-        self.get_opening_task(id)
+        Ok(())
     }
 }
 

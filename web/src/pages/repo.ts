@@ -446,7 +446,7 @@ export async function renderRepoPage(
       // The server protects both sides of any open request from deletion.
       const linked = open.filter((mr) => mr.sourceBranch === branch.name || mr.targetBranch === branch.name);
       const actions = [
-        `<button class="btn btn-sm" data-sync-branch="${esc(branch.name)}">Подтянуть ${esc(detail.repo.defaultBranch)}</button>`,
+        `<button class="btn btn-sm" data-sync-branch="${esc(branch.name)}" ${branch.dirty.isDirty ? 'disabled title="Сначала сохраните черновик"' : ''}>Подтянуть ${esc(detail.repo.defaultBranch)}</button>`,
         ...linked.map((mr) =>
           `<a class="btn btn-sm" href="#/repos/${encSlug}/mr/${mr.number}" title="${esc(mr.title)}">MR !${mr.number}</a>`,
         ),
@@ -572,7 +572,7 @@ export async function renderRepoPage(
       btn.addEventListener('click', async () => {
         const bname = btn.dataset.syncBranch ?? '';
         try {
-          const res = await api.syncBranch(slug, { branch: bname, target: detail.repo.defaultBranch });
+          const res = await api.syncBranch(slug, { branch: bname, target: detail.repo.defaultBranch, expectedRevision: detail.branches.find(b => b.name === bname)?.dirty.liveRevision });
           if (res.status === 'upToDate') ctx.toast(`Ветка ${bname} уже актуальна`);
           else if (res.status === 'synced') ctx.toast(`Изменения ${detail.repo.defaultBranch} подтянуты в ${bname}`);
           else ctx.toast(`Конфликты при синхронизации (${res.conflicts.length})`, true);
@@ -923,6 +923,8 @@ export async function renderRepoPage(
 
   // ================= SECTION: STANDARDS =================
   const s: StandardsConfig = detail.standards;
+  const solar = s.norms?.config?.insolation;
+  const north = solar?.trueNorthRad;
   mainEl.innerHTML = `
     <div class="page-header">
       <div>
@@ -986,9 +988,20 @@ export async function renderRepoPage(
         </label>
         <label style="display:flex;align-items:center;gap:6px;">
           <input type="checkbox" id="std-norms-block" ${s.norms?.blockOnRegressions ? 'checked' : ''} />
-          <span>Блокировать merge при регрессиях норм</span>
+          <span>Блокировать новые и ухудшившиеся нарушения норм</span>
         </label>
+        <label><input type="checkbox" id="std-baseline" ${s.norms?.blockOnBaseline ? 'checked' : ''} /> Блокировать и фоновые нарушения</label>
       </div>
+      <details style="margin-top:14px">
+        <summary>Параметры расчёта норм</summary>
+        <p class="meta">Пустые поля берут координаты и север из модели. Если участок не задан, инсоляция считается предварительно по координатам Москвы.</p>
+        <div class="standards-fields">
+          <label>Широта, °<input class="input" type="number" step="any" min="-90" max="90" id="std-lat" value="${solar?.latitudeDeg ?? ''}" /></label>
+          <label>Долгота, °<input class="input" type="number" step="any" min="-180" max="180" id="std-lon" value="${solar?.longitudeDeg ?? ''}" /></label>
+          <label>Север от +Y против часовой стрелки, °<input class="input" type="number" step="any" id="std-north" value="${north == null ? '' : north * 180 / Math.PI}" /></label>
+          <label>Мин. ширина двери на пути эвакуации, м<input class="input" type="number" min="0.001" step="any" id="std-door" required value="${s.norms?.config?.fire?.minEgressDoorWidthM ?? 0.9}" /></label>
+        </div>
+      </details>
       <div class="actions-row" style="margin-top:16px;">
         <button class="btn btn-primary" id="btn-save-standards">Сохранить и перепроверить MR</button>
       </div>
@@ -1032,6 +1045,14 @@ export async function renderRepoPage(
   });
 
   mainEl.querySelector('#btn-save-standards')?.addEventListener('click', async () => {
+    for (const field of Array.from(mainEl.querySelectorAll<HTMLInputElement>('details input[type=number]'))) {
+      if (!field.checkValidity()) { field.closest('details')!.open = true; field.reportValidity(); return; }
+    }
+    const numberOrNull = (selector: string) => {
+      const field = mainEl.querySelector<HTMLInputElement>(selector)!;
+      return field.value ? field.valueAsNumber : null;
+    };
+    const northDegrees = numberOrNull('#std-north');
     const next: StandardsConfig = {
       ...s,
       minStoreyHeightM: Number(mainEl.querySelector<HTMLInputElement>('#std-min-h')?.value ?? 2.7),
@@ -1051,8 +1072,15 @@ export async function renderRepoPage(
       norms: {
         enabled: mainEl.querySelector<HTMLInputElement>('#std-norms-enabled')?.checked ?? true,
         blockOnRegressions: mainEl.querySelector<HTMLInputElement>('#std-norms-block')?.checked ?? false,
-        blockOnBaseline: s.norms?.blockOnBaseline ?? false,
-        config: s.norms?.config,
+        blockOnBaseline: mainEl.querySelector<HTMLInputElement>('#std-baseline')!.checked,
+        config: {
+          ...s.norms?.config,
+          insolation: {
+            ...solar, latitudeDeg: numberOrNull('#std-lat'), longitudeDeg: numberOrNull('#std-lon'),
+            trueNorthRad: northDegrees == null ? null : northDegrees * Math.PI / 180,
+          },
+          fire: { ...s.norms?.config?.fire, minEgressDoorWidthM: numberOrNull('#std-door') ?? 0.9 },
+        },
       },
     };
     try {

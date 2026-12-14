@@ -64,7 +64,9 @@ pub fn compute_delta_clashes_with_config(
 
     let mut base_map: BTreeMap<ClashPairKey, ClashReport> = BTreeMap::new();
     for c in &base_list {
-        base_map.insert(clash_key(c), c.clone());
+        if !is_clash_waived(c, config) {
+            base_map.insert(clash_key(c), c.clone());
+        }
     }
 
     let mut head_map: BTreeMap<ClashPairKey, ClashReport> = BTreeMap::new();

@@ -874,6 +874,7 @@ export async function renderMrPage(
 
     const taskStatusBadge = (st: OpeningTaskStatus): string => {
       if (st === 'approved') return '<span class="badge badge-info">Согласовано</span>';
+      if (st === 'obsolete') return '<span class="badge badge-muted">Устарело</span>';
       if (st === 'applied') return '<span class="badge badge-pass">Вырезано</span>';
       if (st === 'rejected') return '<span class="badge badge-fail">Отклонено</span>';
       return '<span class="badge badge-warn">На проверке</span>';
@@ -882,12 +883,12 @@ export async function renderMrPage(
     const approvedCount = tasks.filter((t) => t.status === 'approved').length;
     bodyEl.innerHTML = `
       <div class="actions-row" style="justify-content:space-between;margin-bottom:12px;gap:8px;flex-wrap:wrap;">
-        <div class="meta">Задания на отверстия формируются по пересечениям сетей (ОВ/ВК) со стенами и перекрытиями.</div>
+        <div class="meta">Задания на отверстия формируются по пересечениям сетей (ОВ/ВК) со стенами и перекрытиями. ${detail.sourceDirty.isDirty ? 'Сначала сохраните черновик ветки.' : ''}</div>
         <div class="actions-row" style="gap:8px;">
           ${detail.mr.status === 'open' ? '<button class="btn" id="ot-generate">Сформировать по коллизиям</button>' : ''}
           ${
             detail.mr.status === 'open'
-              ? `<button class="btn btn-primary" id="ot-apply" ${approvedCount > 0 ? '' : 'disabled'}>Вырезать согласованные (${approvedCount})</button>`
+              ? `<button class="btn btn-primary" id="ot-apply" ${approvedCount > 0 && !detail.sourceDirty.isDirty ? '' : 'disabled'}>Вырезать согласованные (${approvedCount})</button>`
               : ''
           }
         </div>
@@ -925,7 +926,7 @@ export async function renderMrPage(
                              entityIds: [t.mepEntityId, t.hostEntityId],
                            })}">В 3D</a>
                            ${
-                             detail.mr.status === 'open' && t.status !== 'applied'
+                             detail.mr.status === 'open' && t.status !== 'applied' && t.status !== 'obsolete'
                                ? `<button class="btn btn-sm" data-ot-decide="${esc(t.id)}" data-ot-status="approved">Согласовать</button>
                                   <button class="btn btn-sm quiet" data-ot-decide="${esc(t.id)}" data-ot-status="rejected">Отклонить</button>`
                                : ''
@@ -945,7 +946,7 @@ export async function renderMrPage(
     bodyEl.querySelector('#ot-generate')?.addEventListener('click', async () => {
       try {
         const res = await api.generateOpeningTasks(slug, mrNumber, { marginM: 0.05 });
-        ctx.toast(`Сформировано заданий: ${res.length}`);
+        ctx.toast(`Актуальных заданий: ${res.filter(t => t.status !== 'obsolete' && t.status !== 'applied').length}`);
         await renderInner('openings');
       } catch (err) {
         ctx.toast(String(err), true);

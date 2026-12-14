@@ -145,6 +145,42 @@ pub fn three_way_merge(
             continue;
         }
 
+        // A constrained outer ring is derived from the walls. Compare all
+        // authored fields (including holes) before reporting a conflict.
+        if let (Some(b), Some(o), Some(t)) = (b_ent, o_ent, t_ent) {
+            if let (Entity::Space(base), Entity::Space(ours), Entity::Space(theirs)) =
+                (b.as_ref(), o.as_ref(), t.as_ref())
+            {
+                if !base.boundary_walls.is_empty()
+                    && base.boundary_walls == ours.boundary_walls
+                    && base.boundary_walls == theirs.boundary_walls
+                {
+                    let without_outline = |sp: &bimbo_schema::SpaceEntity| {
+                        let mut copy = sp.clone();
+                        if let bimbo_schema::Region2::Polygon(poly) = &mut copy.geometry {
+                            poly.outer.clear();
+                        }
+                        copy
+                    };
+                    let (b_fields, o_fields, t_fields) = (
+                        without_outline(base),
+                        without_outline(ours),
+                        without_outline(theirs),
+                    );
+                    let selected = if o_fields == t_fields || t_fields == b_fields {
+                        Some(o)
+                    } else if o_fields == b_fields {
+                        Some(t)
+                    } else {
+                        None
+                    };
+                    if let Some(selected) = selected {
+                        merged_entities.insert(id, Arc::clone(selected));
+                        continue;
+                    }
+                }
+            }
+        }
         // Genuine 3-way conflict.
         if let Some(choice) = resolutions.get(&id) {
             match choice {

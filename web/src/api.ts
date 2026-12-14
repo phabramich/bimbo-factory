@@ -84,10 +84,19 @@ export interface NormsGateConfig {
   enabled: boolean;
   blockOnRegressions: boolean;
   blockOnBaseline: boolean;
-  config?: Record<string, unknown>;
+  config?: {
+    insolation?: { latitudeDeg?: number | null; longitudeDeg?: number | null; trueNorthRad?: number | null };
+    fire?: { minEgressDoorWidthM?: number };
+  };
 }
 
-export type OpeningTaskStatus = 'pending' | 'approved' | 'rejected' | 'applied';
+export enum OpeningTaskStatus {
+  Pending = 'pending',
+  Approved = 'approved',
+  Rejected = 'rejected',
+  Applied = 'applied',
+  Obsolete = 'obsolete',
+}
 
 export interface OpeningTaskRecord {
   id: string;
@@ -117,10 +126,18 @@ export interface SyncBranchResponse {
   conflicts: MergeConflict[];
 }
 
+export enum NormStatus {
+  Pass = 'pass',
+  Fail = 'fail',
+  Warn = 'warn',
+  NotApplicable = 'notApplicable',
+  InsufficientData = 'insufficientData',
+}
+
 export interface NormFindingItem {
   domain: string;
   ruleCode: string;
-  severity: 'pass' | 'warn' | 'fail';
+  severity: NormStatus;
   title: string;
   message: string;
   entityIds: string[];
@@ -131,26 +148,18 @@ export interface NormFindingItem {
 }
 
 export interface NormsReport {
-  overallStatus: 'pass' | 'warn' | 'fail';
+  overallStatus: NormStatus;
+  methodVersion?: number;
   insolation: {
-    windows: Array<{ status: string }>;
-    passingWindows?: number;
-    failingWindows?: number;
+    windows: Array<{ status: NormStatus }>;
+    worldSource: string;
+    status: NormStatus;
+    latitudeDeg: number;
+    longitudeDeg: number;
   };
-  keo: {
-    spaces: Array<{ status: string }>;
-    passingSpaces?: number;
-    failingSpaces?: number;
-  };
-  fire: {
-    corridorsChecked?: number;
-    findings: unknown[];
-  };
-  parking: {
-    stallCount?: number;
-    accessibleCount?: number;
-    findings: unknown[];
-  };
+  keo: { spaces: Array<{ status: NormStatus }> };
+  fire: { checkedEgressSpaces: number; uncheckedEgressSpaces?: number; findings: unknown[] };
+  parking: { checkedZones: number; checkedRamps: number; findings: unknown[] };
   findings: NormFindingItem[];
   triangleCount: number;
 }
@@ -699,7 +708,7 @@ export const api = {
       { method: 'DELETE' },
     ),
 
-  syncBranch: (slug: string, payload: { branch: string; target?: string; author?: string }) =>
+  syncBranch: (slug: string, payload: { branch: string; target?: string; author?: string; expectedRevision?: number }) =>
     fetchJson<SyncBranchResponse>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/branches/sync`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

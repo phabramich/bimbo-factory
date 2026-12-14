@@ -196,6 +196,7 @@ pub enum OpeningTaskStatus {
     Approved,
     Rejected,
     Applied,
+    Obsolete,
 }
 
 impl OpeningTaskStatus {
@@ -205,6 +206,7 @@ impl OpeningTaskStatus {
             Self::Approved => "approved",
             Self::Rejected => "rejected",
             Self::Applied => "applied",
+            Self::Obsolete => "obsolete",
         }
     }
 
@@ -214,6 +216,7 @@ impl OpeningTaskStatus {
             "approved" => Some(Self::Approved),
             "rejected" => Some(Self::Rejected),
             "applied" => Some(Self::Applied),
+            "obsolete" => Some(Self::Obsolete),
             _ => None,
         }
     }
@@ -244,6 +247,35 @@ pub struct OpeningTaskRecord {
     pub applied_opening_id: Option<EntityId>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct OpeningProposal {
+    pub mep_entity_id: EntityId,
+    pub host_entity_id: EntityId,
+    pub host_kind: &'static str,
+    pub storey_id: Option<EntityId>,
+    pub point: [f64; 3],
+    pub width_m: f64,
+    pub height_m: f64,
+    pub margin_m: f64,
+}
+
+impl OpeningProposal {
+    pub fn matches(&self, task: &OpeningTaskRecord) -> bool {
+        self.mep_entity_id == task.mep_entity_id
+            && self.host_entity_id == task.host_entity_id
+            && self.host_kind == task.host_kind
+            && self.storey_id == task.storey_id
+            && self
+                .point
+                .iter()
+                .zip(task.point)
+                .all(|(a, b)| (a - b).abs() <= 1e-6)
+            && self.width_m == task.width_m
+            && self.height_m == task.height_m
+            && self.margin_m == task.margin_m
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

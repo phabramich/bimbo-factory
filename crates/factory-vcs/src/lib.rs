@@ -924,6 +924,50 @@ mod tests {
         base.entities
             .insert("sp:1".into(), Arc::new(Entity::Space(bound_sp)));
 
+        // Both independently valid commits update the same derived space.
+        let shift = |id: &str, y: f64| {
+            let mut model = base.clone();
+            let Entity::Wall(w) = Arc::make_mut(model.entities.get_mut(id).unwrap()) else {
+                panic!()
+            };
+            let Curve2::Line { start, end } = &mut w.curve else {
+                panic!()
+            };
+            start[1] = y;
+            end[1] = y;
+            let Entity::Space(sp) = model.entities["sp:1"].as_ref() else {
+                panic!()
+            };
+            let geometry = bimbo_schema::boundary::resolve(&model, sp).unwrap();
+            let Entity::Space(sp) = Arc::make_mut(model.entities.get_mut("sp:1").unwrap()) else {
+                panic!()
+            };
+            sp.geometry = geometry;
+            bimbo_schema::validate_model(&model).unwrap();
+            model
+        };
+        let mut a = shift("w:n", 3.5);
+        let mut b = shift("w:s", 0.5);
+        let MergeOutcome::Clean { model } =
+            three_way_merge(&base, &a, &b, &BTreeMap::new()).unwrap()
+        else {
+            panic!()
+        };
+        let Entity::Space(sp) = model.entities["sp:1"].as_ref() else {
+            panic!()
+        };
+        assert!((sp.geometry.area() - 4.8 * 2.8).abs() < 1e-6);
+        for (model, name) in [(&mut a, "A"), (&mut b, "B")] {
+            let Entity::Space(sp) = Arc::make_mut(model.entities.get_mut("sp:1").unwrap()) else {
+                panic!()
+            };
+            sp.name = name.into();
+        }
+        assert!(matches!(
+            three_way_merge(&base, &a, &b, &BTreeMap::new()).unwrap(),
+            MergeOutcome::Conflicts { .. }
+        ));
+
         // Ours moves north wall up to y=5; theirs leaves walls untouched and adds another space or renames Room
         let mut ours = base.clone();
         if let Entity::Wall(mut wn) = ours.entities.get("w:n").unwrap().as_ref().clone() {

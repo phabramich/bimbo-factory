@@ -425,14 +425,16 @@ export async function renderLibraryPage(
       if (!loadedRepo) return;
       const br = loadedRepo.branches.find((b) => b.name === branchSel.value);
       if (!br) return;
+      okBtn.disabled = br.protected;
       if (br.protected) {
         commitChk.checked = false;
         commitChk.disabled = true;
-        noteEl.textContent = `Ветка ${br.name} защищена: экземпляр попадёт в live-просмотр без коммита. Выберите feature-ветку для коммита.`;
+        noteEl.textContent = `Ветка ${br.name} доступна только для чтения. Для вставки создайте рабочую ветку.`;
       } else {
         commitChk.disabled = false;
-        commitChk.checked = true;
-        noteEl.textContent = '';
+        commitChk.checked = !br.dirty.isDirty;
+        commitChk.disabled = br.dirty.isDirty;
+        noteEl.textContent = br.dirty.isDirty ? 'Вставка войдёт в черновик. Проверьте изменения перед коммитом.' : '';
       }
       storeySel.innerHTML = `<option value="">Загрузка этажей…</option>`;
       try {
@@ -509,7 +511,7 @@ export async function renderLibraryPage(
               ${res.commit ? ` · commit ${esc(res.commit.hash.slice(0, 8))}` : ''}
             </div>
             <div class="actions-row" style="margin-top:8px;">
-              <a class="btn btn-sm btn-primary" href="${studioUrl(wsId)}" target="_blank" rel="noreferrer">
+              <a class="btn btn-sm btn-primary" href="${studioUrl(wsId, { repo: targetSlug, branch })}" target="_blank" rel="noreferrer">
                 Открыть в 3D Studio ↗
               </a>
               <a class="btn btn-sm" href="#/repos/${encodeURIComponent(targetSlug)}/branches">

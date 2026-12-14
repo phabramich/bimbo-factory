@@ -278,12 +278,22 @@ impl FactoryState {
             "application/json; charset=utf-8",
             quantities_bytes,
         ));
-        let norms_cfg = self
-            .lock_vcs()?
-            .get_standards(repo_id)
-            .map(|s| s.norms.config)
-            .unwrap_or_default();
-        let norms_report = bimbo_engine::evaluate_norms(model, &norms_cfg);
+        // A delivery package must retain the exact calculation from the
+        // gate run even if a different standards profile is active later.
+        let standards: StandardsConfig = match schema
+            .and_then(|v| v.get("standards"))
+            .filter(|v| !v.is_null())
+        {
+            Some(s) => serde_json::from_value(s.clone()).map_err(serialization)?,
+            None => self.lock_vcs()?.get_standards(repo_id)?,
+        };
+        let norms_report: bimbo_engine::NormsReport = match run
+            .and_then(|r| r.gates.iter().find(|g| g.id == "norms"))
+            .and_then(|g| g.details.get("report"))
+        {
+            Some(r) => serde_json::from_value(r.clone()).map_err(serialization)?,
+            None => bimbo_engine::evaluate_norms(model, &standards.norms.config),
+        };
         let norms_json = serde_json::to_vec_pretty(&norms_report)
             .map_err(|e| VcsError::Serialization(e.to_string()))?;
         files.push(BuildFile::new(
@@ -319,7 +329,9 @@ impl FactoryState {
             "gateRunId": gate_run_id, "overallStatus": run.map(|r| r.overall_status),
             "baseCommit": run.map(|r| &r.base_commit), "headCommit": run.map(|r| &r.head_commit),
             "conflictResolutions": schema.and_then(|v| v.get("conflictResolutions")),
-            "standards": schema.and_then(|v| v.get("standards")),
+            "standards": standards,
+            "normsMethodVersion":norms_report.method_version,
+            "worldSource":norms_report.insolation.world_source,
             "externalInstances": plan_ifc.instances, "missingAssets": missing,
             "warnings": warnings, "files": files
         });
@@ -373,6 +385,30 @@ impl FactoryState {
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Never include an unrelated Studio draft in a single-operation commit.
+    /// The caller must commit with this snapshot's revision as the CAS guard.
+    pub(crate) fn edit_snapshot(
+        &self,
+        branch: &BranchRecord,
+        require_clean: bool,
+    ) -> Result<BimboModel, FactoryApiError> {
+        let live = self.ensure_branch_workspace(
+            &branch.repo_id,
+            &branch.head_commit,
+            &branch.workspace_doc_id,
+        )?;
+        if require_clean {
+            let committed = self
+                .lock_vcs()?
+                .load_model(&branch.repo_id, &branch.head_commit)?;
+            if live.entities != committed.entities || live.roots != committed.roots {
+                return Err(FactoryApiError::new(StatusCode::CONFLICT, "WORKSPACE_DIRTY",
+                    "В рабочей копии есть изменения. Сначала сохраните черновик отдельным коммитом."));
+            }
+        }
+        Ok(live)
     }
 
     pub fn branch_dirty_status(

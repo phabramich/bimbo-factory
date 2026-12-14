@@ -81,7 +81,7 @@ try {
   // Open the third check explicitly. The automatic selection for this run would be clashes.
   await page.locator('.runs a[aria-label^="!1 Стандарты"]').click();
   await page.locator('[data-select-gate="standards"][aria-expanded="true"]').waitFor();
-  await page.locator('[data-p-status="pass"]').click();
+  await page.locator('[data-p-status="warn"]').click();
   assert.equal(await page.locator('.pipeline-card').count(), 1);
   await page.locator('[data-p-status="fail"]').click();
   await page.locator('[data-select-gate="ai_review"]').click();
@@ -164,7 +164,13 @@ try {
   const manifestName = Object.keys(archive).find(n => n.endsWith('-manifest.json'));
   const manifest = JSON.parse(new TextDecoder().decode(archive[manifestName]));
   assert.equal(manifest.evaluationMode, 'mergedResult');
-  assert.equal(manifest.overallStatus, 'pass');
+  assert.equal(manifest.overallStatus, 'warn');
+  const reportName = Object.keys(archive).find(n => n.endsWith('-norms.json'));
+  const report = JSON.parse(new TextDecoder().decode(archive[reportName]));
+  assert.equal(report.methodVersion, manifest.normsMethodVersion);
+  assert.deepEqual(report.config, manifest.standards.norms.config);
+  assert.equal(report.fire.status, 'insufficientData');
+  assert(report.fire.uncheckedEgressSpaces > 0);
   assert.equal(Object.keys(archive).length, manifest.files.length + 1);
   assert(manifest.files.some(f => f.kind === 'roomsCsv'));
   assert(manifest.files.some(f => f.kind === 'scheduleCsv'));
@@ -220,8 +226,59 @@ try {
   await page.route('**/api/v1/assets/*', route => route.fulfill({ status: 404 }));
   await page.reload();
   await status.filter({ hasText: 'габариты у 2' }).waitFor();
+  await page.unroute('**/api/v1/assets/*');
+
+  // Change project parameters through Factory and open the real protected
+  // workspace from the sidebar. Studio reads the same report via POST /design.
+  await page.goto(view + '/standards');
+  await page.getByText('Параметры расчёта норм').click();
+  await page.locator('#std-lat').fill('54');
+  await page.locator('#std-lon').fill('33');
+  await page.locator('#std-door').fill('1.1');
+  const put = page.waitForResponse(r => r.url() === repo + '/standards' && r.request().method() === 'PUT');
+  await page.locator('#btn-save-standards').click();
+  assert((await put).ok());
+  const mainStudio = new URL(await page.locator('.forge-nav-item[href*="/studio/"]').getAttribute('href'), origin);
+  assert.equal(mainStudio.searchParams.get('readonly'), '1');
+  const failedReads = [];
+  page.on('response', r => {
+    if (r.url().includes('/api/v1/docs/') && !r.ok()) failedReads.push([r.status(), r.url()]);
+  });
+  await page.goto(mainStudio.href);
+  await page.locator('.fb-ro').waitFor();
+  await page.waitForFunction(async () => window.bimbo?.agent &&
+    (await window.bimbo.agent.execute('bimbo_context')).ready && window.bimbo.getActiveStorey());
+  if (!(await page.locator('.design-open').isVisible())) {
+    await page.getByRole('button', { name: /^(Browse|Обзор)$/ }).first().click();
+  }
+  await button('Анализ модели').click();
+  await button('Нормы').click();
+  await page.locator('.bim-design').getByText(/54\.0000°, 33\.0000°/).waitFor();
+  assert.equal(await page.locator('.bd-norm-card').count(), 4);
+  assert.deepEqual(failedReads, []);
+
+  // A pre-existing working copy must still be committable after a reload.
+  const draft = await post('/branches', { name: 'qa/draft' });
+  await post('/branches/intent', { branch: draft.name, commit: false,
+    intent: { type: 'updateSpace', id: 'space:1_living_sw', name: 'Черновик' } });
+  const draftStudio = new URL(mainStudio);
+  draftStudio.searchParams.delete('readonly');
+  draftStudio.searchParams.set('doc', draft.workspaceDocId);
+  draftStudio.searchParams.set('branch', draft.name);
+  await page.goto(draftStudio.href);
+  await page.locator('.fb-dirty').waitFor();
+  const commit = page.waitForResponse(r => r.url() === repo + '/branches/commit');
+  page.once('dialog', dialog => dialog.accept('Studio draft'));
+  await button('Закоммитить').click();
+  assert((await commit).ok());
+  await page.locator('.fb-dirty').waitFor({ state: 'detached' });
+  await page.reload();
+  await page.locator('.factory-bridge .fb-btn').waitFor();
+  assert(await button('Закоммитить').isDisabled());
+  const [clean] = await (await page.request.get(repo + '/branches?name=qa%2Fdraft')).json();
+  assert.equal(clean.dirty.isDirty, false);
   assert.deepEqual(errors, []);
-  console.log('MR plans, branch schedules, room review, ZIP, GLB, published versions, replacements and asset fallback passed.');
+  console.log('Studio project norms, protected reads, reopened draft commit and MR plans, branch schedules, room review, ZIP, GLB, published versions, replacements and asset fallback passed.');
 } finally {
   await browser?.close();
   if (server.exitCode === null) server.kill();

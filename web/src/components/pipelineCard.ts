@@ -246,21 +246,33 @@ function renderGateJobDetails(
   }
 
   if (gate.id === 'norms') {
+    if (details.enabled === false) return '<div class="meta">Проверка отключена в стандартах проекта.</div>';
     const report = details['report'] as NormsReport | undefined;
+    if (report?.overallStatus === 'notApplicable') return '<div class="meta">Нет применимых проверок для этой модели.</div>';
     const regressions = (Array.isArray(details['regressions']) ? details['regressions'] : []) as NormFindingItem[];
     const baseline = (Array.isArray(details['baselineFailures']) ? details['baselineFailures'] : []) as NormFindingItem[];
     const allFindings = report?.findings ?? [...regressions, ...baseline];
-    const regKeys = new Set(regressions.map((r) => `${r.ruleCode}:${r.entityIds.join(',')}`));
+    const key = (f: NormFindingItem) => JSON.stringify([f.ruleCode, f.entityIds, f.measured, f.limit]);
+    const regKeys = new Set(regressions.map(key));
+    const waived = new Set(((details.waived ?? []) as NormFindingItem[]).map(key));
+    const worsened = new Map(((details.worsened ?? []) as { before: NormFindingItem; after: NormFindingItem }[])
+      .map(row => [key(row.after), row.before.measured]));
+    const sun = report?.insolation;
+    const site = sun?.worldSource === 'defaultMoscow' ? 'Координаты по умолчанию' : 'Участок';
+    const location = sun && Number.isFinite(sun.latitudeDeg) && Number.isFinite(sun.longitudeDeg)
+      ? ' · ' + site + ' ' + sun.latitudeDeg.toFixed(4) + '°, ' + sun.longitudeDeg.toFixed(4) + '°' : '';
+    const method = report?.methodVersion ? ' · методика v' + report.methodVersion : '';
 
     return `
       ${
         report
-          ? `<div class="actions-row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+          ? `<div class="meta">Предварительная проверка${esc(method + location)}</div>
+             <div class="actions-row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap;">
                <span class="badge badge-muted">Инсоляция: ${report.insolation?.windows?.length ?? 0} окон</span>
                <span class="badge badge-muted">КЕО: ${report.keo?.spaces?.length ?? 0} помещений</span>
-               <span class="badge badge-muted">Пожарка: ${report.fire?.findings?.length ?? 0} замеч.</span>
-               <span class="badge badge-muted">Паркинг: ${report.parking?.stallCount ?? 0} м/м</span>
-               <span class="badge ${regressions.length > 0 ? 'badge-fail' : 'badge-pass'}">Новых нарушений: ${regressions.length}</span>
+               <span class="badge badge-muted">Пути эвакуации · проверено ${report.fire.checkedEgressSpaces} · без данных ${report.fire.uncheckedEgressSpaces ?? '—'}</span>
+               <span class="badge badge-muted">Паркинг · зон ${report.parking.checkedZones} · рамп ${report.parking.checkedRamps}</span>
+               <span class="badge ${regressions.length > 0 ? 'badge-fail' : 'badge-pass'}">Новых и ухудшившихся: ${regressions.length}</span>
              </div>`
           : ''
       }
@@ -280,9 +292,12 @@ function renderGateJobDetails(
                <tbody>
                  ${allFindings
                    .map((f) => {
-                     const isReg = regKeys.has(`${f.ruleCode}:${f.entityIds.join(',')}`);
-                     const badge =
-                       f.severity === 'fail'
+                     const isReg = regKeys.has(key(f));
+                     const before = worsened.get(key(f));
+                     const isWaived = waived.has(key(f));
+                     const badge = isWaived ? '<span class="badge badge-muted">Исключено</span>'
+                       : before != null ? `<span class="badge badge-fail">Ухудшилось · было ${before.toFixed(2)}</span>`
+                       : f.severity === 'fail'
                          ? `<span class="badge badge-fail">${isReg ? 'Регрессия' : 'Нарушение'}</span>`
                          : f.severity === 'warn'
                            ? `<span class="badge badge-warn">Предупреждение</span>`
@@ -308,7 +323,7 @@ function renderGateJobDetails(
                                  : ''
                              }
                              ${
-                               hasWaive && f.severity === 'fail'
+                               hasWaive && !isWaived && f.severity === 'fail'
                                  ? `<button class="btn btn-sm quiet" data-waive-rule="${esc(f.ruleCode)}" data-waive-entity="${esc(f.entityIds[0] ?? '')}">Исключить</button>`
                                  : ''
                              }

@@ -246,6 +246,7 @@ pub struct CreateBranchRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncBranchRequest {
+    pub expected_revision: Option<u64>,
     pub branch: String,
     #[serde(default)]
     pub target: Option<String>,
@@ -554,7 +555,11 @@ fn build_mr_detail(
         ctx.eval_head_label.clone(),
     )?;
     let tep_diff = compute_tep_diff(&ctx.base_model, &ctx.eval_head_model);
-    let delta_clashes = compute_delta_clashes(&ctx.base_model, &ctx.eval_head_model);
+    let delta_clashes = factory_gates::clashes::compute_delta_clashes_with_config(
+        &ctx.base_model,
+        &ctx.eval_head_model,
+        &state.lock_vcs()?.get_standards(&repo.id)?,
+    );
 
     let mut blocked_reasons = Vec::new();
     if ctx.mr.status != MergeRequestStatus::Open {
@@ -895,16 +900,7 @@ pub async fn sync_branch(
     Json(req): Json<SyncBranchRequest>,
 ) -> Result<Json<SyncBranchResponse>, FactoryApiError> {
     let author = req.author.unwrap_or_else(|| "architect".to_owned());
-    let (
-        repo_id,
-        target_name,
-        mut branch,
-        target_branch,
-        lca_hash,
-        src_model,
-        tgt_model,
-        lca_model,
-    ) = {
+    let (repo_id, target_name, mut branch, target_branch, src_model, tgt_model, lca_model) = {
         let vcs = state.lock_vcs()?;
         let repo = vcs.get_repo_by_slug(&slug)?;
         let branch = vcs.get_branch(&repo.id, &req.branch)?;
@@ -952,35 +948,45 @@ pub async fn sync_branch(
             target_name,
             branch,
             target_branch,
-            lca_hash,
             src_model,
             tgt_model,
             lca_model,
         )
     };
-    let _ = lca_hash;
+    let dirty =
+        state.branch_dirty_status(&repo_id, &branch.head_commit, &branch.workspace_doc_id)?;
+    if dirty.is_dirty
+        || req
+            .expected_revision
+            .is_some_and(|r| r != dirty.live_revision)
+    {
+        return Err(FactoryApiError::new(
+            StatusCode::CONFLICT,
+            "WORKSPACE_DIRTY",
+            "Рабочая копия изменилась. Проверьте и сохраните черновик перед синхронизацией.",
+        ));
+    }
     match three_way_merge(&lca_model, &src_model, &tgt_model, &BTreeMap::new())? {
         MergeOutcome::Clean { model } => {
             let commit = {
                 let mut vcs = state.lock_vcs()?;
-                vcs.commit_model(
-                    &repo_id,
-                    vec![
-                        branch.head_commit.clone(),
-                        target_branch.head_commit.clone(),
-                    ],
+                if vcs.get_branch(&repo_id, &branch.name)? != branch
+                    || vcs.get_branch(&repo_id, &target_name)? != target_branch
+                {
+                    return Err(VcsError::MergeBlocked(
+                        "Ветки изменились. Повторите синхронизацию.".into(),
+                    )
+                    .into());
+                }
+                state.sync_workspace_checked(
+                    &branch.workspace_doc_id,
                     &model,
                     &author,
-                    ActorType::Human,
-                    &format!("chore(sync): подтянуть {target_name} в {}", branch.name),
-                    Some("ThreeWayMerge"),
-                )?
+                    Some(dirty.live_revision),
+                )?;
+                vcs.commit_sync(&branch, &target_branch, &model, &author)?
             };
-            state
-                .lock_vcs()?
-                .update_branch_head(&repo_id, &branch.name, &commit.hash)?;
             branch.head_commit.clone_from(&commit.hash);
-            state.sync_workspace_to_model(&branch.workspace_doc_id, &model, &author)?;
             state.refresh_open_mrs_for_branch(&repo_id, &branch.name)?;
             let view = build_branch_view(&state, &repo_id, branch)?;
             Ok(Json(SyncBranchResponse {
@@ -1011,14 +1017,24 @@ pub async fn sync_branch(
     }
 }
 
+#[derive(Deserialize)]
+pub struct BranchFilter {
+    name: Option<String>,
+}
+
 pub async fn list_branches(
     State(state): State<FactoryState>,
+    Query(filter): Query<BranchFilter>,
     Path(slug): Path<String>,
 ) -> Result<Json<Vec<BranchView>>, FactoryApiError> {
     let (repo_id, branches) = {
         let vcs = state.lock_vcs()?;
         let repo = vcs.get_repo_by_slug(&slug)?;
-        let branches = vcs.list_branches(&repo.id)?;
+        let branches = if let Some(name) = filter.name {
+            vec![vcs.get_branch(&repo.id, &name)?]
+        } else {
+            vcs.list_branches(&repo.id)?
+        };
         (repo.id, branches)
     };
     let mut out = Vec::with_capacity(branches.len());
@@ -1130,16 +1146,15 @@ pub async fn apply_intent_to_branch(
         let branch = vcs.get_branch(&repo.id, &req.branch)?;
         (repo.id, branch)
     };
-    if branch.protected && req.commit {
+    if branch.protected {
         return Err(VcsError::ProtectedBranch(format!(
-            "прямой коммит в защищённую ветку '{}' запрещён — создайте Merge Request",
+            "ветка '{}' доступна только для чтения — создайте рабочую ветку",
             branch.name
         ))
         .into());
     }
 
-    let live =
-        state.ensure_branch_workspace(&repo_id, &branch.head_commit, &branch.workspace_doc_id)?;
+    let live = state.edit_snapshot(&branch, req.commit)?;
     let mut id_gen = UuidIdGenerator::new();
     let tx_id = format!("tx:{}", Uuid::new_v4());
     let compiled = compile_intent(&live, &req.intent, &tx_id, &mut id_gen)?;
@@ -1616,10 +1631,12 @@ pub async fn design(
         };
         (base, vcs.load_model(&repo_id, &right)?)
     };
-    Ok(Json(bimbo_engine::design::analyze(
+    let cfg = state.lock_vcs()?.get_standards(&repo_id)?.norms.config;
+    Ok(Json(bimbo_engine::design::analyze_with_norms(
         base.as_ref(),
         &head,
         &req.query,
+        &cfg,
     )?))
 }
 
@@ -2577,17 +2594,16 @@ pub async fn instantiate_family_on_branch(
         let family = vcs.family_version(&req.family_id, req.version.as_deref())?;
         (repo.id, branch, family)
     };
-    if branch.protected && req.commit {
+    if branch.protected {
         return Err(VcsError::ProtectedBranch(format!(
-            "прямой коммит в защищённую ветку '{}' запрещён — создайте Merge Request",
+            "ветка '{}' доступна только для чтения — создайте рабочую ветку",
             branch.name
         ))
         .into());
     }
 
     let evaluated = evaluate_family(&family, &req.params)?;
-    let live =
-        state.ensure_branch_workspace(&repo_id, &branch.head_commit, &branch.workspace_doc_id)?;
+    let live = state.edit_snapshot(&branch, req.commit)?;
 
     if let Some(sha) = &family.asset_sha256 {
         if state.engine.get_asset(sha)?.is_none() {

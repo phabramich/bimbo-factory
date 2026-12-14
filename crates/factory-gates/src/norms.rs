@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bimbo_engine::norms::{evaluate_norms, NormFindingItem, NormStatus, NormsReport};
 use bimbo_schema::BimboModel;
@@ -26,6 +26,12 @@ fn finding_key(f: &NormFindingItem) -> String {
     format!("{}:{}", f.rule_code, ids.join(","))
 }
 
+// Only failed observations are paired. Their distance from the limit
+// grows in the adverse direction for both minimum and maximum rules.
+fn deficit(f: &NormFindingItem) -> f64 {
+    f.measured.zip(f.limit).map_or(0., |(m, l)| (m - l).abs())
+}
+
 pub fn evaluate_norms_gate(
     base: &BimboModel,
     head: &BimboModel,
@@ -42,7 +48,7 @@ pub fn evaluate_norms_gate(
                 status: GateStatus::Pass,
                 blocking: false,
                 summary: "Проверка инженерных норм отключена в настройках репозитория".to_owned(),
-                details: json!({ "enabled": false }),
+                details: json!({ "enabled": false, "report": report }),
             },
             report,
             regressions: Vec::new(),
@@ -55,49 +61,64 @@ pub fn evaluate_norms_gate(
     let base_report = evaluate_norms(base, &cfg.config);
     let head_report = evaluate_norms(head, &cfg.config);
 
-    let base_fail_keys: BTreeSet<String> = base_report
+    // Pair like observations worst-first. A stair can have several failing
+    // flights sharing a single entity ID, so a set of keys loses information.
+    let mut base_by_key: BTreeMap<String, Vec<&NormFindingItem>> = BTreeMap::new();
+    for f in base_report
         .findings
         .iter()
         .filter(|f| f.severity == NormStatus::Fail)
-        .map(finding_key)
-        .collect();
-    let head_fail_keys: BTreeSet<String> = head_report
+    {
+        base_by_key.entry(finding_key(f)).or_default().push(f);
+    }
+    for list in base_by_key.values_mut() {
+        list.sort_by(|a, b| deficit(a).total_cmp(&deficit(b)));
+    }
+    let mut failures: Vec<_> = head_report
         .findings
         .iter()
         .filter(|f| f.severity == NormStatus::Fail)
-        .map(finding_key)
         .collect();
-
-    let resolved_count = base_fail_keys.difference(&head_fail_keys).count();
-
+    failures.sort_by(|a, b| deficit(b).total_cmp(&deficit(a)));
     let mut regressions = Vec::new();
     let mut baseline_failures = Vec::new();
-    let mut waived_count = 0usize;
-
-    for f in &head_report.findings {
-        if f.severity != NormStatus::Fail {
-            continue;
-        }
+    let mut worsened = Vec::new();
+    let mut waived = Vec::new();
+    for f in failures {
+        let prior = base_by_key.get_mut(&finding_key(f)).and_then(Vec::pop);
         if is_rule_waived(&f.rule_code, &f.entity_ids, standards) {
-            waived_count += 1;
-            continue;
-        }
-        let key = finding_key(f);
-        if base_fail_keys.contains(&key) {
-            baseline_failures.push(f.clone());
+            waived.push(f);
+        } else if let Some(old) = prior {
+            if deficit(f) > deficit(old) + 1e-6 {
+                worsened.push(json!({"before":old,"after":f}));
+                regressions.push(f.clone());
+            } else {
+                baseline_failures.push(f.clone());
+            }
         } else {
             regressions.push(f.clone());
         }
     }
-
-    let blocking_items: Vec<&NormFindingItem> = if cfg.block_on_baseline {
-        regressions.iter().chain(baseline_failures.iter()).collect()
-    } else {
-        regressions.iter().collect()
-    };
-
-    let will_block =
-        !blocking_items.is_empty() && (cfg.block_on_regressions || cfg.block_on_baseline);
+    let mut warn_count = 0;
+    for finding in head_report
+        .findings
+        .iter()
+        .filter(|f| f.severity == NormStatus::Warn)
+    {
+        if is_rule_waived(&finding.rule_code, &finding.entity_ids, standards) {
+            waived.push(finding);
+        } else {
+            warn_count += 1;
+        }
+    }
+    let waived_count = waived.len();
+    let resolved_count: usize = base_by_key.values().map(Vec::len).sum();
+    let blocking_items: Vec<_> = regressions
+        .iter()
+        .filter(|_| cfg.block_on_regressions)
+        .chain(baseline_failures.iter().filter(|_| cfg.block_on_baseline))
+        .collect();
+    let will_block = !blocking_items.is_empty();
 
     let mut bot_threads = Vec::new();
     if will_block {
@@ -139,44 +160,18 @@ pub fn evaluate_norms_gate(
         }
     }
 
-    let warn_count = head_report
-        .findings
-        .iter()
-        .filter(|f| {
-            f.severity == NormStatus::Warn
-                && !is_rule_waived(&f.rule_code, &f.entity_ids, standards)
-        })
-        .count();
-
     let status = if will_block {
         GateStatus::Fail
-    } else if !regressions.is_empty() && !cfg.block_on_regressions && cfg.block_on_baseline {
+    } else if warn_count > 0 || !regressions.is_empty() || !baseline_failures.is_empty() {
         GateStatus::Warn
     } else {
         GateStatus::Pass
     };
-    let _ = warn_count;
-
-    let summary = if will_block {
-        format!(
-            "Новых нарушений норм: {} (фоновых: {}, исправлено: {}, исключений: {})",
-            regressions.len(),
-            baseline_failures.len(),
-            resolved_count,
-            waived_count
-        )
-    } else if !regressions.is_empty() || !baseline_failures.is_empty() {
-        format!(
-            "Рекомендации по нормам: новых {} / фоновых {} (исправлено: {})",
-            regressions.len(),
-            baseline_failures.len(),
-            resolved_count
-        )
+    let summary = if head_report.overall_status == NormStatus::NotApplicable {
+        "Нет применимых проверок для этой модели".into()
     } else {
-        format!(
-            "Инженерные нормы соблюдены (исправлено: {}, исключений: {})",
-            resolved_count, waived_count
-        )
+        format!("Новых: {}, ухудшений: {}, фоновых: {}, предупреждений: {}, исправлено: {}, исключений: {}",
+            regressions.len()-worsened.len(),worsened.len(),baseline_failures.len(),warn_count,resolved_count,waived_count)
     };
 
     let gate = GateResult {
@@ -189,6 +184,9 @@ pub fn evaluate_norms_gate(
             "report": head_report,
             "regressions": regressions,
             "baselineFailures": baseline_failures,
+            "worsened":worsened,
+            "waived":waived,
+            "warningCount":warn_count,
             "resolvedCount": resolved_count,
             "waivedCount": waived_count,
         }),

@@ -18,7 +18,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{Redirect, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bimbo_engine::MAX_ASSET_BYTES;
@@ -62,53 +62,45 @@ async fn factory_api_not_found() -> (StatusCode, Json<ApiErrorBody>) {
     )
 }
 
-async fn protected_branch_write_guard(
+// Use the same decoded route parameters as the document handlers. Read-only
+// POSTs are used by Studio to populate the tree and compare revisions.
+async fn workspace_policy(
     State(state): State<FactoryState>,
-    req: Request<Body>,
+    axum::extract::Path(params): axum::extract::Path<std::collections::BTreeMap<String, String>>,
+    mut req: Request<Body>,
     next: Next,
-) -> Response {
-    let method = req.method().clone();
-    if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        return next.run(req).await;
-    }
+) -> Result<Response, FactoryApiError> {
     let path = req.uri().path();
-    // Allow read-only Design dialog queries posted via Studio
-    if path.ends_with("/design") {
-        return next.run(req).await;
-    }
-    if let Some(rest) = path.strip_prefix("/api/v1/docs/") {
-        let raw_doc_id = rest.split('/').next().unwrap_or("");
-        let doc_id = raw_doc_id.replace("%3A", ":").replace("%2F", "/");
-        if !doc_id.is_empty() {
-            if let Ok(vcs) = state.lock_vcs() {
-                if let Ok(Some(branch)) = vcs.find_branch_by_workspace_doc_id(&doc_id) {
-                    if branch.protected {
-                        return (
-                            StatusCode::FORBIDDEN,
-                            Json(ApiErrorBody {
-                                code: "PROTECTED_BRANCH".to_owned(),
-                                message: format!(
-                                    "Ветка '{}' защищена от прямой записи. Создайте рабочую ветку.",
-                                    branch.name
-                                ),
-                                errors: Vec::new(),
-                                details: None,
-                            }),
-                        )
-                            .into_response();
-                    }
-                }
+    let wants_config = path.ends_with("/design") || path.ends_with("/norms");
+    let read = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+        || (req.method() == Method::POST
+            && ["/design", "/plan", "/query"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix)));
+    if let Some(doc_id) = params.get("doc_id").filter(|_| wants_config || !read) {
+        let vcs = state.lock_vcs()?;
+        if let Some(branch) = vcs.find_branch_by_workspace_doc_id(doc_id)? {
+            if branch.protected && !read {
+                return Err(factory_vcs::VcsError::ProtectedBranch(format!(
+                    "Ветка '{}' защищена от прямой записи. Создайте рабочую ветку.",
+                    branch.name
+                ))
+                .into());
+            }
+            if wants_config {
+                req.extensions_mut()
+                    .insert(vcs.get_standards(&branch.repo_id)?.norms.config);
             }
         }
     }
-    next.run(req).await
+    Ok(next.run(req).await)
 }
 
 pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) -> Router {
     let bimbo_state = ServerState::with_ws_hub(Arc::clone(&state.engine), state.ws_hub.clone());
     let bimbo_router = build_router_with_state(bimbo_state).layer(middleware::from_fn_with_state(
         state.clone(),
-        protected_branch_write_guard,
+        workspace_policy,
     ));
 
     let api_router = Router::new()
@@ -431,7 +423,7 @@ mod tests {
             1
         );
 
-        // Check MR #2 starts completely green (all 4 gates pass!)
+        // The demo lacks egress data. The warning is visible and non-blocking.
         let (st, mr2_init) = send_json(
             &app,
             Method::GET,
@@ -440,7 +432,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(mr2_init["latestGateRun"]["overallStatus"], "pass");
+        assert_eq!(mr2_init["latestGateRun"]["overallStatus"], "warn");
         assert_eq!(mr2_init["evaluationMode"], "mergedResult");
         assert!(mr2_init["mergeCheck"]["canMerge"].as_bool().unwrap());
 
@@ -517,7 +509,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::CONFLICT);
         assert_eq!(err["code"], "STALE_REVIEW");
-        assert_eq!(mr2_after["latestGateRun"]["overallStatus"], "pass");
+        assert_eq!(mr2_after["latestGateRun"]["overallStatus"], "warn");
         assert!(mr2_after["mergeCheck"]["canMerge"].as_bool().unwrap());
 
         // MR #2 merged render-plan includes Storey 3 from updated main!
@@ -794,7 +786,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
-        assert_eq!(mr_col["latestGateRun"]["overallStatus"], "pass");
+        assert_eq!(mr_col["latestGateRun"]["overallStatus"], "warn");
         let col_num = mr_col["mr"]["number"].as_u64().unwrap();
 
         let (st, _) = send_json(
@@ -972,8 +964,24 @@ mod tests {
         let (st, edited) = send_json(&app, Method::POST, &format!("{branches}/intent"), Some(json!({
             "branch":"main", "intent":{"type":"updateSpace","id":"space:1_living_sw","name":"Рабочий вариант"}
         }))).await;
-        assert_eq!(st, StatusCode::OK);
-        let rev = edited["revision"].as_u64().unwrap();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(edited["code"], "PROTECTED_BRANCH");
+        // Preserve the recovery path for drafts created before protection.
+        let doc = "ws:jk-rechnoy:main";
+        let snapshot = state.engine.get_snapshot(doc).unwrap();
+        let intent = serde_json::from_value(
+            json!({"type":"updateSpace","id":"space:1_living_sw","name":"Рабочий вариант"}),
+        )
+        .unwrap();
+        let compiled = bimbo_intents::compile_intent(
+            &snapshot,
+            &intent,
+            "legacy",
+            &mut bimbo_intents::UuidIdGenerator::new(),
+        )
+        .unwrap();
+        let rev =
+            routes::commit_compiled_to_workspace(&state, doc, &compiled, "legacy", None).unwrap();
         let (_, review) = send_json(&app, Method::GET, &mr, None).await;
         assert_eq!(review["targetDirty"]["liveRevision"], rev);
         assert_eq!(review["mergeCheck"]["canMerge"], false);
@@ -1253,7 +1261,7 @@ mod tests {
         assert_eq!(mrs.as_array().unwrap().len(), 2);
         assert_eq!(mrs[0]["latestGates"].as_array().unwrap().len(), 5);
 
-        // Repo pipelines returns >= 2 runs across MR !1 (fail) & MR !2 (pass)
+        // Repo pipelines returns >= 2 runs across MR !1 (fail) & MR !2 (warn)
         let (st, repo_pipes) = send_json(
             &app,
             Method::GET,
@@ -1268,7 +1276,7 @@ mod tests {
             && r["overallStatus"] == "fail"
             && r["gates"].as_array().unwrap().len() == 5));
         assert!(runs.iter().any(|r| r["mrNumber"] == 2
-            && r["overallStatus"] == "pass"
+            && r["overallStatus"] == "warn"
             && r["gates"].as_array().unwrap().len() == 5));
 
         // Apply all fixes on MR !1 -> MR pipelines now contains newest != fail and previous == fail
@@ -1669,13 +1677,21 @@ mod tests {
         let (st_mut, err_body) = send_json(
             &app,
             Method::POST,
-            "/api/v1/docs/ws:jk-rechnoy:main/commit",
+            "/api/v1/docs/ws%3ajk-rechnoy%3amain/commit/intent",
             Some(json!({"baseRevision":1,"intent":{"type":"createStorey","buildingId":"bldg:1","name":"Illegal","height":3.0}})),
         )
         .await;
         assert_eq!(st_mut, StatusCode::FORBIDDEN);
         assert_eq!(err_body["code"], "PROTECTED_BRANCH");
 
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/docs/ws%3Ajk-rechnoy%3Amain/query",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
         // 2. Norms endpoint + Waiver endpoints
         let (st_n, norms_json) = send_json(
             &app,
@@ -1803,6 +1819,17 @@ mod tests {
         assert!(applied["appliedCount"].as_u64().unwrap() >= 1);
         assert_eq!(applied["tasks"][0]["status"], "applied");
 
+        let (_, updated) = send_json(
+            &app,
+            Method::GET,
+            &format!("/factory/api/v1/repos/jk-rechnoy/mrs/{mr_num}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            updated["latestGateRun"]["deltaClashes"]["newClashes"],
+            json!([])
+        );
         // Sync branch from main (upToDate right now)
         let (st_sync, sync_res) = send_json(
             &app,
@@ -1813,5 +1840,332 @@ mod tests {
         .await;
         assert_eq!(st_sync, StatusCode::OK);
         assert_eq!(sync_res["status"], "upToDate");
+    }
+
+    #[tokio::test]
+    async fn project_norms_agree_across_studio_commits_and_ci_and_detect_worsening() {
+        let state = FactoryState::in_memory().unwrap();
+        seed_demo_repo(&state, false).unwrap();
+        let app = build_factory_router(state, FactoryServerConfig::default());
+        let root = "/factory/api/v1/repos/jk-rechnoy";
+        let ws = "/api/v1/docs/ws%3Ajk-rechnoy%3Amain";
+        let url = format!("{root}/standards");
+        let (_, mut cfg) = send_json(&app, Method::GET, &url, None).await;
+        cfg["norms"]["blockOnRegressions"] = json!(true);
+        cfg["norms"]["blockOnBaseline"] = json!(false);
+        cfg["norms"]["config"]["fire"]["minEgressDoorWidthM"] = json!(1.1);
+        cfg["norms"]["config"]["insolation"]["latitudeDeg"] = json!(54.);
+        cfg["norms"]["config"]["insolation"]["longitudeDeg"] = json!(33.);
+        let mut bad = cfg.clone();
+        bad["norms"]["config"]["insolation"]["stepMinutes"] = json!(0);
+        let (st, _) = send_json(&app, Method::PUT, &url, Some(bad)).await;
+        assert!(st.is_client_error());
+        let (st, saved) = send_json(&app, Method::PUT, &url, Some(cfg.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{saved}");
+        let query = json!({"action":"norms"});
+        let (st, expected) = send_json(
+            &app,
+            Method::GET,
+            &format!("{root}/commits/main/norms"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(expected["config"], cfg["norms"]["config"]);
+        assert_eq!(expected["insolation"]["worldSource"], "override");
+        for (method, path, body) in [
+            (Method::GET, format!("{ws}/norms"), None),
+            (Method::POST, format!("{ws}/design"), Some(query.clone())),
+            (
+                Method::POST,
+                format!("{root}/design"),
+                Some(json!({"query":query,"head":"main"})),
+            ),
+        ] {
+            let (st, got) = send_json(&app, method, &path, body).await;
+            assert_eq!(st, StatusCode::OK, "{path}");
+            assert_eq!(got, expected, "{path}");
+        }
+
+        let name = "qa/narrow";
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("{root}/branches"),
+            Some(json!({"name":name})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, res) = send_json(
+            &app,
+            Method::POST,
+            &format!("{root}/branches/intent"),
+            Some(json!({
+                "branch":name, "commit":true,
+                "intent":{"type":"updateOpening","id":"open:1_d_se","width":0.4}
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        let (st, detail) = send_json(
+            &app,
+            Method::POST,
+            &format!("{root}/mrs"),
+            Some(json!({"title":"Narrow door","sourceBranch":name,"targetBranch":"main"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        fn norms_gate(detail: &Value) -> &Value {
+            detail["latestGateRun"]["gates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["id"] == "norms")
+                .unwrap()
+        }
+        let gate = norms_gate(&detail);
+        assert_eq!(gate["details"]["report"]["config"], expected["config"]);
+        assert_eq!(gate["status"], "fail");
+        let change = gate["details"]["worsened"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|delta| delta["after"]["entityIds"][0] == "open:1_d_se")
+            .unwrap();
+        assert_eq!(change["before"]["measured"], 1.);
+        assert_eq!(change["after"]["measured"], 0.4);
+        assert_eq!(change["after"]["limit"], 1.1);
+        assert_eq!(detail["mergeCheck"]["canMerge"], false);
+        cfg["norms"]["blockOnRegressions"] = json!(false);
+        let (st, _) = send_json(&app, Method::PUT, &url, Some(cfg)).await;
+        assert_eq!(st, StatusCode::OK);
+        let number = detail["mr"]["number"].as_u64().unwrap();
+        let (_, detail) = send_json(&app, Method::GET, &format!("{root}/mrs/{number}"), None).await;
+        assert_eq!(norms_gate(&detail)["status"], "warn");
+    }
+
+    #[tokio::test]
+    async fn sync_preserves_dirty_workspace_and_checks_the_reviewed_revision() {
+        let state = FactoryState::in_memory().unwrap();
+        seed_demo_repo(&state, false).unwrap();
+        let app = build_factory_router(state.clone(), FactoryServerConfig::default());
+        let url = "/factory/api/v1/repos/jk-rechnoy/branches";
+        let (_, branch) =
+            send_json(&app, Method::POST, url, Some(json!({"name":"qa/draft"}))).await;
+        let doc = branch["workspaceDocId"].as_str().unwrap();
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("{url}/intent"),
+            Some(json!({
+                "branch":"qa/draft",
+                "intent":{"type":"updateSpace","id":"space:2_kitchen_nw","name":"Черновик"}
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, err) = send_json(
+            &app,
+            Method::POST,
+            &format!("{url}/intent"),
+            Some(json!({
+                "branch":"qa/draft","commit":true,
+                "intent":{"type":"updateSpace","id":"space:1_living_sw","name":"Other"}
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["code"], "WORKSPACE_DIRTY");
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/2/merge",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sync = format!("{url}/sync");
+        let (st, err) = send_json(
+            &app,
+            Method::POST,
+            &sync,
+            Some(json!({"branch":"qa/draft"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["code"], "WORKSPACE_DIRTY");
+        let live = state.engine.get_snapshot(doc).unwrap();
+        assert_eq!(live.entities["space:2_kitchen_nw"].name(), "Черновик");
+        let (_, commit) = send_json(
+            &app,
+            Method::POST,
+            &format!("{url}/commit"),
+            Some(json!({"branch":"qa/draft","message":"save"})),
+        )
+        .await;
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &sync,
+            Some(json!({"branch":"qa/draft","expectedRevision":live.revision-1})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        let (st, result) = send_json(
+            &app,
+            Method::POST,
+            &sync,
+            Some(json!({"branch":"qa/draft","expectedRevision":live.revision})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{result}");
+        assert_eq!(result["status"], "synced");
+        assert_eq!(result["commit"]["parents"][0], commit["hash"]);
+        assert_eq!(result["branch"]["dirty"]["isDirty"], false);
+        assert_eq!(
+            state.engine.get_snapshot(doc).unwrap().entities["space:2_kitchen_nw"].name(),
+            "Черновик"
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_batch_checks_dirty_stale_and_remaining_slab_clashes() {
+        let state = FactoryState::in_memory().unwrap();
+        seed_demo_repo(&state, false).unwrap();
+        let app = build_factory_router(state.clone(), FactoryServerConfig::default());
+        let base = "/factory/api/v1/repos/jk-rechnoy";
+        let (_, branch) = send_json(
+            &app,
+            Method::POST,
+            &format!("{base}/branches"),
+            Some(json!({"name":"qa/cuts"})),
+        )
+        .await;
+        let doc = branch["workspaceDocId"].as_str().unwrap();
+        let intent = format!("{base}/branches/intent");
+        let mut items = Vec::new();
+        for (i, x) in [1, 3].iter().enumerate() {
+            for (end, z) in [1.5, 4.5].iter().enumerate() {
+                items.push(json!({"intent":{
+                    "type":"createMepNode","id":format!("mnode:qa{i}{end}"),
+                    "systemId":"sys:hvac","name":"qa","position":[x,1,z],
+                    "kind":"freeEnd","storeyId":"storey:1"
+                }}));
+            }
+            items.push(json!({"intent":{
+                "type":"createMepSegment","systemId":"sys:hvac","name":"qa",
+                "kind":"duct","typeId":"prof:duct",
+                "startNodeId":format!("mnode:qa{i}0"),"endNodeId":format!("mnode:qa{i}1")
+            }}));
+        }
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &intent,
+            Some(json!({"branch":"qa/cuts","commit":true,"intent":{"type":"batch","items":items}})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, mr) = send_json(
+            &app,
+            Method::POST,
+            &format!("{base}/mrs"),
+            Some(json!({"title":"slab","sourceBranch":"qa/cuts","targetBranch":"main"})),
+        )
+        .await;
+        let mr_url = format!("{base}/mrs/{}", mr["mr"]["number"]);
+        let ot = format!("{mr_url}/opening-tasks");
+        let generate = format!("{ot}/generate");
+        let apply = format!("{ot}/apply");
+        let (_, tasks) = send_json(&app, Method::POST, &generate, None).await;
+        assert_eq!(tasks.as_array().unwrap().len(), 2);
+        for task in tasks.as_array().unwrap() {
+            assert_eq!(task["hostKind"], "slab");
+            let (st, _) = send_json(
+                &app,
+                Method::POST,
+                &format!("{ot}/{}/decision", task["id"].as_str().unwrap()),
+                Some(json!({"status":"approved"})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &intent,
+            Some(json!({
+                "branch":"qa/cuts",
+                "intent":{"type":"updateSpace","id":"space:2_kitchen_nw","name":"Черновик"}
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, err) = send_json(&app, Method::POST, &apply, None).await;
+        assert_eq!(err["code"], "WORKSPACE_DIRTY");
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("{base}/branches/reset"),
+            Some(json!({
+                "branch":"qa/cuts",
+                "expectedRevision":state.engine.get_snapshot(doc).unwrap().revision
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let move_end = |z: f64| {
+            json!({
+                "branch":"qa/cuts","commit":true,
+                "intent":{"type":"updateMepNode","id":"mnode:qa01","position":[1,1,z]}
+            })
+        };
+        let (st, _) = send_json(&app, Method::POST, &intent, Some(move_end(2.0))).await;
+        assert_eq!(st, StatusCode::OK);
+        let before = state.engine.get_snapshot(doc).unwrap();
+        let (st, err) = send_json(&app, Method::POST, &apply, None).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["code"], "STALE_OPENING_TASK");
+        assert_eq!(
+            before.revision,
+            state.engine.get_snapshot(doc).unwrap().revision
+        );
+        let (_, tasks) = send_json(&app, Method::POST, &generate, None).await;
+        assert!(tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["status"] == "obsolete"));
+        send_json(&app, Method::POST, &intent, Some(move_end(4.5))).await;
+        let (_, tasks) = send_json(&app, Method::POST, &generate, None).await;
+        let pending = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["status"] == "pending")
+            .unwrap();
+        send_json(
+            &app,
+            Method::POST,
+            &format!("{ot}/{}/decision", pending["id"].as_str().unwrap()),
+            Some(json!({"status":"approved"})),
+        )
+        .await;
+        let rev = state.engine.get_snapshot(doc).unwrap().revision;
+        let (st, applied) = send_json(&app, Method::POST, &apply, None).await;
+        assert_eq!(st, StatusCode::OK, "{applied}");
+        assert_eq!(applied["appliedCount"], 2);
+        let after = state.engine.get_snapshot(doc).unwrap();
+        assert_eq!(after.revision, rev + 1);
+        assert!(bimbo_engine::detect_clashes(&after, 0.).is_empty());
+        let (_, result) = send_json(&app, Method::GET, &mr_url, None).await;
+        assert_eq!(
+            result["latestGateRun"]["deltaClashes"]["newClashes"],
+            json!([])
+        );
+        assert_eq!(
+            send_json(&app, Method::POST, &apply, None).await.1["code"],
+            "NO_APPROVED_TASKS"
+        );
     }
 }
