@@ -1816,22 +1816,28 @@ function bootstrap(): void {
       }
     };
 
-    const doCommit = async () => {
+    const doCommit = (expectedHeadCommit: string) => {
       const expectedRevision = state.revision;
-      const msg = window.prompt('Сообщение коммита в ветку ' + fBranch, 'Правки из Studio')?.trim();
-      if (!msg) return;
-      try {
+      const d = draft('Коммит в ' + fBranch, 'Закоммитить');
+      const message = d.text('Сообщение коммита', 'Правки из Studio');
+      d.open(async () => {
+        if (state.docId !== factoryParams.get('doc') || state.revision !== expectedRevision)
+          throw Error('Модель изменилась. Откройте форму заново.');
         const res = await fetch(`/factory/api/v1/repos/${encodeURIComponent(fRepo)}/branches/commit`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ branch: fBranch, author: 'architect', message: msg, expectedRevision }),
+          body: JSON.stringify({ branch: fBranch, author: 'architect', message: message.value.trim(),
+            expectedRevision, expectedHeadCommit }),
         });
-        if (!res.ok) throw Error(await res.text());
+        if (!res.ok) {
+          const err = await res.json().catch(() => null);
+          updateFactoryBridge();
+          throw Error(err?.message || 'Не удалось сохранить коммит. Код ' + res.status);
+        }
         updateFactoryBridge();
-        showToast(`Закоммичено в ${fBranch}`);
-      } catch (err) {
-        showToast('Ошибка коммита · ' + (err instanceof Error ? err.message : String(err)));
-      }
+        showToast(`Коммит сохранён в ${fBranch}`);
+      });
+      message.select();
     };
 
     let bridgeVersion = 0;
@@ -1849,14 +1855,14 @@ function bootstrap(): void {
       } else {
         const commitBtn = el('button', 'fb-btn', 'Закоммитить');
         commitBtn.disabled = true;
-        commitBtn.onclick = () => void doCommit();
+        commitBtn.title = 'Проверяем изменения в рабочей копии…';
         bridge.append(commitBtn);
         // Revision numbers alone cannot distinguish a saved commit, undo
         // or a draft that was already present when Studio opened.
         void fetch(`/factory/api/v1/repos/${encodeURIComponent(fRepo)}/branches?name=${encodeURIComponent(fBranch)}`)
           .then(async res => {
             if (!res.ok) throw Error();
-            const branches: { name: string; workspaceDocId: string; protected: boolean;
+            const branches: { name: string; workspaceDocId: string; protected: boolean; headCommit: string;
               dirty: { isDirty: boolean; liveRevision: number; added: number; modified: number; deleted: number } }[] = await res.json();
             if (version !== bridgeVersion) return;
             const branch = branches.find(b => b.name === fBranch && b.workspaceDocId === state.docId);
@@ -1869,6 +1875,10 @@ function bootstrap(): void {
               commitBtn.before(el('span', 'fb-dirty', `+${d.added} ~${d.modified} −${d.deleted}`));
               commitBtn.classList.add('primary');
               commitBtn.disabled = false;
+              commitBtn.title = 'Сохранить правки в ветке ' + fBranch;
+              commitBtn.onclick = () => doCommit(branch.headCommit);
+            } else {
+              commitBtn.title = 'Все изменения уже сохранены';
             }
           }).catch(() => { commitBtn.title = 'Статус рабочей копии недоступен'; });
       }

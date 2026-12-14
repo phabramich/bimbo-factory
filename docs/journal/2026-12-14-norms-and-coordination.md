@@ -59,3 +59,7 @@ Local changes against `d348341`. No BIM document migration and no new dependenci
 
 - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (114 passed) and `cargo build -p bimbo-cli` succeeded.
 - Under `clients/viewer`, `pnpm typecheck`, `pnpm build`, `node scripts/test-design.mjs ../../examples/swiss-dwellings-18565/sd18565.bim.json` and `node scripts/test-review.mjs` passed. Vite warns about the main bundle size. One earlier debug run exceeded the 30 s wait for the full model report. Its dedicated 90 s wait leaves the default timeout for the other checks unchanged.
+
+## T19.3 · Коммит из Studio в Factory
+
+На копии Swiss Dwellings при открытом MR сервер уже записал коммит, пока кнопка ждала ответа от автоматических проверок. В clients/viewer/src/main.ts используется общая форма Studio с индикатором сохранения, защитой от повторной отправки и выводом ошибки. Вместе с ревизией отправляется ожидаемый коммит ветки для проверки в Factory. Сервер прежней версии игнорирует дополнительное поле.
