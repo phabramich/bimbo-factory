@@ -10,7 +10,7 @@ cd "$REPO_ROOT"
 REMOTE_NAME="bimbo-core"
 REMOTE_URL="https://github.com/phabramich/bimbo-core.git"
 PREFIX="vendor/bimbo-core"
-REF="${1:-feature/core-v05-38-entities}"
+REF="${1:-main}"
 
 if [ -n "$(git status --porcelain)" ]; then
   echo "error: working tree is not clean. Commit or stash your changes before running git subtree pull." >&2
