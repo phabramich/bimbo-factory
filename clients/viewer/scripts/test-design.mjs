@@ -60,6 +60,10 @@ try {
   await panel.getByLabel('Этаж А').selectOption('storey:50737');
   await panel.getByLabel('Этаж Б').selectOption('storey:50765');
   await panel.getByLabel('Слой').selectOption('openings');
+  const search = panel.getByLabel('Поиск', { exact: true });
+  await search.fill('no-such-opening');
+  await panel.getByText('По запросу ничего не найдено.').waitFor();
+  await search.fill('');
   await panel.getByText('open:50737-281 → open:50765-222').click();
   await panel.getByText(/Δ 20\.66/).waitFor();
   if (process.env.BIMBO_DESIGN_SCREENSHOT)
@@ -86,9 +90,22 @@ try {
   await button('Ведомости').click();
   await panel.getByLabel('Ведомость').selectOption('spaces');
   await panel.getByText(/956 строк/).waitFor();
+  await button('Нормы').click();
+  // Debug builds trace the entire 22-storey scene for the first report.
+  await panel.locator('.bd-norm-card').first().waitFor({ timeout: 90000 });
+  const cards = await panel.locator('.bd-norm-card').allTextContents();
+  assert.equal(cards.length, 4);
+  assert(!cards.some(text => /undefined|NaN/.test(text)));
+  await panel.getByLabel('Статус', { exact: true }).selectOption('fail');
+  const statuses = await panel.locator('tbody tr td:nth-child(3)').allTextContents();
+  assert(statuses.length > 0 && statuses.every(text => text === 'Нарушение'));
+  await button('Далее').click();
+  await panel.getByText(/^101–/).waitFor();
+  await panel.getByLabel('Статус', { exact: true }).selectOption('warn');
+  await panel.getByText('Предупреждение', { exact: true }).first().waitFor();
   await button('Закрыть').click();
   assert.deepEqual(errors, []);
-  console.log('Swiss Dwellings overlay, impact, tolerance, rank, stacks and schedules passed');
+  console.log('Swiss Dwellings overlay, impact, tolerance, rank, stacks, schedules and norms passed');
 } catch (error) {
   console.error(await page?.evaluate(() => document.body.innerText.slice(-950)));
   throw error;

@@ -140,7 +140,6 @@ function bootstrap(): void {
   let activeRenderRevision: number | null = null;
   let activeRenderOptionsKey: string | null = null;
 
-  let factoryBaselineRev: number | null = null;
   let updateFactoryBridge = () => {};
 
   const factoryParams = new URLSearchParams(location.search);
@@ -1237,7 +1236,6 @@ function bootstrap(): void {
         schedules.tab = report?.rooms.length ? Tab.Rooms : report?.equipment.length ? Tab.Equipment : Tab.Tree;
       }
       ui.revBadge.textContent = tx('Revision ') + plan.revision;
-      if (factoryBaselineRev === null) factoryBaselineRev = plan.revision;
       updateFactoryBridge();
       document.title = summary.name + ' · BIMbo';
       ui.empty.hidden = Object.keys(summary.countsByType).length > 1;
@@ -1331,6 +1329,7 @@ function bootstrap(): void {
     local = { revision: -1, undo: 0, redo: 0 };
     ++generation;
     state.docId = nextDocId;
+    if (fRepo && fBranch) updateFactoryBridge();
     agent.reset();
     ui.visualize.disabled = true;
     ui.edition.disabled = ui.explode.disabled = true;
@@ -1810,6 +1809,7 @@ function bootstrap(): void {
         nextUrl.searchParams.set('doc', created.studioDocId);
         nextUrl.searchParams.set('branch', created.name);
         nextUrl.searchParams.delete('readonly');
+        nextUrl.searchParams.delete('mr');
         location.href = nextUrl.toString();
       } catch (err) {
         showToast('Не удалось создать ветку · ' + (err instanceof Error ? err.message : String(err)));
@@ -1817,16 +1817,16 @@ function bootstrap(): void {
     };
 
     const doCommit = async () => {
+      const expectedRevision = state.revision;
       const msg = window.prompt('Сообщение коммита в ветку ' + fBranch, 'Правки из Studio')?.trim();
       if (!msg) return;
       try {
         const res = await fetch(`/factory/api/v1/repos/${encodeURIComponent(fRepo)}/branches/commit`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ branch: fBranch, author: 'architect', message: msg }),
+          body: JSON.stringify({ branch: fBranch, author: 'architect', message: msg, expectedRevision }),
         });
         if (!res.ok) throw Error(await res.text());
-        factoryBaselineRev = state.revision;
         updateFactoryBridge();
         showToast(`Закоммичено в ${fBranch}`);
       } catch (err) {
@@ -1834,8 +1834,12 @@ function bootstrap(): void {
       }
     };
 
+    let bridgeVersion = 0;
     updateFactoryBridge = () => {
+      const version = ++bridgeVersion;
       bridge.replaceChildren();
+      bridge.hidden = state.docId !== factoryParams.get('doc');
+      if (bridge.hidden) return;
       bridge.append(el('span', 'fb-branch', `${fRepo} · ${fBranch}`));
       if (fReadonly) {
         bridge.append(el('span', 'fb-ro', 'Только чтение'));
@@ -1843,14 +1847,30 @@ function bootstrap(): void {
         forkBtn.onclick = () => void doCreateBranch();
         bridge.append(forkBtn);
       } else {
-        const base = factoryBaselineRev;
-        const dirty = base !== null && state.revision > base;
-        if (dirty && base !== null) {
-          bridge.append(el('span', 'fb-dirty', `Есть правки (+${state.revision - base})`));
-        }
-        const commitBtn = el('button', dirty ? 'fb-btn primary' : 'fb-btn', 'Закоммитить');
+        const commitBtn = el('button', 'fb-btn', 'Закоммитить');
+        commitBtn.disabled = true;
         commitBtn.onclick = () => void doCommit();
         bridge.append(commitBtn);
+        // Revision numbers alone cannot distinguish a saved commit, undo
+        // or a draft that was already present when Studio opened.
+        void fetch(`/factory/api/v1/repos/${encodeURIComponent(fRepo)}/branches?name=${encodeURIComponent(fBranch)}`)
+          .then(async res => {
+            if (!res.ok) throw Error();
+            const branches: { name: string; workspaceDocId: string; protected: boolean;
+              dirty: { isDirty: boolean; liveRevision: number; added: number; modified: number; deleted: number } }[] = await res.json();
+            if (version !== bridgeVersion) return;
+            const branch = branches.find(b => b.name === fBranch && b.workspaceDocId === state.docId);
+            if (!branch || branch.protected || branch.dirty.liveRevision !== state.revision) {
+              commitBtn.title = 'Проверьте ветку и обновите модель';
+              return;
+            }
+            const d = branch.dirty;
+            if (d.isDirty) {
+              commitBtn.before(el('span', 'fb-dirty', `+${d.added} ~${d.modified} −${d.deleted}`));
+              commitBtn.classList.add('primary');
+              commitBtn.disabled = false;
+            }
+          }).catch(() => { commitBtn.title = 'Статус рабочей копии недоступен'; });
       }
       const link = document.createElement('a');
       link.href = backHref;

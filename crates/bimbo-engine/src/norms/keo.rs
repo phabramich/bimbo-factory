@@ -268,7 +268,9 @@ pub fn evaluate_keo(
         .iter()
         .filter(|r| r.status == NormStatus::Fail)
         .count();
-    let status = if failed_count > 0 {
+    let status = if results.is_empty() {
+        NormStatus::NotApplicable
+    } else if failed_count > 0 {
         NormStatus::Fail
     } else {
         NormStatus::Pass

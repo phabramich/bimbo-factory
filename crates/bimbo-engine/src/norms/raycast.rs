@@ -1,7 +1,8 @@
 use bimbo_schema::{
-    dist2, point_in_ring, ring_signed_area, transform_point2, transform_point3, Aabb3, BimboModel,
-    Curve2, Curve3, Entity, EntityId, MassForm, MemberRole, ModelIndex, OpeningPlacement,
-    Placement2, Point2, Point3, Polygon2, RoofForm, SectionJustify, ShapeAsset, SolidPrim, EPS,
+    dist2, polygon_difference_cells, ring_signed_area, transform_point2, transform_point3, Aabb3,
+    BimboModel, Curve2, Curve3, Entity, EntityId, MassForm, MemberRole, ModelIndex,
+    OpeningPlacement, Placement2, Point2, Point3, Polygon2, RoofForm, SectionJustify, ShapeAsset,
+    SolidPrim, EPS,
 };
 
 #[derive(Clone, Debug)]
@@ -37,6 +38,8 @@ impl Triangle {
     }
 }
 
+const STACK_SIZE: usize = 64;
+
 enum Node {
     Leaf {
         aabb: Aabb3,
@@ -61,7 +64,7 @@ impl TriangleBvh {
         let mut indices: Vec<usize> = (0..triangles.len()).collect();
         let mut nodes = Vec::new();
         if !indices.is_empty() {
-            build_node(&triangles, &mut indices, 0, triangles.len(), &mut nodes);
+            build_node(&triangles, &mut indices, 0, triangles.len(), &mut nodes, 1);
         }
         Self {
             triangles,
@@ -74,12 +77,14 @@ impl TriangleBvh {
         self.triangles.len()
     }
 
+    /// Return the closest occluder. Its identity must not depend on the
+    /// order in which the BVH visits the two sides of a partition.
     pub fn any_hit(
         &self,
         origin: Point3,
         dir: Point3,
         t_min: f64,
-        t_max: f64,
+        mut t_max: f64,
         ignore_entity_id: Option<&str>,
     ) -> Option<EntityId> {
         if self.nodes.is_empty() {
@@ -102,7 +107,8 @@ impl TriangleBvh {
                 f64::INFINITY.copysign(dir[2])
             },
         ];
-        let mut stack = [0usize; 64];
+        let mut closest: Option<&str> = None;
+        let mut stack = [0usize; STACK_SIZE];
         let mut sp = 1usize;
         stack[0] = 0;
 
@@ -119,8 +125,12 @@ impl TriangleBvh {
                         if ignore_entity_id.is_some_and(|ig| ig == tri.entity_id) {
                             continue;
                         }
-                        if ray_triangle(origin, dir, tri, t_min, t_max) {
-                            return Some(tri.entity_id.clone());
+                        if let Some(t) = ray_triangle(origin, dir, tri, t_min, t_max) {
+                            let id = tri.entity_id.as_str();
+                            if t < t_max || closest.is_none_or(|old| id < old) {
+                                closest = Some(id);
+                                t_max = t;
+                            }
                         }
                     }
                 }
@@ -128,15 +138,13 @@ impl TriangleBvh {
                     if !ray_aabb(origin, inv_dir, aabb, t_min, t_max) {
                         continue;
                     }
-                    if sp + 2 <= stack.len() {
-                        stack[sp] = *right;
-                        stack[sp + 1] = *left;
-                        sp += 2;
-                    }
+                    stack[sp] = *right;
+                    stack[sp + 1] = *left;
+                    sp += 2;
                 }
             }
         }
-        None
+        closest.map(str::to_owned)
     }
 }
 
@@ -161,6 +169,7 @@ fn build_node(
     start: usize,
     end: usize,
     nodes: &mut Vec<Node>,
+    depth: usize,
 ) -> usize {
     let mut aabb = triangles[indices[start]].aabb();
     for &idx in &indices[start + 1..end] {
@@ -168,43 +177,85 @@ fn build_node(
     }
     let len = end - start;
     let node_idx = nodes.len();
-    if len <= 8 {
+    // Bound the traversal stack even for a run of unequal splits.
+    if len <= 8 || depth == STACK_SIZE {
         nodes.push(Node::Leaf { aabb, start, len });
         return node_idx;
     }
 
-    let ext = [
-        aabb.max[0] - aabb.min[0],
-        aabb.max[1] - aabb.min[1],
-        aabb.max[2] - aabb.min[2],
-    ];
-    let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
-        0
-    } else if ext[1] >= ext[2] {
-        1
-    } else {
-        2
-    };
-
-    let mid = start + len / 2;
-    let slice = &mut indices[start..end];
-    slice.select_nth_unstable_by(len / 2, |&a, &b| {
-        triangles[a].centroid()[axis].total_cmp(&triangles[b].centroid()[axis])
-    });
-
+    let mid = start + split_triangles(triangles, &mut indices[start..end], &aabb);
     nodes.push(Node::Leaf {
         aabb,
         start,
         len: 0,
     });
-    let left = build_node(triangles, indices, start, mid, nodes);
-    let right = build_node(triangles, indices, mid, end, nodes);
+    let left = build_node(triangles, indices, start, mid, nodes, depth + 1);
+    let right = build_node(triangles, indices, mid, end, nodes, depth + 1);
     nodes[node_idx] = Node::Internal { aabb, left, right };
     node_idx
 }
 
+/// Long thin triangles around slab cutouts can span most of one axis.
+/// Score the three midpoint splits by surface area weighted by triangle
+/// count. Fall back to the median when none of the splits is balanced.
+fn split_triangles(triangles: &[Triangle], indices: &mut [usize], bounds: &Aabb3) -> usize {
+    let area = |bb: &Aabb3| {
+        let [x, y, z] = sub3(bb.max, bb.min);
+        x * y + y * z + z * x
+    };
+    let extent = sub3(bounds.max, bounds.min);
+    let mut longest = 0;
+    let mut best = None;
+    for axis in 0..3 {
+        if extent[axis] > extent[longest] {
+            longest = axis;
+        }
+        let split = (bounds.min[axis] + bounds.max[axis]) * 0.5;
+        let mut sides = [(0_usize, None); 2];
+        for &idx in indices.iter() {
+            let tri = &triangles[idx];
+            let (n, side) = &mut sides[usize::from(tri.centroid()[axis] >= split)];
+            *n += 1;
+            let bb = tri.aabb();
+            *side = Some(side.as_ref().map_or(bb, |prev| union_aabb(prev, &bb)));
+        }
+        let [(n, Some(left)), (m, Some(right))] = sides else {
+            continue;
+        };
+        if n.min(m) * 4 < indices.len() {
+            continue;
+        }
+        let cost = n as f64 * area(&left) + m as f64 * area(&right);
+        if best.is_none_or(|(v, _, _)| cost < v) {
+            best = Some((cost, axis, split));
+        }
+    }
+    if let Some((_, axis, split)) = best {
+        let mut pivot = 0;
+        for i in 0..indices.len() {
+            if triangles[indices[i]].centroid()[axis] < split {
+                indices.swap(i, pivot);
+                pivot += 1;
+            }
+        }
+        pivot
+    } else {
+        let mid = indices.len() / 2;
+        indices.select_nth_unstable_by(mid, |&a, &b| {
+            triangles[a].centroid()[longest].total_cmp(&triangles[b].centroid()[longest])
+        });
+        mid
+    }
+}
+
 fn ray_aabb(origin: Point3, inv_dir: Point3, aabb: &Aabb3, mut t_min: f64, mut t_max: f64) -> bool {
     for i in 0..3 {
+        if inv_dir[i].is_infinite() {
+            if origin[i] < aabb.min[i] || origin[i] > aabb.max[i] {
+                return false;
+            }
+            continue;
+        }
         let t0 = (aabb.min[i] - origin[i]) * inv_dir[i];
         let t1 = (aabb.max[i] - origin[i]) * inv_dir[i];
         let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
@@ -217,27 +268,33 @@ fn ray_aabb(origin: Point3, inv_dir: Point3, aabb: &Aabb3, mut t_min: f64, mut t
     true
 }
 
-fn ray_triangle(origin: Point3, dir: Point3, tri: &Triangle, t_min: f64, t_max: f64) -> bool {
+fn ray_triangle(
+    origin: Point3,
+    dir: Point3,
+    tri: &Triangle,
+    t_min: f64,
+    t_max: f64,
+) -> Option<f64> {
     let e1 = sub3(tri.v1, tri.v0);
     let e2 = sub3(tri.v2, tri.v0);
     let pvec = cross3(dir, e2);
     let det = dot3(e1, pvec);
     if det.abs() < 1e-10 {
-        return false;
+        return None;
     }
     let inv_det = 1.0 / det;
     let tvec = sub3(origin, tri.v0);
     let u = dot3(tvec, pvec) * inv_det;
     if !(0.0..=1.0).contains(&u) {
-        return false;
+        return None;
     }
     let qvec = cross3(tvec, e1);
     let v = dot3(dir, qvec) * inv_det;
     if v < 0.0 || u + v > 1.0 {
-        return false;
+        return None;
     }
     let t = dot3(e2, qvec) * inv_det;
-    t >= t_min && t <= t_max
+    (t >= t_min && t <= t_max).then_some(t)
 }
 
 pub fn build_occluder_bvh(model: &BimboModel, index: &ModelIndex<'_>) -> TriangleBvh {
@@ -462,54 +519,18 @@ fn collect_slab_triangles(
     let t = assembly_thickness(index, &slab.type_id);
     let z1 = placement.position[2] + slab.elevation_offset;
     let z0 = z1 - t;
-    let poly = slab.geometry.to_polygon(0.1);
-    let outer: Vec<Point2> = poly
-        .outer
-        .iter()
-        .map(|p| transform_point2(*p, &placement))
-        .collect();
-    let holes: Vec<Vec<Point2>> = poly
-        .holes
-        .iter()
-        .map(|h| h.iter().map(|p| transform_point2(*p, &placement)).collect())
-        .collect();
-    let mut shafts = Vec::new();
-    if let Some(storey_id) = index.storey_of(slab.id.as_str()) {
-        for sh_ent in index.shafts_intersecting_storey(storey_id) {
-            if let Entity::Shaft(sh) = sh_ent {
-                let sh_frame = storey_placement_for(index, &sh.id);
-                let sh_poly = sh.geometry.to_polygon(0.1);
-                shafts.push(
-                    sh_poly
-                        .outer
-                        .iter()
-                        .map(|p| transform_point2(*p, &sh_frame))
-                        .collect::<Vec<_>>(),
-                );
-            }
-        }
-    }
-    let world_poly = Polygon2 { outer, holes };
-    let cap_tris = triangulate_polygon_2d(&world_poly);
-    for [a, b, c] in cap_tris {
-        let cen = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
-        if shafts.iter().any(|sh| point_in_ring(cen, sh)) {
-            continue;
-        }
-        tris.push(Triangle {
-            v0: [a[0], a[1], z1],
-            v1: [b[0], b[1], z1],
-            v2: [c[0], c[1], z1],
-            entity_id: slab.id.clone(),
-        });
-        tris.push(Triangle {
-            v0: [a[0], a[1], z0],
-            v1: [c[0], c[1], z0],
-            v2: [b[0], b[1], z0],
-            entity_id: slab.id.clone(),
-        });
-    }
-    extrude_ring_walls(tris, &slab.id, &world_poly.outer, z0, z1);
+    let poly = slab.geometry.to_polygon(0.002);
+    let mut cutters = index.shaft_cutters_for_slab(slab, None, 0.002);
+    cutters.extend(crate::clash::planar_openings(index, &slab.id));
+    // Cut the entire polygon before triangulation. Filtering triangle
+    // centroids loses small shafts and can drop a whole floor.
+    polygon_difference_cells(&poly, &cutters, |cell| {
+        let ring = cell.map(|p| transform_point2(p, &placement));
+        let at = |i: usize, z| [ring[i][0], ring[i][1], z];
+        push_quad(tris, &slab.id, at(0, z1), at(1, z1), at(2, z1), at(3, z1));
+        push_quad(tris, &slab.id, at(3, z0), at(2, z0), at(1, z0), at(0, z0));
+        extrude_ring_walls(tris, &slab.id, &ring, z0, z1);
+    });
 }
 
 fn collect_roof_triangles(

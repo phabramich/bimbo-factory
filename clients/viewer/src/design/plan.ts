@@ -257,7 +257,7 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
       add(
         list,
         'p',
-        d.pairs.length ? 'В пределах допуска расхождений нет.' : 'На выбранных слоях нет элементов.',
+        q ? 'По запросу ничего не найдено.' : d.pairs.length ? 'В пределах допуска расхождений нет.' : 'На выбранных слоях нет элементов.',
       );
   }
   filter.onchange = () => {

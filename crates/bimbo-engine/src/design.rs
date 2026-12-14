@@ -59,8 +59,17 @@ pub fn query_document(
     doc: &str,
     q: &DesignQuery,
 ) -> Result<Value, EngineError> {
+    query_document_with_norms(engine, doc, q, &crate::NormsConfig::default())
+}
+
+pub fn query_document_with_norms(
+    engine: &BimEngine,
+    doc: &str,
+    q: &DesignQuery,
+    config: &crate::NormsConfig,
+) -> Result<Value, EngineError> {
     let Some(since) = q.base_revision.into_iter().chain(q.revision).min() else {
-        return analyze(None, &engine.get_snapshot(doc)?, q);
+        return analyze_with_norms(None, &engine.get_snapshot(doc)?, q, config);
     };
     let (mut cursor, records) = engine.snapshot_with_revision_log_since(doc, since)?;
     let target = q.revision.unwrap_or(cursor.revision);
@@ -92,7 +101,12 @@ pub fn query_document(
     if q.base_revision == Some(since) {
         before = Some(cursor.clone())
     }
-    analyze(before.as_ref(), after.as_ref().unwrap_or(&cursor), q)
+    analyze_with_norms(
+        before.as_ref(),
+        after.as_ref().unwrap_or(&cursor),
+        q,
+        config,
+    )
 }
 
 fn levels(model: &BimboModel) -> Vec<Value> {
@@ -117,6 +131,15 @@ pub fn analyze(
     base: Option<&BimboModel>,
     head: &BimboModel,
     q: &DesignQuery,
+) -> Result<Value, EngineError> {
+    analyze_with_norms(base, head, q, &crate::NormsConfig::default())
+}
+
+pub fn analyze_with_norms(
+    base: Option<&BimboModel>,
+    head: &BimboModel,
+    q: &DesignQuery,
+    config: &crate::NormsConfig,
 ) -> Result<Value, EngineError> {
     let prior = base.unwrap_or(head);
     let mm = q.tolerance_mm.unwrap_or(5.);
@@ -176,7 +199,7 @@ pub fn analyze(
             Ok(json!({"total": total, "rows": rows}))
         }
         Action::Norms => {
-            let report = crate::norms::evaluate_norms(head, &crate::norms::NormsConfig::default());
+            let report = crate::norms::evaluate_norms(head, config);
             serde_json::to_value(&report).map_err(|e| EngineError::Storage(e.to_string()))
         }
         _ => {

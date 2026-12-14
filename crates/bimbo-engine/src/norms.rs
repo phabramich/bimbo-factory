@@ -26,7 +26,9 @@ pub use parking::{evaluate_parking, ParkingConfig, ParkingFinding, ParkingReport
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NormStatus {
+    NotApplicable,
     Pass,
+    InsufficientData,
     Warn,
     Fail,
 }
@@ -63,6 +65,10 @@ pub struct NormFindingItem {
 #[serde(rename_all = "camelCase")]
 pub struct NormsReport {
     pub overall_status: NormStatus,
+    #[serde(default)]
+    pub config: NormsConfig,
+    #[serde(default)]
+    pub method_version: u32,
     pub insolation: InsolationReport,
     pub keo: KeoReport,
     pub fire: FireReport,
@@ -80,39 +86,87 @@ pub fn evaluate_norms(model: &BimboModel, config: &NormsConfig) -> NormsReport {
     let parking = evaluate_parking(model, &index, &config.parking);
 
     let mut findings = Vec::new();
-    for w in &insolation.windows {
-        if w.status == NormStatus::Fail {
-            let occ = if w.occluder_ids.is_empty() {
-                String::new()
-            } else {
-                format!(" Затенение: {}.", w.occluder_ids.join(", "))
-            };
-            findings.push(NormFindingItem {
-                domain: "insolation".to_owned(),
-                rule_code: "NORM_INSOLATION".to_owned(),
-                severity: NormStatus::Fail,
-                title: format!(
-                    "Недостаточная инсоляция окна {}{}",
-                    w.opening_id,
-                    w.space_name
-                        .as_deref()
-                        .map(|n| format!(" («{n}»)"))
-                        .unwrap_or_default()
-                ),
-                message: format!(
-                    "Непрерывная инсоляция {} мин (всего {} мин) при норме {} мин ({} мин прерывисто).{occ}",
-                    w.max_continuous_minutes,
-                    w.total_minutes,
-                    w.required_continuous_minutes,
-                    w.required_interrupted_minutes
-                ),
-                entity_ids: vec![w.opening_id.clone()],
-                storey_id: w.storey_id.clone(),
-                point: Some(w.point),
-                measured: Some(f64::from(w.max_continuous_minutes)),
-                limit: Some(f64::from(w.required_continuous_minutes)),
-            });
-        }
+    // Window measurements are evidence. The decision applies to a whole
+    // apartment, or to an individual habitable room outside an apartment.
+    let provisional = insolation.world_source == "defaultMoscow";
+    let insolation_severity = if provisional {
+        NormStatus::Warn
+    } else {
+        NormStatus::Fail
+    };
+    if provisional && insolation.status != NormStatus::NotApplicable {
+        findings.push(NormFindingItem {
+            domain: "insolation".into(),
+            rule_code: "INSOLATION_LOCATION".into(),
+            severity: NormStatus::Warn,
+            title: "Не заданы координаты участка".into(),
+            message: "Расчёт предварительный. Уточните координаты участка и направление на север."
+                .into(),
+            entity_ids: model.roots.clone(),
+            storey_id: None,
+            point: None,
+            measured: None,
+            limit: None,
+        });
+    }
+    for a in insolation
+        .apartments
+        .iter()
+        .filter(|a| a.status == NormStatus::Fail)
+    {
+        findings.push(NormFindingItem {
+            domain: "insolation".into(),
+            rule_code: "NORM_INSOLATION".into(),
+            severity: insolation_severity,
+            title: format!("Недостаточная инсоляция квартиры «{}»", a.name),
+            message: format!(
+                "Комнат с достаточной инсоляцией {} из {}, требуется {}.",
+                a.passing_room_count, a.habitable_room_count, a.required_passing_rooms
+            ),
+            entity_ids: vec![a.zone_id.clone()],
+            storey_id: None,
+            point: None,
+            measured: Some(a.passing_room_count as f64),
+            limit: Some(a.required_passing_rooms as f64),
+        });
+    }
+    let windows: std::collections::BTreeMap<_, _> = insolation
+        .windows
+        .iter()
+        .map(|w| (&w.opening_id, w))
+        .collect();
+    for r in insolation
+        .rooms
+        .iter()
+        .filter(|r| r.habitable && !r.in_apartment && r.status == NormStatus::Fail)
+    {
+        let best = r
+            .window_ids
+            .iter()
+            .filter_map(|id| windows.get(id))
+            .max_by_key(|w| w.max_continuous_minutes);
+        let message = if best.is_none() {
+            "Не найдено связанных окон.".into()
+        } else {
+            format!(
+                "Лучшее непрерывное освещение {} мин, требуется {} мин. Максимум за день {} мин.",
+                r.best_continuous_minutes,
+                insolation.required_continuous_minutes,
+                r.best_total_minutes
+            )
+        };
+        findings.push(NormFindingItem {
+            domain: "insolation".into(),
+            rule_code: "NORM_INSOLATION".into(),
+            severity: insolation_severity,
+            title: format!("Недостаточная инсоляция помещения «{}»", r.space_name),
+            message,
+            entity_ids: vec![r.space_id.clone()],
+            storey_id: r.storey_id.clone(),
+            point: best.map(|w| w.point),
+            measured: Some(f64::from(r.best_continuous_minutes)),
+            limit: Some(f64::from(insolation.required_continuous_minutes)),
+        });
     }
 
     for sp in &keo.spaces {
@@ -172,6 +226,8 @@ pub fn evaluate_norms(model: &BimboModel, config: &NormsConfig) -> NormsReport {
 
     NormsReport {
         overall_status,
+        config: config.clone(),
+        method_version: 2,
         insolation,
         keo,
         fire,
@@ -196,6 +252,8 @@ pub fn norms_summary_csv(report: &NormsReport) -> String {
     };
     for f in &report.findings {
         let status = match f.severity {
+            NormStatus::NotApplicable => "NOT_APPLICABLE",
+            NormStatus::InsufficientData => "INSUFFICIENT_DATA",
             NormStatus::Pass => "PASS",
             NormStatus::Warn => "WARN",
             NormStatus::Fail => "FAIL",
@@ -413,6 +471,156 @@ mod tests {
             m.entities.insert(e.id().to_owned(), Arc::new(e));
         }
         m
+    }
+
+    #[test]
+    fn occluder_is_the_nearest_surface_even_when_the_far_branch_is_visited_first() {
+        let triangles = (1..=16)
+            .map(|i| {
+                let z = i as f64;
+                raycast::Triangle {
+                    v0: [0., 0., z],
+                    v1: [1., 0., z],
+                    v2: [0., 1., z],
+                    entity_id: format!("face:{i}"),
+                }
+            })
+            .collect();
+        let bvh = raycast::TriangleBvh::build(triangles);
+        let hit = |x, ignore| bvh.any_hit([x, 0.25, 17.], [0., 0., -1.], 0., 20., ignore);
+        assert_eq!(hit(0.25, None).as_deref(), Some("face:16"));
+        assert_eq!(hit(0., Some("face:16")).as_deref(), Some("face:15"));
+        assert_eq!(hit(-0.1, None), None);
+    }
+
+    #[test]
+    fn slab_rays_cross_the_void_but_hit_the_inner_island_and_surrounding_floor() {
+        let mut m = base_norm_model();
+        let entities = [
+            Entity::AssemblyType(AssemblyTypeEntity {
+                id: "asm:s".into(),
+                name: "Floor".into(),
+                parent: Some("site:1".into()),
+                meta: EntityMeta::default(),
+                usage: AssemblyUsage::Slab,
+                layers: vec![MaterialLayer {
+                    material_id: "mat:c".into(),
+                    thickness: 0.25,
+                    role: LayerRole::Structure,
+                }],
+                fire_rating: None,
+                acoustic_rw_db: None,
+            }),
+            Entity::Slab(bimbo_schema::SlabEntity {
+                id: "slab:1".into(),
+                name: "Floor".into(),
+                parent: Some("st:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "asm:s".into(),
+                kind: bimbo_schema::SlabKind::Floor,
+                geometry: rect(0., 0., 6., 8.),
+                elevation_offset: 1.6,
+                slope: None,
+                structural: true,
+            }),
+            Entity::Opening(OpeningEntity {
+                id: "open:slab".into(),
+                name: "Void".into(),
+                parent: Some("slab:1".into()),
+                meta: EntityMeta::default(),
+                kind: OpeningKind::Void,
+                type_id: None,
+                flip_facing: false,
+                flip_hand: false,
+                placement: OpeningPlacement::Planar {
+                    geometry: Region2::polygon(
+                        vec![[1., 1.], [5., 1.], [5., 5.], [1., 5.]],
+                        vec![vec![[2., 2.], [2., 4.], [4., 4.], [4., 2.]]],
+                    ),
+                },
+            }),
+        ];
+        for e in entities {
+            m.entities.insert(e.id().into(), Arc::new(e));
+        }
+        let bvh = raycast::build_occluder_bvh(&m, &ModelIndex::build(&m));
+        let hit = |x| bvh.any_hit([x, 3., 0.], [0., 0., 1.], 0., 2., None);
+        assert_eq!(hit(1.5), None);
+        assert_eq!(hit(3.).as_deref(), Some("slab:1"));
+        assert_eq!(hit(5.5).as_deref(), Some("slab:1"));
+    }
+
+    #[test]
+    fn report_distinguishes_unchecked_routes_unlocated_sites_and_empty_models() {
+        let cfg = NormsConfig::default();
+        let empty = evaluate_norms(&BimboModel::empty_site("site:1", "Site"), &cfg);
+        assert_eq!(empty.overall_status, NormStatus::NotApplicable);
+        assert!(empty.findings.is_empty());
+
+        let mut m = base_norm_model();
+        if let Entity::Site(site) = Arc::make_mut(m.entities.get_mut("site:1").unwrap()) {
+            site.world = None;
+        }
+        let report = evaluate_norms(&m, &cfg);
+        assert_eq!(report.fire.checked_egress_spaces, 0);
+        assert_eq!(report.fire.unchecked_egress_spaces, 2);
+        assert_eq!(report.fire.status, NormStatus::InsufficientData);
+        assert_eq!(report.insolation.status, NormStatus::InsufficientData);
+        assert_eq!(report.insolation.world_source, "defaultMoscow");
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.rule_code == "INSOLATION_LOCATION"));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.domain == "insolation" && f.severity == NormStatus::Fail));
+    }
+
+    #[test]
+    fn apartment_assessment_keeps_window_evidence_and_unzoned_rooms() {
+        let mut m = base_norm_model();
+        let cfg = NormsConfig::default();
+        let report = evaluate_norms(&m, &cfg);
+        let room = report
+            .findings
+            .iter()
+            .find(|f| f.rule_code == "NORM_INSOLATION")
+            .unwrap();
+        assert_eq!(room.entity_ids, ["sp:north"]);
+        let mut zone = bimbo_schema::ZoneEntity {
+            id: "zone:1".into(),
+            name: "Apartment".into(),
+            parent: Some("st:1".into()),
+            meta: EntityMeta::default(),
+            kind: bimbo_schema::ZoneKind::Apartment,
+            space_ids: vec!["sp:south".into()],
+            unit_code: None,
+            color: None,
+        };
+        m.entities
+            .insert(zone.id.clone(), Arc::new(Entity::Zone(zone.clone())));
+        let report = evaluate_norms(&m, &cfg);
+        assert_eq!(report.insolation.apartments[0].status, NormStatus::Pass);
+        assert_eq!(report.insolation.status, NormStatus::Fail);
+        zone.space_ids.push("sp:north".into());
+        m.entities
+            .insert(zone.id.clone(), Arc::new(Entity::Zone(zone)));
+        let report = evaluate_norms(&m, &cfg);
+        assert_eq!(report.insolation.failed_windows, 1);
+        assert_eq!(report.insolation.status, NormStatus::Pass);
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule_code == "NORM_INSOLATION"));
+        m.entities.remove("open:south");
+        let report = evaluate_norms(&m, &cfg);
+        let flat = report
+            .findings
+            .iter()
+            .find(|f| f.rule_code == "NORM_INSOLATION")
+            .unwrap();
+        assert_eq!(flat.entity_ids, ["zone:1"]);
     }
 
     #[test]

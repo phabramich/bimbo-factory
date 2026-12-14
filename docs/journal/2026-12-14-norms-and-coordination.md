@@ -37,3 +37,25 @@
 - `cargo test --workspace`: **109/109 passed** (`15` schema, `24` intents, `20` engine, `22` render-plan, `9` server, `6` mcp, `13` cli).
 - `cd clients/viewer && pnpm typecheck && pnpm build`: clean.
 - Playwright Chromium verification: `test-design.mjs` on Swiss Dwellings and `test-review.mjs` passed.
+
+## Follow-up P0/P1 for T9.7, T9.10 and T19.1–3
+
+Local changes against `d348341`. No BIM document migration and no new dependencies.
+
+- The slab clash test now includes planar openings and shaft cutters. A crossing must fit the void with its insulation and clearance. Daylight rays and area calculations share the same polygon subtraction sweep. A test checks rays through a void, its inner island and the uncut slab.
+- Slab cuts produced long, narrow triangles. Selecting balanced BVH splits by surface area and triangle count reduced the cost of the new geometry. Rays now identify the nearest occluder, with ties broken by entity ID. A regression test reverses the traversal direction and also checks an axis-parallel ray on the boundary.
+- The mesh and material schedule share the wall interval calculation. An opening near a junction limits the trim. Existing centered straight-wall rules still apply. The spec now reflects the boundary tolerance and the solver's treatment of holes.
+- Report method v2 records its config. Window measurements are retained. The insolation decision is made for an apartment or an unzoned habitable room. Review any earlier window-specific exceptions before relying on them. Missing coordinates and disconnected paths are reported. `notApplicable` and `insufficientData` extend the status vocabulary. Consumers with closed enums need to recognize both. These are preliminary estimates without independent engineering validation.
+- Studio uses the project's settings in Factory, labels missing data, filters by severity and pages findings. The branch indicator follows the live workspace diff and requests a guarded commit. A failed search is distinguishable from identical plans.
+
+### Files
+
+- `crates/bimbo-schema/src/{area,index,lib}.rs`, `crates/bimbo-render-plan/src/mesh.rs`
+- `crates/bimbo-engine/src/{clash,design,design/schedules,norms}.rs`, `crates/bimbo-engine/src/norms/{fire,insolation,keo,parking,raycast}.rs`, `crates/bimbo-server/src/routes.rs`
+- `clients/viewer/src/main.ts`, `clients/viewer/src/design/{index.ts,plan.ts,style.css}`, `clients/viewer/scripts/test-design.mjs`
+- `docs/SPEC.md` and this journal
+
+### Checks on local changes
+
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (114 passed) and `cargo build -p bimbo-cli` succeeded.
+- Under `clients/viewer`, `pnpm typecheck`, `pnpm build`, `node scripts/test-design.mjs ../../examples/swiss-dwellings-18565/sd18565.bim.json` and `node scripts/test-review.mjs` passed. Vite warns about the main bundle size. One earlier debug run exceeded the 30 s wait for the full model report. Its dedicated 90 s wait leaves the default timeout for the other checks unchanged.

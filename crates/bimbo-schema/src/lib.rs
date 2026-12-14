@@ -20,7 +20,7 @@ pub const MIN_SEGMENT_LEN: f64 = 1e-4;
 pub const MIN_POLYGON_AREA: f64 = 1e-6;
 pub const MAX_ARC_BULGE: f64 = 100.0;
 
-pub use area::polygon_difference_area;
+pub use area::{polygon_difference_area, polygon_difference_cells};
 pub use entities::{
     AssemblyTypeEntity, BoundaryWall, BuildingEntity, ClassificationRef, ColumnEntity,
     ConnectorDef, ConnectorSpecs, CoveringEntity, CoveringSurface, CurtainGridEdgeRef,

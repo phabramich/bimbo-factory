@@ -357,6 +357,128 @@ impl<'a> ModelIndex<'a> {
             .unwrap_or(&[])
     }
 
+    /// Derived along-axis interval shared by mesh and material projections.
+    /// No joined solid or edited endpoints are stored on the wall.
+    pub fn wall_axis_interval(&self, wall: &crate::WallEntity, phase: Option<&str>) -> (f64, f64) {
+        let wall_thick = match self.get(&wall.type_id) {
+            Some(Entity::AssemblyType(t)) => t.total_thickness(),
+            _ => 0.,
+        };
+        let len = wall.length();
+        if len <= EPS
+            || wall_thick <= EPS
+            || wall.join_policy != crate::JoinPolicy::Auto
+            || wall.slant_rad.abs() > EPS
+            || !matches!(wall.curve, crate::Curve2::Line { .. })
+        {
+            return (0.0, len);
+        }
+        let Some(storey_id) = self.storey_of(&wall.id) else {
+            return (0.0, len);
+        };
+        let active = |e: &Entity| phase.is_none_or(|id| self.entity_visible_in_phase(e, id));
+        let p0 = wall.curve.start();
+        let p1 = wall.curve.end();
+        let u = wall.curve.tangent_at_distance(0.0);
+
+        let mut deltas = [0.0_f64; 2];
+        for (idx, end_pt) in [p0, p1].into_iter().enumerate() {
+            for sib in self.children_of(storey_id) {
+                let Entity::Wall(other) = sib else {
+                    continue;
+                };
+                if other.id == wall.id
+                    || !active(sib)
+                    || other.join_policy != crate::JoinPolicy::Auto
+                    || other.slant_rad.abs() > EPS
+                    || (other.base_offset - wall.base_offset).abs() > 1e-3
+                    || !matches!(other.curve, crate::Curve2::Line { .. })
+                {
+                    continue;
+                }
+                if other.alignment != crate::WallAlignment::Center
+                    || wall.alignment != crate::WallAlignment::Center
+                {
+                    continue;
+                }
+                let other_thick = match self.get(&other.type_id) {
+                    Some(Entity::AssemblyType(a)) => a.total_thickness(),
+                    _ => 0.0,
+                };
+                if other_thick <= EPS {
+                    continue;
+                }
+                let ou = other.curve.tangent_at_distance(0.0);
+                let sin_ang = (u[0] * ou[1] - u[1] * ou[0]).abs();
+                if sin_ang < 0.1 {
+                    continue;
+                }
+                let op0 = other.curve.start();
+                let olen = other.length();
+                if olen <= EPS {
+                    continue;
+                }
+                let rel = [end_pt[0] - op0[0], end_pt[1] - op0[1]];
+                let s_other = rel[0] * ou[0] + rel[1] * ou[1];
+                let perp = (rel[0] * (-ou[1]) + rel[1] * ou[0]).abs();
+                // A nearby parallel face is not an axis junction. In particular,
+                // do not subtract a second time when the author stopped at it.
+                let tol = 1e-4;
+                if perp > tol {
+                    continue;
+                }
+                if s_other > tol && s_other < olen - tol {
+                    // T-junction: this wall meets interior of `other`, trim inward
+                    deltas[idx] = (0.5 * other_thick / sin_ang).min(len * 0.45);
+                    break;
+                }
+                let at_other_end = s_other.abs() <= tol || (s_other - olen).abs() <= tol;
+                if at_other_end {
+                    let strict_diff = wall.structural != other.structural
+                        || (wall_thick - other_thick).abs() > 1e-3;
+                    if strict_diff {
+                        let i_win = (wall.structural, wall_thick) > (other.structural, other_thick);
+                        if i_win {
+                            deltas[idx] = -(0.5 * other_thick / sin_ang).min(other_thick);
+                        } else {
+                            deltas[idx] = (0.5 * other_thick / sin_ang).min(len * 0.45);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut min_op_s0 = len * 0.45;
+        let mut max_op_s1 = len * 0.55;
+        for op in self.openings_of(&wall.id).into_iter().filter(|o| active(o)) {
+            if let Entity::Opening(o) = op {
+                if let OpeningPlacement::Wall {
+                    offset_along_axis,
+                    width,
+                    ..
+                } = o.placement
+                {
+                    min_op_s0 = min_op_s0.min(offset_along_axis);
+                    max_op_s1 = max_op_s1.max(offset_along_axis + width);
+                }
+            }
+        }
+
+        let mut s_start = deltas[0];
+        if s_start > 0.0 {
+            s_start = s_start.min(min_op_s0).min(len * 0.45);
+        }
+        let mut s_end = len - deltas[1];
+        if deltas[1] > 0.0 {
+            s_end = s_end.max(max_op_s1).max(len * 0.55);
+        }
+        if s_end <= s_start + 0.05 {
+            return (0.0, len);
+        }
+        (s_start, s_end)
+    }
+
     pub fn openings_of(&self, host_id: &str) -> Vec<&'a Entity> {
         self.children_of(host_id)
             .iter()

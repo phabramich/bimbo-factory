@@ -57,6 +57,8 @@ pub struct FireFinding {
 #[serde(rename_all = "camelCase")]
 pub struct FireReport {
     pub checked_egress_spaces: usize,
+    #[serde(default)]
+    pub unchecked_egress_spaces: usize,
     pub max_travel_distance_m: f64,
     pub findings: Vec<FireFinding>,
     pub status: NormStatus,
@@ -208,6 +210,7 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
     let spaces_by_storey = index_spaces_by_storey(model, index);
     let mut findings = Vec::new();
     let mut checked_egress_spaces = 0usize;
+    let mut unchecked_egress_spaces = 0usize;
     let mut max_travel_distance_m = 0.0_f64;
 
     // 1. Stair flight widths
@@ -292,7 +295,7 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
         // Map doors on this storey -> connected spaces
         let mut adj: BTreeMap<usize, Vec<(usize, Point2, f64)>> = BTreeMap::new();
         let mut exit_nodes: BTreeSet<usize> = BTreeSet::new();
-        let mut storey_has_doors = false;
+        let mut exterior_doors = BTreeMap::new();
 
         for (i, &(sp, ref poly)) in storey_spaces.iter().enumerate() {
             if matches!(sp.function, SpaceFunction::Stairwell | SpaceFunction::Lobby) {
@@ -343,7 +346,7 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
                 else {
                     continue;
                 };
-                storey_has_doors = true;
+
                 let s_mid = offset_along_axis + 0.5 * width;
                 let p_w = transform_point2(wall.curve.point_at_distance(s_mid), &frame);
                 let u_loc = wall.curve.tangent_at_distance(s_mid);
@@ -403,14 +406,11 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
                     }
                     (Some(ia), None) | (None, Some(ia)) if storey.kind == StoreyKind::Ground => {
                         exit_nodes.insert(ia);
+                        exterior_doors.insert(ia, p_mid);
                     }
                     _ => {}
                 }
             }
-        }
-
-        if !storey_has_doors || exit_nodes.is_empty() {
-            continue;
         }
 
         #[derive(Clone, Copy)]
@@ -440,10 +440,15 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
 
         // Compute shortest distance from each exit node through door portals
         let mut best_dist = vec![f64::INFINITY; storey_spaces.len()];
+        let mut toward_exit = vec![None; storey_spaces.len()];
         let mut heap: BinaryHeap<HeapItem> = BinaryHeap::new();
         for &ex in &exit_nodes {
             best_dist[ex] = 0.0;
-            let anchor = polygon_interior_anchor(&storey_spaces[ex].1);
+            let anchor = exterior_doors
+                .get(&ex)
+                .copied()
+                .unwrap_or_else(|| polygon_interior_anchor(&storey_spaces[ex].1));
+            toward_exit[ex] = Some(anchor);
             heap.push(HeapItem {
                 neg_cost: 0,
                 node: ex,
@@ -463,7 +468,7 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
             }
             if let Some(neighbors) = adj.get(&u) {
                 for &(v, portal_xy, _) in neighbors {
-                    let step_len = if exit_nodes.contains(&u) {
+                    let step_len = if exit_nodes.contains(&u) && !exterior_doors.contains_key(&u) {
                         0.0
                     } else {
                         dist2(pos_u, portal_xy)
@@ -471,6 +476,7 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
                     let next_cost = cost + step_len;
                     if next_cost < best_dist[v] - 1e-3 {
                         best_dist[v] = next_cost;
+                        toward_exit[v] = Some(portal_xy);
                         heap.push(HeapItem {
                             neg_cost: -(next_cost * 1000.0).round() as i64,
                             node: v,
@@ -495,12 +501,9 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
             {
                 continue;
             }
-            checked_egress_spaces += 1;
             let d_to_door = best_dist[i];
-            if !d_to_door.is_finite() {
-                if !adj.contains_key(&i) && adj.is_empty() {
-                    continue;
-                }
+            let Some(door_pt) = toward_exit[i] else {
+                unchecked_egress_spaces += 1;
                 let anchor = polygon_interior_anchor(poly);
                 findings.push(FireFinding {
                     rule_code: "FIRE_NO_EGRESS".to_owned(),
@@ -517,13 +520,8 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
                     limit: None,
                 });
                 continue;
-            }
-            // Add farthest corner travel distance inside the room to its exit door
-            let door_pt = adj
-                .get(&i)
-                .and_then(|ns| ns.first())
-                .map(|(_, pt, _)| *pt)
-                .unwrap_or_else(|| polygon_interior_anchor(poly));
+            };
+            checked_egress_spaces += 1;
             let room_span = poly
                 .outer
                 .iter()
@@ -554,6 +552,10 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
 
     let status = if findings.iter().any(|f| f.severity == NormStatus::Fail) {
         NormStatus::Fail
+    } else if unchecked_egress_spaces > 0 {
+        NormStatus::InsufficientData
+    } else if checked_egress_spaces == 0 && findings.is_empty() {
+        NormStatus::NotApplicable
     } else if !findings.is_empty() {
         NormStatus::Warn
     } else {
@@ -562,6 +564,7 @@ pub fn evaluate_fire(model: &BimboModel, index: &ModelIndex<'_>, cfg: &FireConfi
 
     FireReport {
         checked_egress_spaces,
+        unchecked_egress_spaces,
         max_travel_distance_m: round3(max_travel_distance_m),
         findings,
         status,
