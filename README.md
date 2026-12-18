@@ -1,123 +1,60 @@
-# BIMbo Design Factory (`bimbo-factory`)
+# BIMbo Factory
 
-**Фабрика проектирования для строительства поверх канонического BIM-движка [`bimbo-core`](vendor/bimbo-core).**
+[Run the demo](#run-the-demo) · [How it works](#how-it-works) · [User guide](docs/guide.md) · [BIMbo Core](https://github.com/phabramich/bimbo-core)
 
-Каждый объект строительства здесь — это отдельный BIM-репозиторий со своей историей коммитов, живыми ветками, 3-way merge на уровне сущностей и проверками по запросу.
+BIMbo Factory is version control and design review for building models. Architects, engineers and AI agents can work on separate branches of the same building, compare plans and quantities, and review a proposed change in 3D before merging it.
 
-- **Два уровня истории без конфликта «Git vs реалтайм»:**
-  - **Живая ветка (`BimEngine` workspace):** открывайте любую ветку в браузере в **BIMbo 3D Studio** (`/studio/?doc=...`), подключайте агентов через MCP и редактируйте модель в реальном времени по WebSocket с `undo/redo`.
-  - **Иммутабельный Commit DAG (`factory-vcs`):** фиксируйте логические чекпоинты в контент-адресуемых блобах (`SHA-256` канонического JSON каждой из 38 BIM-сущностей). Ветка `main` защищена и принимает изменения только через Merge Request.
-- **Семантический 3-way Merge:** слияние по `EntityId` и хешам сущностей вместо текстовых строк, с визуальным разрешением конфликтов (`Target / Source / Delete`).
-- **Пять проверок MR (`factory-gates`)**
-  1. **BIMbo Schema Compiler** — жёсткая проверка инвариантов модели (`validate_model`).
-  2. **3D BVH Delta Clashes** — новые и усилившиеся пересечения ОВ/ВК/АР/КР, внесённые этим MR (`detect_clashes`).
-  3. **Корпоративные стандарты (Standards-as-Code)** — высота этажей, ширина коридоров, минимальные площади комнат, связность сетей MEP, `check_model`.
-  4. **AI-ревью и ТЭП-контроль** — продуктовая оценка (`GFA`, жилая, МОП, коэффициент `K1`) и **dry-run проверенные авто-фиксы в 1 клик** (плюс опциональный OpenAI-compatible LLM).
-  5. **Нормы** — инсоляция, КЕО, эвакуация и паркинг с указанием недостающих данных.
-- **Zero-deploy 3D MR Review Viewport (`web/`):** по одной кнопке открывается интерактивный 3D Diff (`Добавлено` / `Изменено` / `Призрак «было»` / `Удалено`), разрез по `Z`, 3D-пины замечаний с перелётом камеры и выгрузкой `IFC 4.3`, `GLB` и `2D SVG`.
+## Where did the extra six square metres come from?
 
----
+In the sample project, one proposal adds **6 m² of living space** without changing the gross floor area. Open the two plans and the figure gets more interesting. On each of two floors, the designer moved a corridor wall and the partition between a bedroom and a living room.
 
-## Быстрый старт
+| Space on the first floor | Original | Proposed | Change |
+| --- | ---: | ---: | ---: |
+| Living room | 33.75 m² | 47.00 m² | +13.25 m² |
+| Bedroom | 33.75 m² | 23.50 m² | −10.25 m² |
+| Shared corridor | 26.01 m² | 22.95 m² | −3.06 m² |
 
-Репозиторий самодостаточен: актуальный снимок `bimbo-core` подключён через `git subtree` в `vendor/bimbo-core/` и не требует соседней папки `../bimbo-core`.
+The living room gained most of its space from the bedroom. The corridor narrowed from 1.70 m to 1.50 m. If the brief was to give a family more space to eat together, would a smaller change to the partition do just as well? Could we keep the wider corridor?
 
-### 1. Сборка веб-приложений (Factory Web UI + BIMbo 3D Studio)
+Those are good questions for the next two branches.
 
-```bash
+## Why branches for buildings?
+
+Software teams can ask an AI agent to implement a second approach, run the same tests and put both versions side by side. We expect architects and engineers to work this way more often as the cost of modelling another option falls.
+
+The scarce resource then is the time a team has to judge the options. A useful comparison starts with a hypothesis, holds the right things constant and makes the trade-offs visible. In Factory you can follow a number in a schedule back to the room on the plan, inspect the walls that moved and leave a comment at the point where a decision is needed.
+
+## Run the demo
+
+Install stable Rust, Node.js and pnpm. The repository includes its own snapshot of [BIMbo Core](vendor/bimbo-core/), including the Studio editor.
+
+```sh
 ./scripts/build-web.sh
+cargo run -p factory-cli -- serve --seed-demo --data-dir "$(mktemp -d)"
 ```
 
-*(Либо вручную: `cd web && pnpm install && pnpm typecheck && pnpm build` и `cd vendor/bimbo-core/clients/viewer && pnpm install && pnpm build`.)*
+Open [Factory](http://127.0.0.1:4100/). The demo runs locally with a temporary database and needs no API key. The review interface is currently in Russian. Studio offers English, German, Spanish, French, Russian and Simplified Chinese.
 
-### 2. Запуск сервера и демо «ЖК Речной — Секция 1»
+1. [Review the apartment layout](http://127.0.0.1:4100/#/repos/jk-rechnoy/mr/2/metrics). Expand the room changes table, then choose the plan comparison action at the top. Switch to the spaces layer to see the old and new boundaries.
+2. [Inspect a ventilation clash](http://127.0.0.1:4100/#/repos/jk-rechnoy/mr/1). A new duct crosses a column on a proposed third floor. Turn on the surrounding building for context and inspect the clash report.
+3. Open a branch in Studio. Move a wall and return to the review. The draft can be inspected before you commit it.
 
-```bash
-cargo run -p factory-cli -- serve --seed-demo
-```
+## How it works
 
-Откройте в браузере **`http://127.0.0.1:4100/`**:
-- Репозиторий **`jk-rechnoy` («ЖК Речной — Секция 1»)** уже содержит ветку `main` и два открытых Merge Request:
-  - **MR !1 (`feat/level3-and-mep`)**: надстройка 3-го этажа и трасса вентиляции с **1 новой 3D-коллизией** и **3 нарушениями стандартов** (для всех блокеров доступны авто-фиксы в 1 клик + пин от ГИПа).
-  - **MR !2 (`opt/spacious-apartments`)**: продуктовый вариант с расширенными гостиными (`+6.0 м²` жилой, `+0.016 K1`), не конфликтующий с MR !1.
-- На вкладке **«Ветки и Workspaces»** нажмите **«Открыть в 3D Studio ↗»**, чтобы редактировать любую ветку в живом 3D-редакторе (`/studio/?doc=...`).
+- **Editing.** Each branch has a live workspace with undo and redo. A commit records the design at a point the team wants to keep. Intermediate edits stay in the workspace history.
+- **Comparison.** Factory matches elements by stable ID and hashes their canonical data. A three-way merge compares the two branches with their common ancestor. If both changed the same element differently, a reviewer resolves the conflict.
+- **Review.** Compare floor plans, view old geometry against new, pin comments to objects and inspect changes in room areas, quantities and clashes. Model validation always runs. Engineering checks are advisory by default. Start the server with `--automatic-checks` to enforce required checks at merge.
+- **Delivery.** Export IFC, GLB, SVG plans and CSV schedules for a recorded version. The [user guide](docs/guide.md) covers the CLI, family library, optional language model integration and review workflow.
 
-### Как посмотреть изменения
+The demo proposals are included as reproducible examples. Generating and ranking a whole set of alternatives from a brief is still on the [roadmap](docs/ROADMAP.md).
 
-1. Откройте запрос на слияние. Первой открывается вкладка **Изменения в 3D**. Камера показывает изменённые элементы. Включите **Контекст**, чтобы увидеть их в здании. Выберите строку справа для приближения.
-2. Если в исходной ветке есть черновик Studio, это видно на плашке. **Показатели** и **Сравнить планы MR** используют тот же вариант. После правок в другой вкладке нажмите **Обновить**. Для общего сравнения откройте **Анализ модели** и выберите ветку с пометкой «черновик Studio».
-3. **Закоммитить** в MR или Studio сохраняет просмотренные изменения в исходной ветке. Перед слиянием нужно сохранить черновики, разрешить конфликты и закрыть блокирующие замечания людей. Защита веток и валидация модели действуют всегда.
-4. Для проверки сохранённого варианта откройте **Проверки → Запустить проверки**. По умолчанию коммиты и слияния не запускают проверки и сборку комплектов. Отчёты остаются рекомендательными. Флаг сервера `serve --automatic-checks` возвращает автоматические запуски и блокировку слияния при ошибках обязательных проверок. Встроенный пример `--seed-demo` содержит два готовых запуска.
+## Development
 
-### Как проверить и выдать вариант
-
-1. Если работа началась прямо на защищённой `main`, выберите **Скопировать в ветку** в списке веток. Проверьте копию и закоммитьте её. Исходный черновик остаётся на месте до явного сброса. Пока он есть, слияние в эту ветку приостановлено.
-2. Откройте **MR !2 → Показатели → Изменения по помещениям**. Каждая строка сопоставлена по EntityId, в том числе при переименовании или смене номера. По кнопке **В 3D** можно посмотреть контур. При изменении веток во время загрузки обновите сравнение.
-3. В **Ещё → Артефакты** виден последний прогон. Сверьте его коммиты с текущим вариантом. Для старого варианта откройте нужную карточку в **Пайплайнах**. В реестре объекта используйте фильтр **Комплекты**. Старые сборки без манифеста остаются доступны пофайлово.
-4. **Скачать ZIP** проверяет размер и SHA-256 по манифесту. Упаковка идёт в памяти браузера и требует HTTPS либо localhost. Сверяйте `treeHash` с моделью в проверке. Для MR слияние учитывает изменения целевой ветки, поэтому исходный коммит сам по себе не определяет комплект. Проверяйте статус и режим выдачи. При `conflictFallback` доступен только исходный вариант. Ручная сборка коммита сама по себе не означает успешного прохождения CI.
-
-В ZIP входят JSON модели BIMbo, IFC 4.3, GLB, ТЭП, поэтажные планы SVG, экспликация CSV (UTF-8, разделитель `;`, десятичная запятая), доступные внешние ресурсы и JSON-манифест. Площадь помещения дана по его контуру с отверстиями. Для сверки с IFC используйте `IfcGlobalId`. Весь комплект содержит все фазы, поэтому при подсчёте по стадиям фильтруйте создание и демонтаж. Связанные файлы MeshRef и BrepRef идут отдельно, их геометрия не встроена в IFC и GLB. Проверяйте `warnings` и `missingAssets` в манифесте.
-
----
-
-### Семейства из GLB
-
-В **Библиотеке → Ассеты → + Семейство** разрешено использовать один GLB для нескольких типов. У каждого типа свой slug. Повторный POST с существующим slug вернёт `409 ALREADY_EXISTS`, чтобы сохранить исходное определение. Для отдельного изделия задайте другой slug, для выпуска существующего откройте «Версии» на его карточке.
-
-Файл должен быть самодостаточным, в метрах и со стандартной вертикалью Y. Границы вычисляются в координатах модели с вертикалью Z и сохраняют положение начала координат файла. Уточнить границы можно вручную. Модель при этом не масштабируется. В 3D-ревью отсутствующие и неподдерживаемые файлы показаны каркасными габаритами. Если объект выходит за заданный габарит, проверьте параметры семейства и точку вставки до согласования.
-
-После `cargo build -p factory-cli` и `./scripts/build-web.sh` можно запустить `node web/scripts/test-delivery.mjs` с установленными Playwright и Chromium. Скрипт использует временную базу и при необходимости находит Playwright через `NODE_PATH`.
-
-### Проверка модели и версии семейств
-
-- «Анализ модели» в меню объекта сравнивает зафиксированные снимки. В списках есть ветки и история коммитов объекта. Для выбора версии загружаются только хеши и начала сообщений. Живые правки до фиксации доступны в анализе Studio. «Сравнить планы MR» использует ту же пару и режим, что и 3D-ревью. Обновление веток требует заново открыть MR. Признак conflictFallback означает просмотр исходной ветки при конфликте.
-- В ТЭП зона использования комнаты важнее её функции. Технические группировки могут перекрываться. При конфликте зон использования площадь показывается отдельно. Оценки по функциям выделены в отчёте. В комплект входит также `*-schedule.csv` с заполнениями, оборудованием, материалами стен и перекрытий и помещениями. Для этапной ведомости откройте фильтр «Фаза» в анализе. Стандартная выдача охватывает все фазы.
-- Новый выпуск добавляется в «Библиотеке» через «Версии». У параметрической кухни текущие настройки карточки станут значениями по умолчанию. У загруженного типа можно заменить GLB. История открывает старые выпуски для просмотра и вставки. Один выпуск закрепляется через `externalRef.sourceId` на типе и экземпляре. Разные размеры и версии получают разные идентификаторы типов. Существующие модели остаются читаемыми. Первая новая вставка в проект со старой схемой ID может создать ещё один тип. Старые типы сохраняются.
-- В библиотеке конкретного объекта выберите выпуск, параметры и «Заменить тип в ветке». Просмотрите габариты, число присоединений и список экземпляров одного исходного типа. Замена сохраняет идентификаторы и размещение, проходит проверку всей модели и оставляет изменения в рабочей копии. Коммит и проверка коллизий выполняются обычным путём. Для другого типоразмера повторите операцию. Присоединения автоматически не трассируются.
-- Схема SQLite Factory v3 добавляет архив версий при первом открытии. Версии из базы v2 становятся начальными. Запуск старого сервера на базе v3 не поддерживается. История хранит параметры и определение семейства. Код генератора остаётся в приложении, изменение его правил требует нового идентификатора генератора.
-
-Запросы к `/factory/api/v1` — `POST /repos/{slug}/design` с `{base,head,query}`, `GET/POST /library/families/{id}/versions`, `POST /repos/{slug}/branches/update-family`. Применение замены требует токен предпросмотра, привязанный к ветке, снимку и выбранным параметрам. Подробности и ограничения анализа приведены в [журнале Core](vendor/bimbo-core/docs/journal/2026-12-14-design.md).
-
-## CLI и подключение LLM
-
-```bash
-# Список репозиториев и MR через CLI
-cargo run -p factory-cli -- repos
-cargo run -p factory-cli -- branches jk-rechnoy
-cargo run -p factory-cli -- mrs jk-rechnoy
-cargo run -p factory-cli -- mr-check jk-rechnoy 1
-```
-
-Опциональное подключение внешнего LLM для расширенного AI-ревью (если ключи не заданы, работает детерминированный инженерно-продуктовый критик):
-
-```bash
-export FACTORY_LLM_API_KEY="sk-..."   # или OPENAI_API_KEY
-export FACTORY_LLM_BASE_URL="https://api.openai.com/v1"
-export FACTORY_LLM_MODEL="gpt-4o-mini"
-```
-
----
-
-## Проверки и документация
-
-```bash
+```sh
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ./scripts/build-web.sh
 ```
 
-### Обновление `bimbo-core` (`git subtree`)
-
-`bimbo-core` остаётся отдельным репозиторием и вендорится только для чтения в `vendor/bimbo-core/`. Для подтягивания новых коммитов из upstream запустите:
-
-```bash
-./scripts/sync-bimbo-core.sh                          # ветка feature/core-v05-38-entities (по умолчанию)
-./scripts/sync-bimbo-core.sh main                     # или другая ветка/тег
-cargo test --workspace && ./scripts/build-web.sh
-```
-
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — архитектура двухуровневой модели и крейтов
-- [docs/ROADMAP.md](docs/ROADMAP.md) — дорожная карта после MVP (`clone/push/pull`, генеративная фабрика вариантов, `kulman` и GitLab)
-- [docs/README.md](docs/README.md) — система ведения журналов (перенесена из `kulman-all-in-one`)
-- [docs/features/mvp-design-factory/journal.md](docs/features/mvp-design-factory/journal.md) — журнал реализации MVP
+[Architecture](docs/ARCHITECTURE.md) · [Interfaces](docs/seams.md) · [Engineering notes](docs/features/README.md)
