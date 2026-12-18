@@ -109,7 +109,7 @@ input[type=checkbox] { width: 15px; height: 15px; }
   position: absolute;
   inset: var(--gap) var(--gap) auto;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
   gap: 12px;
   z-index: 4;
   user-select: none;
@@ -161,9 +161,10 @@ input[type=checkbox] { width: 15px; height: 15px; }
 .main-item kbd { font: inherit; margin-left: auto; color: var(--muted); font-size: 12px; }
 .main-menu .main-item:focus-visible { background: var(--active); color: var(--ink); outline: 0; }
 .main-item:focus-visible kbd { color: inherit; }
-.menu-languages { padding-right: 4px; gap: 2px; }
-.menu-languages span { flex: 1; margin-left: 8px; }
-.menu-languages button { font-size: 12px; padding: 7px 9px; }
+.menu-languages { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 6px; }
+.menu-languages > .glyph { grid-area: 1 / 1; margin-left: 4px; }
+.menu-languages span { grid-area: 1 / 1 / 2 / -1; margin: 4px 0 4px 30px; }
+.menu-languages button { font-size: 12px; padding: 7px 2px; }
 .menu-languages [aria-checked=true] { color: var(--ink); background: #ededee; font-weight: 600; }
 @media (pointer: coarse) {
   .main-item, .menu-languages button { min-height: 42px; }

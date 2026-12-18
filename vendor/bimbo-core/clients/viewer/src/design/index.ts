@@ -1,3 +1,4 @@
+import { t as tr, language } from '../i18n';
 import { add, button, input, select, table, row, type Open } from './ui';
 import { draw, type Diff } from './plan';
 import './style.css';
@@ -74,16 +75,16 @@ interface Schedule {
   detail: string;
 }
 const groups: Record<string, string> = {
-  doors: 'Двери и ворота',
-  windows: 'Окна и фонари',
-  voids: 'Проёмы',
-  materials: 'Материалы',
-  structure: 'Конструкции',
-  envelope: 'Оболочка и кровля',
-  circulation: 'Лестницы и пандусы',
-  mep: 'Инженерные сети',
-  equipment: 'Семейства',
-  spaces: 'Помещения',
+  doors: tr('Doors and gates'),
+  windows: tr('Windows and skylights'),
+  voids: tr('Openings'),
+  materials: tr('Materials'),
+  structure: tr('Structure'),
+  envelope: tr('Envelope and roof'),
+  circulation: tr('Stairs and ramps'),
+  mep: tr('Building services'),
+  equipment: tr('Families'),
+  spaces: tr('Spaces'),
 };
 
 interface NormFindingItem {
@@ -113,26 +114,26 @@ interface NormsReport {
 
 function normsView(host: HTMLElement, rep: NormsReport, open: Open) {
   const statusLabel: Record<string, string> = {
-    pass: 'Норма',
-    warn: 'Предупреждение',
-    fail: 'Нарушение',
-    notApplicable: 'Неприменимо',
-    insufficientData: 'Недостаточно данных',
+    pass: tr('Pass'),
+    warn: tr('Warning'),
+    fail: tr('Violation'),
+    notApplicable: tr('Not applicable'),
+    insufficientData: tr('Insufficient data'),
   };
   const { insolation: sun, keo, fire, parking } = rep;
-  const site = sun.worldSource === 'defaultMoscow' ? 'Координаты по умолчанию' : 'Участок';
-  add(host, 'small', `Предварительная проверка · методика v${rep.methodVersion} · ${site} ${sun.latitudeDeg.toFixed(4)}°, ${sun.longitudeDeg.toFixed(4)}°`);
+  const site = sun.worldSource === 'defaultMoscow' ? tr('Default coordinates') : tr('Site');
+  add(host, 'small', `${tr('Preliminary check · method v')}${rep.methodVersion} · ${site} ${sun.latitudeDeg.toFixed(4)}°, ${sun.longitudeDeg.toFixed(4)}°`);
   const grid = add(host, 'div', '', 'bd-norms-grid');
   const rooms = sun.passedRooms + sun.failedRooms;
   const routes = fire.checkedEgressSpaces + fire.uncheckedEgressSpaces;
   const cards: [string, string, string][] = [
-    ['Инсоляция', sun.apartments.length
-      ? `Квартир в норме ${sun.apartments.filter(a => a.status === 'pass').length} / ${sun.apartments.length}`
-      : `Комнат в норме ${sun.passedRooms} / ${rooms}`, sun.status],
-    ['КЕО (СП 52)', `В норме ${keo.passedCount} / ${keo.passedCount + keo.failedCount}`, keo.status],
-    ['Пути эвакуации', (routes ? `Проверено ${fire.checkedEgressSpaces} / ${routes}` : 'Нет помещений') +
-      (fire.checkedEgressSpaces ? ` · до ${fire.maxTravelDistanceM.toFixed(1)} м` : ''), fire.status],
-    ['Паркинг', `Зон ${parking.checkedZones} · рамп ${parking.checkedRamps}`, parking.status],
+    [tr('Sunlight exposure'), sun.apartments.length
+      ? `${tr('Compliant apartments')} ${sun.apartments.filter(a => a.status === 'pass').length} / ${sun.apartments.length}`
+      : `${tr('Compliant rooms')} ${sun.passedRooms} / ${rooms}`, sun.status],
+    [tr('Daylight factor (SP 52)'), `${tr('Passed')} ${keo.passedCount} / ${keo.passedCount + keo.failedCount}`, keo.status],
+    [tr('Escape routes'), (routes ? `${tr('Checked')} ${fire.checkedEgressSpaces} / ${routes}` : tr('No rooms')) +
+      (fire.checkedEgressSpaces ? ` · ${tr('up to')} ${fire.maxTravelDistanceM.toFixed(1)} ${tr('m')}` : ''), fire.status],
+    [tr('Parking'), `${tr('Zones')} ${parking.checkedZones} · ${tr('ramps')} ${parking.checkedRamps}`, parking.status],
   ];
   for (const [title, val, st] of cards) {
     const c = add(grid, 'div', '', 'bd-norm-card');
@@ -141,19 +142,19 @@ function normsView(host: HTMLElement, rep: NormsReport, open: Open) {
     add(c, 'span', statusLabel[st] ?? st, 'bd-badge ' + st);
   }
   const bar = add(host, 'div', '', 'bd-tools');
-  const sev = select(bar, 'Статус', [
-    ['', 'Все проверки'],
-    ['fail', 'Нарушения'],
-    ['warn', 'Предупреждения'],
+  const sev = select(bar, tr('Status'), [
+    ['', tr('All checks')],
+    ['fail', tr('Violations')],
+    ['warn', tr('Warnings')],
   ]);
-  const q = input(bar, 'Поиск', '');
-  q.placeholder = 'Код, помещение, ID…';
+  const q = input(bar, tr('Search'), '');
+  q.placeholder = tr('Code, room, ID…');
   const summary = add(bar, 'strong');
   let offset = 0;
   const size = 100;
-  const previous = button(bar, 'Назад', () => { offset -= size; drawTable(); });
-  const next = button(bar, 'Далее', () => { offset += size; drawTable(); });
-  const t = table(host, ['Раздел', 'Код', 'Статус', 'Проверка', 'Замер / Норма', '']);
+  const previous = button(bar, tr('Back'), () => { offset -= size; drawTable(); });
+  const next = button(bar, tr('Next'), () => { offset += size; drawTable(); });
+  const t = table(host, [tr('Discipline'), tr('Code'), tr('Status'), tr('Check'), tr('Measured / Required'), '']);
   const drawTable = () => {
     const query = q.value.trim().toLowerCase();
     const list = rep.findings.filter(
@@ -165,8 +166,8 @@ function normsView(host: HTMLElement, rep: NormsReport, open: Open) {
     previous.disabled = offset === 0;
     next.disabled = offset + size >= list.length;
     summary.textContent = list.length > size
-      ? `${offset + 1}–${Math.min(offset + size, list.length)} из ${list.length}`
-      : `${list.length} из ${rep.findings.length}`;
+      ? `${offset + 1}–${Math.min(offset + size, list.length)} ${tr('of')} ${list.length}`
+      : `${list.length} ${tr('of')} ${rep.findings.length}`;
     t.replaceChildren();
     t.closest('.bd-table')?.scrollTo(0, 0);
     for (const f of list.slice(offset, offset + size)) {
@@ -176,8 +177,8 @@ function normsView(host: HTMLElement, rep: NormsReport, open: Open) {
       const cell = row(t, [f.domain, f.ruleCode, statusLabel[f.severity] ?? f.severity, f.title + ' — ' + f.message, val]);
       const eid = f.entityIds[0];
       if (eid) {
-        button(cell, 'Связи', () => open.impact(eid));
-        if (open.select) button(cell, 'В модели', () => open.select?.(eid));
+        button(cell, tr('Links'), () => open.impact(eid));
+        if (open.select) button(cell, tr('In model'), () => open.select?.(eid));
       }
     }
   };
@@ -185,35 +186,35 @@ function normsView(host: HTMLElement, rep: NormsReport, open: Open) {
   drawTable();
 }
 const reasons: Record<string, string> = {
-  owner: 'Вложенность',
-  type: 'Тип',
-  material: 'Материал',
-  span: 'Высота',
-  zone: 'Зона',
-  group: 'Группа',
-  host: 'Основание',
-  port: 'Порт',
-  carrier: 'Трасса',
-  endpoint: 'Узел',
-  boundary: 'Граница',
-  cut: 'Возможный вырез',
-  phase: 'Фаза',
-  source: 'Источник',
-  level: 'Этаж',
-  panel: 'Панель',
-  fitting: 'Фитинг',
+  owner: tr('Ownership'),
+  type: tr('Type'),
+  material: tr('Material'),
+  span: tr('Height'),
+  zone: tr('Zone'),
+  group: tr('Group'),
+  host: tr('Host'),
+  port: tr('Port'),
+  carrier: tr('Route'),
+  endpoint: tr('Node'),
+  boundary: tr('Boundary'),
+  cut: tr('Possible cut'),
+  phase: tr('Phase'),
+  source: tr('Source'),
+  level: tr('Storey'),
+  panel: tr('Panel'),
+  fitting: tr('Fitting'),
 };
 const headers = [
-  'Раздел',
-  'Этаж',
-  'ID этажа',
+  tr('Discipline'),
+  tr('Storey'),
+  tr('Storey ID'),
   'ID',
-  'Марка',
-  'Элемент',
-  'Тип',
-  'Количество',
-  'Ед.',
-  'Описание',
+  tr('Mark'),
+  tr('Element'),
+  tr('Type'),
+  tr('Quantity'),
+  tr('Unit'),
+  tr('Description'),
 ];
 function values(r: Schedule) {
   return [
@@ -244,13 +245,13 @@ function csv(rows: Schedule[]) {
 
 function schedule(host: HTMLElement, rows: Schedule[], open: Open, levels: Level[]) {
   const bar = add(host, 'div', '', 'bd-tools');
-  const group = select(bar, 'Ведомость', [['', 'Все разделы'], ...Object.entries(groups)]);
-  const level = select(bar, 'Этаж', [['', 'Все этажи'], ...options(levels)]);
-  const find = input(bar, 'Поиск', '');
+  const group = select(bar, tr('Schedule'), [['', tr('All disciplines')], ...Object.entries(groups)]);
+  const level = select(bar, tr('Storey'), [['', tr('All storeys')], ...options(levels)]);
+  const find = input(bar, tr('Search'), '');
   let chosen = rows;
-  button(bar, 'Скачать CSV', () => csv(chosen));
+  button(bar, tr('Download CSV'), () => csv(chosen));
   const summary = add(host, 'strong');
-  const body = table(host, ['Раздел', 'Этаж', 'Марка', 'Элемент', 'Тип', 'Кол-во', 'Ед.', 'Описание', '']);
+  const body = table(host, [tr('Discipline'), tr('Storey'), tr('Mark'), tr('Element'), tr('Type'), tr('Qty'), tr('Unit'), tr('Description'), '']);
   const pages = add(host, 'div', '', 'bd-tools');
   function render(page = 0) {
     chosen = rows.filter(
@@ -263,9 +264,9 @@ function schedule(host: HTMLElement, rows: Schedule[], open: Open, levels: Level
     for (const r of chosen) sum.set(r.unit, (sum.get(r.unit) ?? 0) + r.quantity);
     summary.textContent =
       chosen.length +
-      ' строк   ·   ' +
+      tr(' rows · ') +
       [...sum]
-        .map(([u, n]) => n.toLocaleString('ru', { maximumFractionDigits: 3 }) + ' ' + u)
+        .map(([u, n]) => n.toLocaleString(language, { maximumFractionDigits: 3 }) + ' ' + u)
         .join('   ·   ');
     body.replaceChildren();
     for (const r of chosen.slice(page * 100, page * 100 + 100)) {
@@ -276,9 +277,9 @@ function schedule(host: HTMLElement, rows: Schedule[], open: Open, levels: Level
       button(cell, r.id, () => open.impact(r.id));
     }
     pages.replaceChildren();
-    if (page) button(pages, 'Назад', () => render(page - 1));
+    if (page) button(pages, tr('Back'), () => render(page - 1));
     add(pages, 'span', `${page + 1} / ${Math.max(1, Math.ceil(chosen.length / 100))}`);
-    if ((page + 1) * 100 < chosen.length) button(pages, 'Далее', () => render(page + 1));
+    if ((page + 1) * 100 < chosen.length) button(pages, tr('Next'), () => render(page + 1));
     body.parentElement!.parentElement!.scrollTop = 0;
   }
   group.onchange = level.onchange = find.oninput = () => render();
@@ -286,12 +287,12 @@ function schedule(host: HTMLElement, rows: Schedule[], open: Open, levels: Level
   add(
     host,
     'small',
-    'Снимок Б. Материалы стен и перекрытий посчитаны по слоям за вычетом проёмов и шахт, без стыков и запаса. Помещения учтены по одному разу, включая состоящие в нескольких зонах.',
+    tr('Snapshot B. Wall and slab materials are calculated by layer, deducting openings and shafts. Joints and waste are excluded. Each room counts once across all zones.'),
   );
 }
 
 function options(levels: Level[]): [string, string][] {
-  return levels.map((l) => [l.id, l.name + ' · ' + l.z.toFixed(2) + ' м · ' + l.parent]);
+  return levels.map((l) => [l.id, l.name + ' · ' + l.z.toFixed(2) + tr(' m · ') + l.parent]);
 }
 enum Mode {
   Compare = 'compare',
@@ -302,23 +303,23 @@ enum Mode {
   Impact = 'impact',
 }
 const modes: Record<Mode, string> = {
-  [Mode.Compare]: 'Планы',
-  [Mode.Rank]: 'Сходство этажей',
-  [Mode.Vertical]: 'Вертикали',
-  [Mode.Schedules]: 'Ведомости',
-  [Mode.Norms]: 'Нормы',
-  [Mode.Impact]: 'Связи',
+  [Mode.Compare]: tr('Plans'),
+  [Mode.Rank]: tr('Storey similarity'),
+  [Mode.Vertical]: tr('Vertical alignment'),
+  [Mode.Schedules]: tr('Schedules'),
+  [Mode.Norms]: tr('Standards'),
+  [Mode.Impact]: tr('Links'),
 };
 
 export function openDesign(o: Options) {
   const dialog = add(document.body, 'dialog', '', 'bim-design');
-  dialog.setAttribute('aria-label', 'Анализ модели');
+  dialog.setAttribute('aria-label', tr('Model analysis'));
   dialog.onclose = () => dialog.remove();
   dialog.addEventListener('keydown', (e) => e.stopPropagation());
   const top = add(dialog, 'div', '', 'bd-top');
-  add(top, 'strong', 'Анализ модели');
+  add(top, 'strong', tr('Model analysis'));
   add(top, 'span', o.title);
-  button(top, 'Закрыть', () => dialog.close());
+  button(top, tr('Close'), () => dialog.close());
   const tabs = add(dialog, 'div', '', 'bd-tabs');
   const sources = add(dialog, 'div', '', 'bd-tools');
   const filters = add(dialog, 'div', '', 'bd-tools');
@@ -336,20 +337,20 @@ export function openDesign(o: Options) {
   const source = (side: string, initial?: string) => {
     if (o.refs) return select(sources, side, o.refs, initial);
     if (o.revision === undefined) return;
-    const field = input(sources, side + ' · ревизия', String(o.revision));
+    const field = input(sources, side + tr(' · revision'), String(o.revision));
     field.type = 'number';
     field.min = '0';
     field.max = String(o.revision);
     return field;
   };
-  const a = source('А', o.fromRef),
-    b = source('Б', o.toRef);
+  const a = source(tr('A'), o.fromRef),
+    b = source(tr('B'), o.toRef);
   if (a && b) a.onchange = b.onchange = () => void load(true);
   const hint = o.revision !== undefined ? add(sources, 'small') : undefined;
   const ask = async <T>(query: Record<string, unknown>): Promise<T> => {
     if (o.revision !== undefined && a && b) {
       if (!b.value || !b.checkValidity() || (mode !== Mode.Norms && (!a.value || !a.checkValidity())))
-        throw Error('Проверьте номера ревизий.');
+        throw Error(tr('Check the revision numbers.'));
       query.revision = Number(b.value);
       if (query.action !== Mode.Norms && a.value && a.checkValidity() && a.value !== b.value)
         query.baseRevision = Number(a.value);
@@ -390,14 +391,14 @@ export function openDesign(o: Options) {
     });
     if (hint) {
       hint.textContent = mode === Mode.Norms
-        ? 'Расчёт для всей модели в ревизии Б.'
-        : mode === Mode.Compare ? 'Выберите одинаковый этаж для сравнения ревизий.' : '';
+        ? tr('Checks cover the entire model at revision B.')
+        : mode === Mode.Compare ? tr('Choose the same storey to compare revisions.') : '';
       if (a) a.disabled = mode === Mode.Norms;
     }
     filters.replaceChildren();
     const refresh = () => void load(false);
     if (mode === Mode.Compare || mode === Mode.Rank) {
-      const f = select(filters, 'Этаж А', options(metadata.base), from);
+      const f = select(filters, tr('Storey A'), options(metadata.base), from);
       from = f.value;
       f.onchange = () => {
         from = f.value;
@@ -407,7 +408,7 @@ export function openDesign(o: Options) {
         const same = o.revision === undefined ? a?.value !== b?.value || !a : a?.value !== b?.value;
         const t = select(
           filters,
-          'Этаж Б',
+          tr('Storey B'),
           options(metadata.head),
           to || (same ? from : metadata.head.find((l) => l.id !== from)?.id),
         );
@@ -421,18 +422,18 @@ export function openDesign(o: Options) {
           from = to;
           to = prev;
           refresh();
-        }).title = 'Поменять этажи местами';
+        }).title = tr('Swap storeys');
         const idx = metadata.head.findIndex((l) => l.id === from);
         const prevLvl = idx > 0 ? metadata.head[idx - 1] : undefined;
         if (prevLvl) {
-          button(filters, '−1 эт.', () => {
+          button(filters, tr('−1 floor'), () => {
             to = prevLvl.id;
             refresh();
           });
         }
         const nextLvl = idx >= 0 ? metadata.head[idx + 1] : undefined;
         if (nextLvl) {
-          button(filters, '+1 эт.', () => {
+          button(filters, tr('+1 floor'), () => {
             to = nextLvl.id;
             refresh();
           });
@@ -440,17 +441,17 @@ export function openDesign(o: Options) {
       }
       const l = select(
         filters,
-        'Слой',
+        tr('Layer'),
         [
-          ['', 'Все слои'],
-          ['architecture', 'Архитектура'],
-          ['structure', 'Конструкции'],
-          ['openings', 'Все проёмы'],
-          ['Door', 'Двери'],
-          ['Window', 'Окна'],
-          ['spaces', 'Помещения'],
-          ['equipment', 'Семейства'],
-          ['mep', 'Инженерные сети'],
+          ['', tr('All layers')],
+          ['architecture', tr('Architecture')],
+          ['structure', tr('Structure')],
+          ['openings', tr('All openings')],
+          ['Door', tr('Doors')],
+          ['Window', tr('Windows')],
+          ['spaces', tr('Spaces')],
+          ['equipment', tr('Families')],
+          ['mep', tr('Building services')],
         ],
         layer,
       );
@@ -460,7 +461,7 @@ export function openDesign(o: Options) {
       };
     }
     if (mode === Mode.Compare || mode === Mode.Rank || mode === Mode.Vertical) {
-      const t = input(filters, 'Допуск, мм', String(tol));
+      const t = input(filters, tr('Tolerance, mm'), String(tol));
       t.type = 'number';
       t.min = '0';
       t.max = '250';
@@ -475,7 +476,7 @@ export function openDesign(o: Options) {
       };
     }
     if (mode === Mode.Impact) {
-      const id = input(filters, 'ID элемента', entity || from);
+      const id = input(filters, tr('Element ID'), entity || from);
       const run = () => {
         entity = id.value.trim();
         refresh();
@@ -483,12 +484,12 @@ export function openDesign(o: Options) {
       id.onkeydown = (e) => {
         if (e.key === 'Enter') run();
       };
-      button(filters, 'Показать', run);
+      button(filters, tr('Show'), run);
     } else if (mode !== Mode.Norms && metadata.phases.length) {
       const p = select(
         filters,
-        'Фаза',
-        [['', 'Все фазы'], ...metadata.phases.map((l): [string, string] => [l.id, l.name])],
+        tr('Phase'),
+        [['', tr('All phases')], ...metadata.phases.map((l): [string, string] => [l.id, l.name])],
         phase,
       );
       phase = p.value;
@@ -501,7 +502,7 @@ export function openDesign(o: Options) {
   async function load(meta: boolean) {
     const token = ++seq;
     body.replaceChildren();
-    add(body, 'p', 'Расчёт…');
+    add(body, 'p', tr('Calculating…'));
     try {
       if (meta || !metadata.base.length) {
         const levels = await ask<Levels>({ action: 'levels' });
@@ -512,9 +513,9 @@ export function openDesign(o: Options) {
       const names = new Map([...metadata.base, ...metadata.head].map((l) => [l.id, l.name]));
       if (mode === Mode.Impact && !entity) entity = from;
       if (mode === Mode.Impact && !entity)
-        throw Error('Введите ID элемента или откройте связи из ведомости.');
+        throw Error(tr('Enter an element ID or open links from a schedule.'));
       if ((mode === Mode.Compare && (!from || !to)) || (mode === Mode.Rank && !from))
-        throw Error('Для сравнения нужен этаж в каждом снимке.');
+        throw Error(tr('Select a storey in each snapshot.'));
       const data = await ask<unknown>({
         action: mode,
         from,
@@ -539,9 +540,9 @@ export function openDesign(o: Options) {
         add(
           body,
           'small',
-          'Сходство = 2 × число совпавших пар / сумма элементов на двух этажах. Сравнение в общих осях проекта.',
+          tr('Similarity is twice the number of matches divided by the combined element count on both storeys. Both use project coordinates.'),
         );
-        const list = table(body, ['Этаж Б', 'Сходство', 'Совпало', 'Всего А / Б', '']);
+        const list = table(body, [tr('Storey B'), tr('Similarity'), tr('Matches'), tr('Total A / B'), '']);
         for (const r of (data as { ranks: Rank[] }).ranks.sort((x, y) => (y.score ?? -1) - (x.score ?? -1))) {
           const cell = row(list, [
             names.get(r.id) ?? r.id,
@@ -549,7 +550,7 @@ export function openDesign(o: Options) {
             String(r.same),
             r.left + ' / ' + r.right,
           ]);
-          button(cell, 'Наложить', () => {
+          button(cell, tr('Overlay plans'), () => {
             to = r.id;
             show(Mode.Compare);
           });
@@ -560,44 +561,44 @@ export function openDesign(o: Options) {
         add(
           body,
           'strong',
-          `Снимок Б   ·   Проверено ${v.checked} пар   ·   Смещений ${v.rows.length}   ·   Без пары ${v.unmatched}   ·   Неоднозначных ${v.ambiguous}`,
+          `${tr('Snapshot B')}   ·   ${tr('Checked')} ${v.checked} ${tr('pairs')}   ·   ${tr('Offsets')} ${v.rows.length}   ·   ${tr('Unpaired')} ${v.unmatched}   ·   ${tr('Ambiguous')} ${v.ambiguous}`,
         );
         add(
           body,
           'small',
-          'Соседние этажи одной секции. Сравниваются оси колонн и стояков, центры шахт и отверстий плит. Радиус поиска 250 мм. Проектные смещения допустимы.',
+          tr('Compares column and riser axes, shaft centres and slab openings on adjacent storeys in a section. Search radius is 250 mm. Some offsets may be intentional.'),
         );
-        const list = table(body, ['Вид', 'Нижний этаж', 'Верхний этаж', 'Δ X / Y, мм', 'Сдвиг', '']);
+        const list = table(body, [tr('Kind'), tr('Lower storey'), tr('Upper storey'), tr('Δ X / Y, mm'), tr('Offset'), '']);
         for (const r of v.rows) {
           const cell = row(list, [
             r.kind,
             (names.get(r.from) ?? '') + ' · ' + r.left,
             (names.get(r.to) ?? '') + ' · ' + r.right,
             r.dx.toFixed(1) + ' / ' + r.dy.toFixed(1),
-            r.deltaMm.toFixed(1) + ' мм',
+            r.deltaMm.toFixed(1) + tr(' mm'),
           ]);
           if ((a && b) || o.revision !== undefined)
-            button(cell, 'На плане', () => {
+            button(cell, tr('On plan'), () => {
               if (a && b) a.value = b.value;
               metadata.base = metadata.head;
               navigate(r.from, r.to, r.right);
             });
-          else button(cell, 'Связи', () => open.impact(r.right));
+          else button(cell, tr('Links'), () => open.impact(r.right));
         }
       }
       if (mode === Mode.Impact) {
         const graph = data as { before: Graph | null; after: Graph | null };
         const bar = add(body, 'div', '', 'bd-tools');
         const sides: [string, string][] = [];
-        if (graph.after) sides.push(['after', 'Снимок Б']);
-        if (graph.before) sides.push(['before', 'Снимок А']);
-        const side = select(bar, 'Источник', sides);
-        const dir = select(bar, 'Направление', [
-          ['down', 'Что затронет'],
-          ['up', 'От чего зависит'],
+        if (graph.after) sides.push(['after', tr('Snapshot B')]);
+        if (graph.before) sides.push(['before', tr('Snapshot A')]);
+        const side = select(bar, tr('Source'), sides);
+        const dir = select(bar, tr('Direction'), [
+          ['down', tr('Affected elements')],
+          ['up', tr('Dependencies')],
         ]);
         const label = add(bar, 'strong');
-        const t = table(body, ['Шаг', 'Причина', 'Через', 'Объект', 'ID', '']);
+        const t = table(body, [tr('Step'), tr('Reason'), tr('Via'), tr('Object'), 'ID', '']);
         const render = () => {
           const g = side.value === 'after' ? graph.after : graph.before;
           if (!g) return;
@@ -612,9 +613,9 @@ export function openDesign(o: Options) {
               e.kind + ' · ' + e.name,
               e.id,
             ]);
-            button(cell, 'Связи', () => open.impact(e.id));
+            button(cell, tr('Links'), () => open.impact(e.id));
             if (side.value === 'after' && actions.select)
-              button(cell, 'Выбрать', () => actions.select?.(e.id));
+              button(cell, tr('Select'), () => actions.select?.(e.id));
           }
         };
         side.onchange = dir.onchange = render;
@@ -622,7 +623,7 @@ export function openDesign(o: Options) {
         add(
           body,
           'small',
-          'Показан один кратчайший путь для каждого объекта во всех фазах. Возможные вырезы показывают влияние на геометрию.',
+          tr('One shortest path per object across all phases. Potential cuts show the effect on geometry.'),
         );
       }
     } catch (error) {

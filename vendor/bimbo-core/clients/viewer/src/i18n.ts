@@ -1,26 +1,52 @@
+import de from './locales/de.json';
+import es from './locales/es.json';
+import fr from './locales/fr.json';
+import zh from './locales/zh.json';
+
 export enum Language {
   English = 'en',
+  German = 'de',
+  Spanish = 'es',
+  French = 'fr',
   Russian = 'ru',
+  Chinese = 'zh',
 }
 
-function preference() {
+export const languageNames: Record<Language, string> = {
+  en: 'English',
+  de: 'Deutsch',
+  es: 'Español',
+  fr: 'Français',
+  ru: 'Русский',
+  zh: '简体中文',
+};
+
+function supported(tag: string | null): Language | undefined {
+  const code = tag?.toLowerCase().split('-')[0];
+  return Object.values(Language).find((value) => value === code);
+}
+
+function preference(): Language {
   if (typeof location === 'undefined') return Language.English;
-  const request = new URLSearchParams(location.search).get('lang');
-  if (request === 'ru' || request === 'en') return request;
+  // The host can fix the locale when embedding the analysis panel outside Studio.
+  const host = supported(document.documentElement.dataset.viewerLanguage ?? null);
+  if (host) return host;
+  const request = supported(new URLSearchParams(location.search).get('lang'));
+  if (request) return request;
   try {
-    const saved = localStorage.getItem('bimbo.language');
-    if (saved === 'ru' || saved === 'en') return saved;
+    const saved = supported(localStorage.getItem('bimbo.language'));
+    if (saved) return saved;
   } catch {
     /* No persistent storage in this browser */
   }
-  return navigator.language.startsWith('ru') ? Language.Russian : Language.English;
+  return (navigator.languages ?? [navigator.language]).map(supported).find(Boolean) ?? Language.English;
 }
 
-export const language = preference();
+export const language: Language = preference();
 if (typeof document !== 'undefined') document.documentElement.lang = language;
 
-export function nextLanguage() {
-  const next = language === Language.Russian ? Language.English : Language.Russian;
+export function setLanguage(next: Language) {
+  if (next === language) return;
   const url = new URL(location.href);
   url.searchParams.set('lang', next);
   try {
@@ -32,6 +58,141 @@ export function nextLanguage() {
 }
 
 const ru: Record<string, string> = {
+  Buildings: 'Здания',
+  "Doors and gates": "Двери и ворота",
+  "Windows and skylights": "Окна и фонари",
+  "Openings": "Проёмы",
+  "Materials": "Материалы",
+  "Envelope and roof": "Оболочка и кровля",
+  "Stairs and ramps": "Лестницы и пандусы",
+  "Building services": "Инженерные сети",
+  "Families": "Семейства",
+  "Pass": "Норма",
+  "Warning": "Предупреждение",
+  "Violation": "Нарушение",
+  "Not applicable": "Неприменимо",
+  "Insufficient data": "Недостаточно данных",
+  "Default coordinates": "Координаты по умолчанию",
+  "Sunlight exposure": "Инсоляция",
+  "Daylight factor (SP 52)": "КЕО (СП 52)",
+  "Escape routes": "Пути эвакуации",
+  "No rooms": "Нет помещений",
+  "Status": "Статус",
+  "All checks": "Все проверки",
+  "Violations": "Нарушения",
+  "Warnings": "Предупреждения",
+  "Search": "Поиск",
+  "Code, room, ID…": "Код, помещение, ID…",
+  "Next": "Далее",
+  "Discipline": "Раздел",
+  "Code": "Код",
+  "Check": "Проверка",
+  "Measured / Required": "Замер / Норма",
+  "Links": "Связи",
+  "In model": "В модели",
+  "Ownership": "Вложенность",
+  "Host": "Основание",
+  "Node": "Узел",
+  "Boundary": "Граница",
+  "Possible cut": "Возможный вырез",
+  "Source": "Источник",
+  "Panel": "Панель",
+  "Fitting": "Фитинг",
+  "Storey ID": "ID этажа",
+  "Element": "Элемент",
+  "Quantity": "Количество",
+  "Unit": "Ед.",
+  "Description": "Описание",
+  "Schedule": "Ведомость",
+  "All disciplines": "Все разделы",
+  "Download CSV": "Скачать CSV",
+  "Qty": "Кол-во",
+  " rows · ": " строк   ·   ",
+  "Snapshot B. Wall and slab materials are calculated by layer, deducting openings and shafts. Joints and waste are excluded. Each room counts once across all zones.": "Снимок Б. Материалы стен и перекрытий посчитаны по слоям за вычетом проёмов и шахт, без стыков и запаса. Помещения учтены по одному разу, включая состоящие в нескольких зонах.",
+  "Plans": "Планы",
+  "Storey similarity": "Сходство этажей",
+  "Vertical alignment": "Вертикали",
+  "Schedules": "Ведомости",
+  "Standards": "Нормы",
+  "Model analysis": "Анализ модели",
+  "Close": "Закрыть",
+  " · revision": " · ревизия",
+  "A": "А",
+  "B": "Б",
+  "Check the revision numbers.": "Проверьте номера ревизий.",
+  "Checks cover the entire model at revision B.": "Расчёт для всей модели в ревизии Б.",
+  "Choose the same storey to compare revisions.": "Выберите одинаковый этаж для сравнения ревизий.",
+  "Storey A": "Этаж А",
+  "Storey B": "Этаж Б",
+  "Swap storeys": "Поменять этажи местами",
+  "−1 floor": "−1 эт.",
+  "+1 floor": "+1 эт.",
+  "Layer": "Слой",
+  "All layers": "Все слои",
+  "All openings": "Все проёмы",
+  "Doors": "Двери",
+  "Windows": "Окна",
+  "Tolerance, mm": "Допуск, мм",
+  "Element ID": "ID элемента",
+  "Calculating…": "Расчёт…",
+  "Enter an element ID or open links from a schedule.": "Введите ID элемента или откройте связи из ведомости.",
+  "Select a storey in each snapshot.": "Для сравнения нужен этаж в каждом снимке.",
+  "Similarity is twice the number of matches divided by the combined element count on both storeys. Both use project coordinates.": "Сходство = 2 × число совпавших пар / сумма элементов на двух этажах. Сравнение в общих осях проекта.",
+  "Similarity": "Сходство",
+  "Matches": "Совпало",
+  "Total A / B": "Всего А / Б",
+  "Overlay plans": "Наложить",
+  "Compares column and riser axes, shaft centres and slab openings on adjacent storeys in a section. Search radius is 250 mm. Some offsets may be intentional.": "Соседние этажи одной секции. Сравниваются оси колонн и стояков, центры шахт и отверстий плит. Радиус поиска 250 мм. Проектные смещения допустимы.",
+  "Lower storey": "Нижний этаж",
+  "Upper storey": "Верхний этаж",
+  "Δ X / Y, mm": "Δ X / Y, мм",
+  "Offset": "Сдвиг",
+  "Snapshot B": "Снимок Б",
+  "Snapshot A": "Снимок А",
+  "Direction": "Направление",
+  "Affected elements": "Что затронет",
+  "Dependencies": "От чего зависит",
+  "Step": "Шаг",
+  "Reason": "Причина",
+  "Via": "Через",
+  "Object": "Объект",
+  "One shortest path per object across all phases. Potential cuts show the effect on geometry.": "Показан один кратчайший путь для каждого объекта во всех фазах. Возможные вырезы показывают влияние на геометрию.",
+  "Matching": "Совпадают",
+  "Geometry": "Геометрия",
+  "Type or properties": "Тип или свойства",
+  "Changed fields": "Изменены поля",
+  "A only": "Только А",
+  "B only": "Только Б",
+  "Review pair": "Проверить пару",
+  "Plans in project coordinates": "Планы в общих осях проекта",
+  "B  ": "Б  ",
+  "A  ": "А  ",
+  " · bounding box": " · габарит",
+  "Differences": "Расхождения",
+  "All differences": "Все расхождения",
+  "Overlay": "Наложение",
+  "ID, name, type…": "ID, имя, тип…",
+  "Highlight list": "Подсветить список",
+  "No search results.": "По запросу ничего не найдено.",
+  "No differences within tolerance.": "В пределах допуска расхождений нет.",
+  "No elements on the selected layers.": "На выбранных слоях нет элементов.",
+  "A  original": "А  исходное",
+  "B  comparison": "Б  сравнение",
+  "Fit entire plan": "Весь план",
+  "Δ is the largest vertex or size deviation. Dashed lines mark bounding boxes. Hover to see the element and offset vector. Scroll to zoom.": "Δ — наибольшее отклонение вершины или размера. Пунктиром показаны габариты. Наведение подсвечивает элемент и вектор сдвига без смены ракурса. Колесо меняет масштаб.",
+  "Preliminary check · method v": "Предварительная проверка · методика v",
+  "Compliant apartments": "Квартир в норме",
+  "Compliant rooms": "Комнат в норме",
+  "Passed": "В норме",
+  "Checked": "Проверено",
+  "up to": "до",
+  "Zones": "Зон",
+  "ramps": "рамп",
+  "of": "из",
+  "pairs": "пар",
+  "Offsets": "Смещений",
+  "Unpaired": "Без пары",
+  "Ambiguous": "Неоднозначных",
   'Next storey': 'Этаж выше',
   'Previous storey': 'Этаж ниже',
   'Open floor plan': 'Открыть план',
@@ -813,6 +974,10 @@ const ru: Record<string, string> = {
   Wire: 'Провод',
   Busbar: 'Шина',
 };
+
+const translations: Partial<Record<Language, Record<string, string>>> = { de, es, fr, ru, zh };
+
 export function t(label: string): string {
-  return language === Language.Russian && Object.hasOwn(ru, label) ? ru[label]! : label;
+  const catalog = translations[language];
+  return catalog && Object.hasOwn(catalog, label) ? catalog[label]! : label;
 }

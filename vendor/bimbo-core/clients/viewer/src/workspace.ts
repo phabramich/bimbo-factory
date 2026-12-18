@@ -1,4 +1,4 @@
-import { language, nextLanguage, t as tx } from './i18n';
+import { Language, language, languageNames, setLanguage, t as tx } from './i18n';
 import { View } from './coordination';
 import { el } from './tools/helpers';
 import { icon } from './icons';
@@ -77,23 +77,21 @@ function mainMenu(
   reload.onclick = () => refresh.click();
   find.onclick = () => commands.click();
 
+  const lang: HTMLButtonElement[] = [];
   const languages = el('div', 'menu-languages');
   languages.setAttribute('role', 'group');
   languages.setAttribute('aria-label', tx('Language'));
   languages.append(icon('globe'), el('span', '', tx('Language')));
-  const choice = (name: string, code: string) => {
-    const option = el('button', '', name);
+  for (const code of Object.values(Language)) {
+    const option = el('button', '', languageNames[code]);
     option.lang = code;
     option.tabIndex = -1;
     option.setAttribute('role', 'menuitemradio');
     option.setAttribute('aria-checked', String(code === language));
-    if (code !== language) option.onclick = nextLanguage;
+    if (code !== language) option.onclick = () => setLanguage(code);
     languages.append(option);
-    return option;
-  };
-  const ru = choice('Русский', 'ru');
-  const en = choice('English', 'en');
-  const lang = language === 'ru' ? en : ru;
+    lang.push(option);
+  }
   popup.append(newDoc, summary, reload, el('hr'), find, fullscreen, el('hr'), languages);
 
   function close(restore = false) {

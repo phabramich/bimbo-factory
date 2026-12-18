@@ -1,3 +1,4 @@
+import { t as tr } from '../i18n';
 import { add, button, input, select, type Open } from './ui';
 
 type Point = [number, number];
@@ -22,13 +23,13 @@ export interface Diff {
   pairs: Pair[];
 }
 const modes: Record<string, string> = {
-  same: 'Совпадают',
-  geometry: 'Геометрия',
-  type: 'Тип или свойства',
-  fields: 'Изменены поля',
-  removed: 'Только А',
-  added: 'Только Б',
-  ambiguous: 'Проверить пару',
+  same: tr('Matching'),
+  geometry: tr('Geometry'),
+  type: tr('Type or properties'),
+  fields: tr('Changed fields'),
+  removed: tr('A only'),
+  added: tr('B only'),
+  ambiguous: tr('Review pair'),
 };
 
 function centroid(item: Item | undefined): [number, number] | null {
@@ -49,14 +50,14 @@ function centroid(item: Item | undefined): [number, number] | null {
 export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
   const count = (s: string) => d.pairs.filter((p) => p.status === s).length;
   const header = add(host, 'div', '', 'bd-tools');
-  add(header, 'strong', `А  ${d.left.length}   /   Б  ${d.right.length}    ·    Совпадают  ${count('same')}`);
+  add(header, 'strong', `${tr('A')}  ${d.left.length}   /   ${tr('B')}  ${d.right.length}    ·    ${tr('Matching')}  ${count('same')}`);
   const root = add(host, 'div', '', 'bd-split');
   const map = add(root, 'div', '', 'bd-map');
   const sidebar = add(root, 'div', '', 'bd-sidebar');
   const listTools = add(sidebar, 'div', '', 'bd-list-tools');
   const list = add(sidebar, 'div', '', 'bd-scroll');
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('aria-label', 'Планы в общих осях проекта');
+  svg.setAttribute('aria-label', tr('Plans in project coordinates'));
   map.append(svg);
   const vecLayer = document.createElementNS(svg.namespaceURI!, 'g') as SVGGElement;
   vecLayer.setAttribute('class', 'bd-vectors');
@@ -167,7 +168,7 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
     add(
       details,
       'strong',
-      (modes[p.status] ?? p.status) + (p.deltaMm !== null ? '  ·  Δ ' + p.deltaMm.toFixed(2) + ' мм' : ''),
+      (modes[p.status] ?? p.status) + (p.deltaMm !== null ? '  ·  Δ ' + p.deltaMm.toFixed(2) + tr(' mm') : ''),
     );
     items.forEach((i, n) => {
       if (!i) return;
@@ -175,10 +176,10 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
       add(
         line,
         'span',
-        (n ? 'Б  ' : 'А  ') + i.name + ' · ' + i.id + ' · ' + i.spec + (i.approximate ? ' · габарит' : ''),
+        (n ? tr('B  ') : tr('A  ')) + i.name + ' · ' + i.id + ' · ' + i.spec + (i.approximate ? tr(' · bounding box') : ''),
       );
-      button(line, 'Связи', () => open.impact(i.id));
-      if (n && open.select) button(line, 'В модели', () => open.select?.(i.id));
+      button(line, tr('Links'), () => open.impact(i.id));
+      if (n && open.select) button(line, tr('In model'), () => open.select?.(i.id));
     });
     for (const [pair, row] of buttons) row.classList.toggle('active', p === pair);
     const row = buttons.get(p);
@@ -195,8 +196,8 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
     }
   }
   svg.append(vecLayer);
-  const filter = select(header, 'Расхождения', [
-    ['', 'Все расхождения'],
+  const filter = select(header, tr('Differences'), [
+    ['', tr('All differences')],
     ...Object.entries(modes)
       .filter(([id]) => count(id) > 0)
       .map(([id, label]): [string, string] => [id, label + '  ' + count(id)]),
@@ -204,9 +205,9 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
   const modeStrip = add(header, 'div', '', 'bd-chips');
   const modeBtns = (
     [
-      ['both', 'Наложение'],
-      ['old', 'Только А'],
-      ['new', 'Только Б'],
+      ['both', tr('Overlay')],
+      ['old', tr('A only')],
+      ['new', tr('B only')],
     ] as const
   ).map(([m, label]) => {
     const b = button(modeStrip, label, () => {
@@ -218,9 +219,9 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
     return b;
   });
 
-  const search = input(listTools, 'Поиск', '');
-  search.placeholder = 'ID, имя, тип…';
-  const hlBtn = button(listTools, 'Подсветить список', () => {
+  const search = input(listTools, tr('Search'), '');
+  search.placeholder = tr('ID, name, type…');
+  const hlBtn = button(listTools, tr('Highlight list'), () => {
     highlightListed = !highlightListed;
     hlBtn.setAttribute('aria-pressed', String(highlightListed));
     map.classList.toggle('dimmed', highlightListed);
@@ -249,7 +250,7 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
       add(
         btn,
         'small',
-        (modes[p.status] ?? p.status) + (p.deltaMm !== null ? ' · ' + p.deltaMm.toFixed(2) + ' мм' : ''),
+        (modes[p.status] ?? p.status) + (p.deltaMm !== null ? ' · ' + p.deltaMm.toFixed(2) + tr(' mm') : ''),
       );
       add(btn, 'small', [a?.id, b?.id].filter(Boolean).join(' → '));
     }
@@ -257,7 +258,7 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
       add(
         list,
         'p',
-        q ? 'По запросу ничего не найдено.' : d.pairs.length ? 'В пределах допуска расхождений нет.' : 'На выбранных слоях нет элементов.',
+        q ? tr('No search results.') : d.pairs.length ? tr('No differences within tolerance.') : tr('No elements on the selected layers.'),
       );
   }
   filter.onchange = () => {
@@ -269,9 +270,9 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
   render();
   all();
   const legend = add(header, 'div', '', 'bd-legend');
-  add(legend, 'span', 'А  исходное', 'bd-old');
-  add(legend, 'span', 'Б  сравнение', 'bd-new');
-  button(legend, 'Весь план', reset);
+  add(legend, 'span', tr('A  original'), 'bd-old');
+  add(legend, 'span', tr('B  comparison'), 'bd-new');
+  button(legend, tr('Fit entire plan'), reset);
   svg.onwheel = (ev) => {
     ev.preventDefault();
     const matrix = svg.getScreenCTM()?.inverse();
@@ -308,6 +309,6 @@ export function draw(host: HTMLElement, d: Diff, open: Open, focus?: string) {
   add(
     host,
     'small',
-    'Δ — наибольшее отклонение вершины или размера. Пунктиром показаны габариты. Наведение подсвечивает элемент и вектор сдвига без смены ракурса. Колесо меняет масштаб.',
+    tr('Δ is the largest vertex or size deviation. Dashed lines mark bounding boxes. Hover to see the element and offset vector. Scroll to zoom.'),
   );
 }
