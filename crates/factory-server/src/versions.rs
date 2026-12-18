@@ -48,7 +48,7 @@ fn stale() -> FactoryApiError {
     FactoryApiError::new(
         StatusCode::CONFLICT,
         "STALE_REVIEW",
-        "Состав модели изменился. Повторите предпросмотр.",
+        "The model has changed. Preview the changes again.",
     )
 }
 
@@ -68,7 +68,7 @@ pub async fn publish(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
     {
-        return Err(invalid("Некорректная версия"));
+        return Err(invalid("Invalid version"));
     }
     if next.version == req.version {
         return Err(VcsError::AlreadyExists(req.version).into());
@@ -83,19 +83,19 @@ pub async fn publish(
             evaluate_family(&next, &BTreeMap::new())?.shape,
             ShapeAsset::MeshRef { .. }
         ) {
-            return Err(invalid("Заменять GLB можно только у семейства из GLB"));
+            return Err(invalid("Only GLB families support GLB replacement."));
         }
         let (Some(min), Some(max)) = (req.bbox_min, req.bbox_max) else {
-            return Err(invalid("Нужны границы GLB"));
+            return Err(invalid("GLB bounds are required."));
         };
         if !(0..3).all(|i| min[i].is_finite() && max[i].is_finite() && min[i] < max[i]) {
-            return Err(invalid("Недопустимые границы GLB"));
+            return Err(invalid("Invalid GLB bounds"));
         }
         let asset = state
             .lock_vcs()?
             .get_factory_asset(&sha)?
             .filter(|a| a.meta.format == "glb")
-            .ok_or_else(|| invalid("Не найден GLB"))?;
+            .ok_or_else(|| invalid("GLB not found"))?;
         state.engine.put_asset("glb", &asset.data)?;
         next.definition["shape"] = json!(ShapeAsset::MeshRef {
             sha256: sha.clone(),
@@ -155,7 +155,7 @@ pub fn check_target(
     Err(FactoryApiError::new(
         StatusCode::CONFLICT,
         "MODIFIED_LIBRARY_TYPE",
-        "Тип с этим ID изменён в модели. Проверьте его перед вставкой.",
+        "This type has changed in the model. Review it before inserting.",
     ))
 }
 
@@ -226,7 +226,7 @@ pub async fn update(
     };
     if let Some(sha) = eval.shape.asset_sha256() {
         if state.engine.get_asset(sha)?.is_none() {
-            return Err(invalid("В хранилище модели отсутствует GLB"));
+            return Err(invalid("The model store is missing the GLB file."));
         }
     }
     let (mut items, meta) = library_definitions(Some(&live), &family, &eval);

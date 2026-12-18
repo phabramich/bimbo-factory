@@ -39,7 +39,61 @@ try {
     await sleep(100);
   }
   browser = await chromium.launch({ args: ['--enable-unsafe-swiftshader'] });
+  // Load a second example from the register. Use a fresh profile to verify English defaults.
+  const review = await browser.newPage({ locale: 'de-DE', viewport: { width: 1500, height: 980 } });
+  const reviewErrors = [];
+  review.on('pageerror', err => reviewErrors.push(err.message));
+  await review.goto(origin);
+  const language = review.locator('#language');
+  assert.equal(await language.inputValue(), 'en');
+  assert.equal(await language.locator('option').count(), 6);
+  await review.getByRole('button', { name: 'Load Swiss Dwellings' }).click();
+  const hash = '#/repos/swiss-dwellings-plumbing/mr/1';
+  await review.waitForURL(origin + '/' + hash + '/3d');
+  await review.locator('#vp-stage canvas').waitFor();
+  await review.getByText('Showing 80 of 4491', { exact: true }).waitFor();
+  await review.getByLabel('Search changes').fill('inst:plumbing-p1');
+  await review.locator('.change-row').click();
+  await review.getByLabel('Change type').selectOption('Opening');
+  await review.getByLabel('Search changes').fill('open:plumbing-w-1');
+  await review.locator('[data-fly-entity="open:plumbing-w-1"]').click();
+  await review.locator('#chk-context').check();
+  await review.locator('#btn-place-pin').click();
+  await review.getByRole('link', { name: 'Metrics', exact: true }).click();
+  await review.getByText('2281.6 m', { exact: true }).waitFor();
+  for (const [code, label] of Object.entries({
+    de: 'Kennzahlen', fr: 'Indicateurs', es: 'Indicadores', zh: '指标', ru: 'Показатели', en: 'Metrics',
+  })) {
+    await language.selectOption(code);
+    await review.waitForURL(origin + '/?lang=' + code + hash + '/metrics');
+    await review.locator('.mr-tabs .active').waitFor();
+    assert.equal(await review.locator('.mr-tabs .active').innerText(), label);
+    assert.equal(await review.locator('html').getAttribute('lang'), code);
+    assert.equal(await review.locator('.page-title').innerText(), '!1 Water supply and drainage');
+    assert.match(await review.locator('.mr-actions a').first().getAttribute('href'), new RegExp('lang=' + code));
+    if (code === 'fr') {
+      await review.goto(origin + '/' + hash + '/metrics');
+      assert.equal(await language.inputValue(), 'fr');
+    }
+  }
+  await review.goto(origin + '/' + hash + '/overview');
+  await review.locator('#btn-toggle-status').waitFor();
+  await review.goto(origin);
+  await review.getByRole('button', { name: 'Open demo' }).click();
+  await review.waitForURL(origin + '/' + hash + '/3d');
+  await review.locator('#vp-stage canvas').waitFor();
+  const examples = await (await review.request.get(api + '/repos')).json();
+  const demo = examples.find(r => r.slug === 'swiss-dwellings-plumbing');
+  assert.equal(demo.commitCount, 2);
+  assert.equal(demo.openMrCount, 1);
+  assert.deepEqual(reviewErrors, []);
+  await review.close();
+  console.log('Swiss Dwellings review, repeat seeding, quantities and six interface languages passed.');
+
   const page = await browser.newPage({ viewport: { width: 1540, height: 1040 } });
+  await page.addInitScript(() => {
+    if (location.protocol === 'http:') localStorage.setItem('bimbo.factory.language', 'ru');
+  });
   page.setDefaultTimeout(45000);
   const responses = [];
   const errors = [];

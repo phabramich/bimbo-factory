@@ -138,7 +138,7 @@ pub fn suggest_standard_fix(
             };
             dry_run_intent(model, &intent)?;
             let val = serde_json::to_value(&intent).ok()?;
-            Some((val, format!("Изменить высоту этажа до {target_h:.2} м")))
+            Some((val, format!("Set floor height to {target_h:.2} m")))
         }
         "CORRIDOR_TOO_NARROW" => {
             let space_id = finding.entity_ids.first()?.clone();
@@ -173,7 +173,7 @@ pub fn suggest_standard_fix(
             };
             safe_space_fix(model, &intent)?;
             let val = serde_json::to_value(&intent).ok()?;
-            Some((val, format!("Расширить коридор до {target_w:.2} м")))
+            Some((val, format!("Widen the corridor to {target_w:.2} m")))
         }
         "ROOM_AREA_TOO_SMALL" => {
             let space_id = finding.entity_ids.first()?.clone();
@@ -220,7 +220,7 @@ pub fn suggest_standard_fix(
                     let val = serde_json::to_value(&intent).ok()?;
                     return Some((
                         val,
-                        format!("Увеличить площадь помещения до ≥ {min_area:.1} м²"),
+                        format!("Increase the room area to at least {min_area:.1} m²"),
                     ));
                 }
             }
@@ -324,7 +324,7 @@ pub fn suggest_mep_clash_fix(model: &BimboModel, clash: &ClashReport) -> Option<
         if !pair_still_present && next_clashes.len() < base_clashes.len() {
             let val = serde_json::to_value(&batch).ok()?;
             let label = format!(
-                "Сместить трассу ОВ (Δ=[{:.2}, {:.2}, {:.2}] м)",
+                "Move the route by [{:.2}, {:.2}, {:.2}] m",
                 delta[0], delta[1], delta[2]
             );
             return Some((val, label));
@@ -463,7 +463,7 @@ fn call_optional_llm(
             "messages": [
                 {
                     "role": "system",
-                    "content": "Ты строгий AI-ревьювер строительной BIM-модели в девелоперской компании. Ответь JSON вида {\"notes\":[{\"discipline\":\"АР|КР|ОВ|Продукт\",\"severity\":\"warning|suggestion|info\",\"title\":\"...\",\"body\":\"...\",\"entityIds\":[\"...\"]}]} (до 3 кратких замечаний на русском)."
+                    "content": "Review the BIM model. Return up to three concise observations in English as JSON with this shape {\"notes\":[{\"discipline\":\"Architecture|Structure|MEP|Design\",\"severity\":\"warning|suggestion|info\",\"title\":\"...\",\"body\":\"...\",\"entityIds\":[\"...\"]}]}"
                 },
                 {
                     "role": "user",
@@ -496,11 +496,11 @@ pub fn run_ai_review(
     let mut func_parts = Vec::new();
     for (func, delta) in &tep.area_by_function {
         if delta.delta.abs() > 0.05 {
-            func_parts.push(format!("{func}: {:+.1} м²", delta.delta));
+            func_parts.push(format!("{func}: {:+.1} m²", delta.delta));
         }
     }
     let func_summary = if func_parts.is_empty() {
-        "без изменения площадей помещений".to_owned()
+        "room areas unchanged".to_owned()
     } else {
         func_parts.join(", ")
     };
@@ -509,13 +509,13 @@ pub fn run_ai_review(
     let mut recommendations = Vec::new();
     if !clashes.new_clashes.is_empty() {
         recommendations.push(format!(
-            "устранить {} новых 3D-коллизий (доступны авто-фиксы в 1 клик)",
+            "resolve new 3D clashes ({})",
             clashes.new_clashes.len()
         ));
     }
     if blocking_standards > 0 {
         recommendations.push(format!(
-            "закрыть {blocking_standards} нарушений корпоративных стандартов"
+            "address project standard violations ({blocking_standards})"
         ));
     }
 
@@ -536,13 +536,13 @@ pub fn run_ai_review(
     }
 
     let product_body = format!(
-        "Оценка продуктового эффекта (ТЭП):\n\
-         • Поэтажная площадь (GFA): {:.1} м² ({:+.1} м²)\n\
-         • Жилое использование: {:.1} м² ({:+.1} м²)\n\
-         • Общее пользование: {:.1} м² ({:+.1} м²)\n\
-         • Коэффициент выхода K1: {:.3} ({:+.3})\n\
-         • Изменения по функциям: {}.\n\n\
-         Рекомендация AI-ревьювера: {}.",
+        "Design metrics\n\
+         • Gross floor area {:.1} m² ({:+.1} m²)\n\
+         • Residential area {:.1} m² ({:+.1} m²)\n\
+         • Common areas {:.1} m² ({:+.1} m²)\n\
+         • K1 ratio {:.3} ({:+.3})\n\
+         • Change by use — {}.\n\n\
+         Recommendation — {}.",
         tep.gross_floor_area_m2.head,
         tep.gross_floor_area_m2.delta,
         tep.residential_area_m2.head,
@@ -553,8 +553,7 @@ pub fn run_ai_review(
         tep.efficiency_k1.delta,
         func_summary,
         if recommendations.is_empty() {
-            "критических замечаний нет, модель соответствует стандартам и готова к проверке человеком и merge"
-                .to_owned()
+            "no new clashes or blocking standards findings to address before review".to_owned()
         } else {
             recommendations.join("; ")
         }
@@ -569,10 +568,10 @@ pub fn run_ai_review(
     };
 
     notes.push(AiReviewNote {
-        discipline: "Продукт / ТЭП".to_owned(),
+        discipline: "Design metrics".to_owned(),
         severity: tep_severity,
         title: format!(
-            "AI-продуктолог: K1 = {:.3} ({:+.3}), жилая {:+.1} м²",
+            "K1 = {:.3} ({:+.3}), residential area {:+.1} m²",
             tep.efficiency_k1.head, tep.efficiency_k1.delta, tep.residential_area_m2.delta
         ),
         body: product_body.clone(),
@@ -585,7 +584,7 @@ pub fn run_ai_review(
         source: ReviewSource::AiReviewer,
         severity: tep_severity,
         title: format!(
-            "AI-продуктолог: ТЭП и эффективность K1 = {:.3} ({:+.3})",
+            "Design metrics · K1 = {:.3} ({:+.3})",
             tep.efficiency_k1.head, tep.efficiency_k1.delta
         ),
         rule_code: Some("AI_TEP_SUMMARY".to_owned()),
@@ -656,12 +655,12 @@ pub fn run_ai_review(
 
     let summary = if recommendations.is_empty() {
         format!(
-            "AI-ревью завершено ({mode}): жилое использование {:+.1} м², K1 {:.3}. Замечаний-блокеров нет.",
+            "Review ({mode}) · residential area {:+.1} m², K1 {:.3}. No blocking findings in this review.",
             tep.residential_area_m2.delta, tep.efficiency_k1.head
         )
     } else {
         format!(
-            "AI-ревью ({mode}): {}; жилое использование {:+.1} м².",
+            "Review ({mode}) · {}, residential area {:+.1} m².",
             recommendations.join(", "),
             tep.residential_area_m2.delta
         )

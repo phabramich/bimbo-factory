@@ -1,3 +1,4 @@
+import { language, tx } from './i18n';
 import {
   decodeRenderPlanBinary,
   type InstanceMeshRef,
@@ -633,7 +634,9 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = `${resp.status} ${resp.statusText}`;
     try {
       const body = (await resp.json()) as { code?: string; message?: string };
-      if (body.message) {
+      if (body.code === 'REVISION_CONFLICT' && url.endsWith('/branches/commit')) {
+        msg = tx('The draft has changed since you opened this page. Review it before committing.');
+      } else if (body.message) {
         msg = body.code ? `${body.code}: ${body.message}` : body.message;
       }
     } catch {
@@ -645,11 +648,11 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  seedDemo: (reset = false) =>
+  seedPlumbingDemo: () =>
     fetchJson<{ repo: RepoRecord; message: string }>('/factory/api/v1/demo/seed', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reset }),
+      body: JSON.stringify({ plumbing: true }),
     }),
 
   listRepos: () => fetchJson<RepoSummary[]>('/factory/api/v1/repos'),
@@ -807,7 +810,7 @@ export const api = {
     );
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      throw new Error(error?.message ?? `Ошибка загрузки 3D (${response.status})`);
+      throw new Error(error?.message ?? `${tx("3D loading error")} (${response.status})`);
     }
     return decodeRenderPlanBinary(await response.arrayBuffer());
   },
@@ -877,7 +880,7 @@ export const api = {
     );
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      throw new Error(error?.message ?? `Ошибка загрузки 3D (${response.status})`);
+      throw new Error(error?.message ?? `${tx("3D loading error")} (${response.status})`);
     }
     if (!binary) {
       return (await response.json()) as RenderPlan;
@@ -1136,7 +1139,7 @@ export function studioUrl(
   docId: string,
   opts?: { repo?: string; branch?: string; mr?: number; readonly?: boolean },
 ): string {
-  const qs = new URLSearchParams({ doc: docId, lang: 'ru' });
+  const qs = new URLSearchParams({ doc: docId, lang: language });
   if (opts?.repo) qs.set('repo', opts.repo);
   if (opts?.branch) qs.set('branch', opts.branch);
   if (opts?.mr !== undefined) qs.set('mr', String(opts.mr));

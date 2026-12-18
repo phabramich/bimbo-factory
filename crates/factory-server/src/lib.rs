@@ -30,7 +30,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 pub use cache::{CachedReviewSnapshot, ReviewSnapshotCache, ReviewSnapshotKey};
-pub use demo::{seed_demo_repo, DemoSeedResult};
+pub use demo::{seed_demo_repo, seed_plumbing_demo, DemoSeedResult};
 pub use error::{ApiErrorBody, FactoryApiError};
 pub use state::FactoryState;
 

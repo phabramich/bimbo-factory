@@ -1,43 +1,42 @@
 # BIMbo Factory
 
-[Run the demo](#run-the-demo) · [How it works](#how-it-works) · [User guide](docs/guide.md) · [BIMbo Core](https://github.com/phabramich/bimbo-core)
+[Run the demo](#run-the-demo) · [Example data](examples/swiss-dwellings/) · [How it works](#how-it-works) · [BIMbo Core](https://github.com/phabramich/bimbo-core)
 
-BIMbo Factory is version control and design review for building models. Architects, engineers and AI agents can work on separate branches of the same building, compare plans and quantities, and review a proposed change in 3D before merging it.
+BIMbo Factory is version control and design review for building models. Give an agent a branch, inspect what it changed in 3D, discuss individual elements and decide which changes belong in the shared model.
 
-## Where did the extra six square metres come from?
+[![Reviewing water supply and drainage on floor 5 in BIMbo Factory](docs/features/plumbing-review/review.jpg)](#run-the-demo)
 
-In the sample project, one proposal adds **6 m² of living space** without changing the gross floor area. Open the two plans and the figure gets more interesting. On each of two floors, the designer moved a corridor wall and the partition between a bedroom and a living room.
+## Where would you put the risers?
 
-| Space on the first floor | Original | Proposed | Change |
-| --- | ---: | ---: | ---: |
-| Living room | 33.75 m² | 47.00 m² | +13.25 m² |
-| Bedroom | 33.75 m² | 23.50 m² | −10.25 m² |
-| Shared corridor | 26.01 m² | 22.95 m² | −3.06 m² |
+The building above has 116 apartments. We started with the architecture from Swiss Dwellings and asked an agent to lay out the water supply and drainage. The proposal splits the water supply into two pressure zones, one for floors 1–10 and another for floors 11–21. In the basement, part of an existing room becomes a pump room and a heat substation.
 
-The living room gained most of its space from the bedroom. The corridor narrowed from 1.70 m to 1.50 m. If the brief was to give a family more space to eat together, would a smaller change to the partition do just as well? Could we keep the wider corridor?
+The proposal cuts **512 openings** through walls and slabs. A small detour on one floor might be fine. Repeat it up the building and it can mean cutting dozens of extra holes.
 
-Those are good questions for the next two branches.
+![Water supply branches and drainage stacks across several floors, with the building hidden](docs/features/plumbing-review/risers.jpg)
 
-## Why branches for buildings?
+That gives us a question for the next branch. Could we move a riser closer to the bathrooms and cut fewer holes? Keep the apartment layouts and connection points fixed. Compare the number of wall penetrations, the length of the pipe runs and the space left for maintenance.
 
-Software teams can ask an AI agent to implement a second approach, run the same tests and put both versions side by side. We expect architects and engineers to work this way more often as the cost of modelling another option falls.
+This is why we built Factory. In software, an agent can implement a second approach while the first is still under review. As modelling gets cheaper, architects and engineers can afford to do the same. The hard part is choosing what to try and recognising a better design when you see it.
 
-The scarce resource then is the time a team has to judge the options. A useful comparison starts with a hypothesis, holds the right things constant and makes the trade-offs visible. In Factory you can follow a number in a schedule back to the room on the plan, inspect the walls that moved and leave a comment at the point where a decision is needed.
+A team needs to keep the alternatives, see where they diverged and run the same checks against each one. An engineer needs to be able to open a section, correct a route and leave a question at the exact crossing that prompted it. Factory keeps that discussion with the proposal.
 
 ## Run the demo
 
-Install stable Rust, Node.js and pnpm. The repository includes its own snapshot of [BIMbo Core](vendor/bimbo-core/), including the Studio editor.
+Install stable Rust, Node.js and pnpm. The repository includes [BIMbo Core](vendor/bimbo-core/) and Studio.
 
 ```sh
 ./scripts/build-web.sh
-cargo run -p factory-cli -- serve --seed-demo --data-dir "$(mktemp -d)"
+cargo run -p factory-cli -- serve --seed-plumbing --data-dir "$(mktemp -d)"
 ```
 
-Open [Factory](http://127.0.0.1:4100/). The demo runs locally with a temporary database and needs no API key. The review interface is currently in Russian. Studio offers English, German, Spanish, French, Russian and Simplified Chinese.
+Open [Water supply and drainage · !1](http://127.0.0.1:4100/#/repos/swiss-dwellings-plumbing/mr/1/3d). Factory loads the saved result of the agent's work into a local repository. You can inspect and edit it without an API key. The demo does not rerun the routing process.
 
-1. [Review the apartment layout](http://127.0.0.1:4100/#/repos/jk-rechnoy/mr/2/metrics). Expand the room changes table, then choose the plan comparison action at the top. Switch to the spaces layer to see the old and new boundaries.
-2. [Inspect a ventilation clash](http://127.0.0.1:4100/#/repos/jk-rechnoy/mr/1). A new duct crosses a column on a proposed third floor. Turn on the surrounding building for context and inspect the clash report.
-3. Open a branch in Studio. Move a wall and return to the review. The draft can be inspected before you commit it.
+1. **Inspect the proposal.** The opening view highlights changes. Turn on **Context** to see the building around them. Search for `inst:plumbing-p1` and select the pump set to go to the basement.
+2. **Follow a pipe.** Open [the fifth floor](http://127.0.0.1:4100/#/repos/swiss-dwellings-plumbing/mr/1/3d?point=0.4,-1,14.4). Choose **After**, then **Filters and section**. Leave only **MEP** enabled to see the routes in their own colours. Zoom in and search for `floor 5` to reproduce the first screenshot.
+3. **Check the numbers.** [Metrics](http://127.0.0.1:4100/#/repos/swiss-dwellings-plumbing/mr/1/metrics) reports 2,281.6 m of pipe and two additional rooms. Expand **Room changes** to see which space they came from. Residential area stays at 6,457.4 m².
+4. **Review a crossing.** In **3D changes**, filter by **Openings** and search for `open:plumbing-w-1`. Select it, turn on **Context** and use **Add pin** to leave a question. The proposal already includes the openings. The separate **Penetrations** tab is for generating new requests from clashes.
+
+The two screenshots show a BIMbo design study based on [Swiss Dwellings v3.0.0](https://doi.org/10.5281/zenodo.7788422) by Matthias Standfest et al., [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The building was reconstructed from 2D data. The networks are our proposal. Hydraulic sizing and final connections inside apartments remain open. See [model details, changes and credits](examples/swiss-dwellings/README.md).
 
 ## How it works
 
@@ -46,7 +45,6 @@ Open [Factory](http://127.0.0.1:4100/). The demo runs locally with a temporary d
 - **Review.** Compare floor plans, view old geometry against new, pin comments to objects and inspect changes in room areas, quantities and clashes. Model validation always runs. Engineering checks are advisory by default. Start the server with `--automatic-checks` to enforce required checks at merge.
 - **Delivery.** Export IFC, GLB, SVG plans and CSV schedules for a recorded version. The [user guide](docs/guide.md) covers the CLI, family library, optional language model integration and review workflow.
 
-The demo proposals are included as reproducible examples. Generating and ranking a whole set of alternatives from a brief is still on the [roadmap](docs/ROADMAP.md).
 
 ## Development
 

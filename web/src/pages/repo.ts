@@ -1,3 +1,4 @@
+import { tx } from '../i18n';
 import { openCommit } from '../components/commit';
 import {
   api,
@@ -31,14 +32,14 @@ import type { PageContext } from './repos';
 export type RepoSection = ForgeNavSection;
 
 const SECTION_LABELS: Record<RepoSection, string> = {
-  overview: 'Обзор',
-  mrs: 'Запросы на слияние',
-  pipelines: 'Пайплайны',
-  branches: 'Ветки',
-  commits: 'Коммиты',
-  artifacts: 'Артефакты сборки',
-  library: 'Библиотека семейств',
-  standards: 'Стандарты',
+  overview: tx("Overview"),
+  mrs: tx("Merge requests"),
+  pipelines: tx("Pipelines"),
+  branches: tx("Branches"),
+  commits: tx("Commits"),
+  artifacts: tx("Build artifacts"),
+  library: tx("Family library"),
+  standards: tx("Standards"),
 };
 
 export async function renderRepoPage(
@@ -48,7 +49,7 @@ export async function renderRepoPage(
   section: RepoSection = 'overview',
   initialQuery?: URLSearchParams,
 ): Promise<void> {
-  root.innerHTML = `<div class="card">Загрузка объекта ${esc(slug)}…</div>`;
+  root.innerHTML = `<div class="card">${tx("Loading project")} ${esc(slug)}…</div>`;
 
   let detail: RepoDetailResponse;
   let mrs: MrListItem[];
@@ -60,19 +61,19 @@ export async function renderRepoPage(
       section === 'overview' || section === 'pipelines' ? api.listRepoPipelines(slug, section === 'overview' ? 5 : 50) : [],
     ]);
   } catch (err) {
-    root.innerHTML = `<div class="card">Ошибка: ${esc(String(err))}</div>`;
+    root.innerHTML = `<div class="card">${tx("Error")}: ${esc(String(err))}</div>`;
     return;
   }
 
   const encSlug = encodeURIComponent(slug);
   if (section === 'overview') {
     ctx.setBreadcrumbs([
-      { label: 'Объекты', href: '#/' },
+      { label: tx("Projects"), href: '#/' },
       { label: detail.repo.name },
     ]);
   } else {
     ctx.setBreadcrumbs([
-      { label: 'Объекты', href: '#/' },
+      { label: tx("Projects"), href: '#/' },
       { label: detail.repo.name, href: `#/repos/${encSlug}` },
       { label: SECTION_LABELS[section] },
     ]);
@@ -88,23 +89,23 @@ export async function renderRepoPage(
     modalEl.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal">
-          <h3 style="margin-top:0;">${draft ? 'Скопировать черновик в новую ветку' : 'Создать ветку'}</h3>
-          ${draft ? `<p>В новой ветке появится копия правок ревизии ${draft.dirty.liveRevision}. Закоммитьте её после проверки. Исходная ветка останется без изменений.</p>` : ''}
+          <h3 style="margin-top:0;">${draft ? tx("Copy draft to a new branch") : tx("Create branch")}</h3>
+          ${draft ? `<p>${tx("The new branch will include edits from revision")} ${draft.dirty.liveRevision}. ${tx("Review and commit them there. The source branch will stay unchanged.")}</p>` : ''}
           <div style="display:flex;flex-direction:column;gap:10px;">
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Имя ветки</div>
+              <div style="font-size:12px;color:var(--text-muted);">${tx("Branch name")}</div>
               <input class="input mono" id="br-name" placeholder="feat/level4-facade" />
             </label>
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Базовая ветка / ref</div>
+              <div style="font-size:12px;color:var(--text-muted);">${tx("Base branch / ref")}</div>
               <select class="select mono" id="br-from" ${draft ? 'disabled' : ''}>
                 ${detail.branches.map((b) => `<option value="${esc(b.name)}" ${b.name === (draft?.name ?? detail.repo.defaultBranch) ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}
               </select>
             </label>
           </div>
           <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
-            <button class="btn" id="m-cancel">Отмена</button>
-            <button class="btn btn-primary" id="m-ok">Создать</button>
+            <button class="btn" id="m-cancel">${tx("Cancel")}</button>
+            <button class="btn btn-primary" id="m-ok">${tx("Create")}</button>
           </div>
         </div>
       </div>
@@ -116,7 +117,7 @@ export async function renderRepoPage(
       try {
         await api.createBranch(slug, { name, fromRef, fromWorkspaceRevision: draft?.dirty.liveRevision });
         modalEl.innerHTML = '';
-        ctx.toast(`Ветка ${name} создана`);
+        ctx.toast(`${tx("Branch")} ${name} ${tx("created")}`);
         if (section === 'branches') await renderRepoPage(root, slug, ctx, 'branches');
         else ctx.navigate(`#/repos/${encSlug}/branches`);
       } catch (err) {
@@ -134,7 +135,7 @@ export async function renderRepoPage(
   const openMrModal = (defaultSource = '') => {
     const featureBranches = detail.branches.filter((b) => b.name !== detail.repo.defaultBranch);
     if (!featureBranches.length) {
-      ctx.toast('Для запроса на слияние сначала создайте рабочую ветку.');
+      ctx.toast(tx("Create a working branch before opening a merge request."));
       openBranchModal();
       return;
     }
@@ -144,10 +145,10 @@ export async function renderRepoPage(
     modalEl.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal">
-          <h3 style="margin-top:0;">Новый запрос на слияние</h3>
+          <h3 style="margin-top:0;">${tx("New merge request")}</h3>
           <div style="display:flex;flex-direction:column;gap:10px;">
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Исходная ветка</div>
+              <div style="font-size:12px;color:var(--text-muted);">${tx("Source branch")}</div>
               <select class="select mono" id="mr-src">
                 ${featureBranches
                   .map(
@@ -158,7 +159,7 @@ export async function renderRepoPage(
               </select>
             </label>
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Целевая ветка</div>
+              <div style="font-size:12px;color:var(--text-muted);">${tx("Target branch")}</div>
               <select class="select mono" id="mr-tgt">
                 ${detail.branches
                   .map(
@@ -169,18 +170,18 @@ export async function renderRepoPage(
               </select>
             </label>
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Заголовок MR</div>
-              <input class="input" id="mr-title" placeholder="Корректировка планировок" />
+              <div style="font-size:12px;color:var(--text-muted);">${tx("MR title")}</div>
+              <input class="input" id="mr-title" placeholder="${tx("Revise floor layouts")}" />
             </label>
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Описание</div>
+              <div style="font-size:12px;color:var(--text-muted);">${tx("Description")}</div>
               <textarea class="textarea" id="mr-desc"></textarea>
             </label>
           </div>
           <div id="pair-status" role="status"></div>
           <div class="actions-row" style="justify-content:flex-end;margin-top:16px;">
-            <button class="btn" id="m-cancel">Отмена</button>
-            <button class="btn btn-primary" id="m-ok">Создать MR</button>
+            <button class="btn" id="m-cancel">${tx("Cancel")}</button>
+            <button class="btn btn-primary" id="m-ok">${tx("Create MR")}</button>
           </div>
         </div>
       </div>
@@ -194,10 +195,10 @@ export async function renderRepoPage(
       const existing = mrs.find(m=>m.status==='open' && m.sourceBranch===source.value && m.targetBranch===target.value);
       submit.disabled = source.value === target.value || !!existing;
       status.innerHTML = existing
-        ? `<p>Для этих веток уже открыт <a class="item-title" href="#/repos/${encSlug}/mr/${existing.number}">MR !${existing.number} · ${esc(existing.title)}</a></p>`
-        : source.value === target.value ? '<p>Выберите две разные ветки.</p>'
+        ? `<p>${tx("A request already exists for these branches")} <a class="item-title" href="#/repos/${encSlug}/mr/${existing.number}">MR !${existing.number} · ${esc(existing.title)}</a></p>`
+        : source.value === target.value ? `<p>${tx("Select two different branches.")}</p>`
         : detail.branches.find(b => b.name === source.value)?.dirty.isDirty
-          ? '<p>В MR откроется предпросмотр черновика Studio. Перед слиянием понадобится коммит.</p>' : '';
+          ? `<p>${tx("The MR will preview the Studio draft. Commit it before merging.")}</p>` : '';
     };
     source.onchange = target.onchange = checkPair;
     checkPair();
@@ -208,7 +209,7 @@ export async function renderRepoPage(
       const description = (modalEl.querySelector<HTMLTextAreaElement>('#mr-desc')?.value ?? '').trim();
       try {
         submit.disabled = true;
-        submit.textContent = 'Создаём…';
+        submit.textContent = tx("Creating…");
         const created = await api.createMr(slug, {
           title: title || sourceBranch,
           description,
@@ -217,11 +218,11 @@ export async function renderRepoPage(
           author: 'architect',
         });
         modalEl.innerHTML = '';
-        ctx.toast(`MR !${created.mr.number} создан`);
+        ctx.toast(`MR !${created.mr.number} ${tx("created")}`);
         ctx.navigate(`#/repos/${encSlug}/mr/${created.mr.number}`);
       } catch (err) {
         submit.disabled = false;
-        submit.textContent = 'Создать MR';
+        submit.textContent = tx("Create MR");
         ctx.toast(String(err), true);
       }
     });
@@ -244,29 +245,29 @@ export async function renderRepoPage(
     mainEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Запросы на слияние</h1>
+          <h1 class="page-title">${tx("Merge requests")}</h1>
         </div>
         <div class="actions-row">
-          <button class="btn btn-primary" id="mr-btn-new">+ Создать MR</button>
+          <button class="btn btn-primary" id="mr-btn-new">+ ${tx("Create MR")}</button>
         </div>
       </div>
 
       <div class="filter-bar">
         <div class="actions-row" style="gap:6px;">
           <button class="filter-chip ${(statusFilter as string) === 'open' ? 'active' : ''}" data-mr-filter="open">
-            Открытые (${mrs.filter((m) => m.status === 'open').length})
+            ${tx("Open MRs")} (${mrs.filter((m) => m.status === 'open').length})
           </button>
           <button class="filter-chip ${(statusFilter as string) === 'merged' ? 'active' : ''}" data-mr-filter="merged">
-            Слитые (${mrs.filter((m) => m.status === 'merged').length})
+            ${tx("Merged")} (${mrs.filter((m) => m.status === 'merged').length})
           </button>
           <button class="filter-chip ${(statusFilter as string) === 'closed' ? 'active' : ''}" data-mr-filter="closed">
-            Закрытые (${mrs.filter((m) => m.status === 'closed').length})
+            ${tx("Closed")} (${mrs.filter((m) => m.status === 'closed').length})
           </button>
           <button class="filter-chip ${(statusFilter as string) === 'all' ? 'active' : ''}" data-mr-filter="all">
-            Все (${mrs.length})
+            ${tx("All")} (${mrs.length})
           </button>
         </div>
-        <input class="input" id="mr-search" aria-label="Поиск запросов" placeholder="Название, ветка или автор" style="max-width:300px;" />
+        <input class="input" id="mr-search" aria-label="${tx("Search requests")}" placeholder="${tx("Title, branch or author")}" style="max-width:300px;" />
       </div>
 
       <div id="mrs-list"></div>
@@ -288,7 +289,7 @@ export async function renderRepoPage(
       });
 
       if (filtered.length === 0) {
-        listEl.innerHTML = `<div class="card">Запросов не найдено.</div>`;
+        listEl.innerHTML = `<div class="card">${tx("No requests found.")}</div>`;
         return;
       }
 
@@ -329,19 +330,19 @@ export async function renderRepoPage(
     mainEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Пайплайны</h1>
-          ${detail.pipelineCount > pipelines.length ? `<p class="page-subtitle">Последние ${pipelines.length} из ${detail.pipelineCount} запусков</p>` : ''}
+          <h1 class="page-title">${tx("Pipelines")}</h1>
+          ${detail.pipelineCount > pipelines.length ? `<p class="page-subtitle">${tx("Recent")} ${pipelines.length} ${tx("of")} ${detail.pipelineCount} ${tx("runs")}</p>` : ''}
         </div>
       </div>
       <div class="filter-bar">
         <div class="actions-row" style="gap:6px;">
-          <button class="filter-chip active" data-p-status="all">Все (${pipelines.length})</button>
-          <button class="filter-chip" data-p-status="fail">С ошибками (${failCount})</button>
-          <button class="filter-chip" data-p-status="warn">Предупреждения (${warnCount})</button>
-          <button class="filter-chip" data-p-status="pass">Успешные (${passCount})</button>
+          <button class="filter-chip active" data-p-status="all">${tx("All")} (${pipelines.length})</button>
+          <button class="filter-chip" data-p-status="fail">${tx("Failed")} (${failCount})</button>
+          <button class="filter-chip" data-p-status="warn">${tx("Warnings")} (${warnCount})</button>
+          <button class="filter-chip" data-p-status="pass">${tx("Successful")} (${passCount})</button>
         </div>
-        <select class="select" aria-label="Запрос на слияние" id="p-mr-filter" style="max-width:300px;">
-          <option value="all">Все запросы</option>
+        <select class="select" aria-label="${tx("Merge request")}" id="p-mr-filter" style="max-width:300px;">
+          <option value="all">${tx("All merge requests")}</option>
           ${mrChoices.map(([num, label]) => `<option value="${num}">${esc(label)}</option>`).join('')}
         </select>
       </div>
@@ -360,14 +361,14 @@ export async function renderRepoPage(
       });
 
       if (filtered.length === 0) {
-        listEl.innerHTML = `<div class="card">Запусков пайплайнов по заданному фильтру пока нет.</div>`;
+        listEl.innerHTML = `<div class="card">${tx("No pipeline runs match these filters.")}</div>`;
         return;
       }
 
       const runId = initialQuery?.get('run');
       const selected = filtered.findIndex(r=>r.id===runId);
       if (runId && selected === -1 && statusFilter === 'all' && mrFilter === 'all') {
-        listEl.innerHTML = '<p class="meta">Запрошенного запуска нет среди последних проверок объекта. Проверьте историю соответствующего MR.</p>';
+        listEl.innerHTML = `<p class="meta">${tx("Run missing from recent checks. See the relevant merge request history.")}</p>`;
       }
       const firstProblem = filtered.findIndex(p=>p.overallStatus!=='pass');
       const expandIdx = selected >= 0 ? selected : runId ? -1 : firstProblem;
@@ -383,7 +384,7 @@ export async function renderRepoPage(
           onRerun: async (mrNum) => {
             try {
               await api.checkMr(slug, mrNum);
-              ctx.toast(`Пайплайн MR !${mrNum} перезапущен`);
+              ctx.toast(`${tx("Pipeline for MR !")}${mrNum} ${tx("restarted")}`);
               await renderRepoPage(root, slug, ctx, 'pipelines');
             } catch (err) {
               ctx.toast(String(err), true);
@@ -422,26 +423,26 @@ export async function renderRepoPage(
       // The server protects both sides of any open request from deletion.
       const linked = open.filter((mr) => mr.sourceBranch === branch.name || mr.targetBranch === branch.name);
       const actions = [
-        `<button class="btn btn-sm" data-sync-branch="${esc(branch.name)}" ${branch.dirty.isDirty ? 'disabled title="Сначала сохраните черновик"' : ''}>Подтянуть ${esc(detail.repo.defaultBranch)}</button>`,
+        `<button class="btn btn-sm" data-sync-branch="${esc(branch.name)}" ${branch.dirty.isDirty ? `disabled title="${tx("Commit the draft first")}"` : ''}>${tx("Sync")} ${esc(detail.repo.defaultBranch)}</button>`,
         ...linked.map((mr) =>
           `<a class="btn btn-sm" href="#/repos/${encSlug}/mr/${mr.number}" title="${esc(mr.title)}">MR !${mr.number}</a>`,
         ),
       ];
       if (!linked.some((mr) => mr.sourceBranch === branch.name && mr.targetBranch === detail.repo.defaultBranch)) {
-        actions.push(`<button class="btn btn-sm" data-mr-branch="${esc(branch.name)}">Создать MR</button>`);
+        actions.push(`<button class="btn btn-sm" data-mr-branch="${esc(branch.name)}">${tx("Create MR")}</button>`);
       }
       if (!linked.length && !branch.dirty.isDirty) {
-        actions.push(`<button class="btn btn-sm" style="color:var(--red)" data-delete-branch="${esc(branch.name)}">Удалить</button>`);
+        actions.push(`<button class="btn btn-sm" style="color:var(--red)" data-delete-branch="${esc(branch.name)}">${tx("Delete")}</button>`);
       }
       return actions.join('');
     };
     mainEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Ветки</h1>
+          <h1 class="page-title">${tx("Branches")}</h1>
         </div>
         <div class="actions-row">
-          <button class="btn btn-primary" id="br-btn-new">+ Ветка</button>
+          <button class="btn btn-primary" id="br-btn-new">+ ${tx("Branch")}</button>
         </div>
       </div>
 
@@ -449,11 +450,11 @@ export async function renderRepoPage(
         <table class="table">
           <thead>
             <tr>
-              <th>Ветка</th>
-              <th>Коммит</th>
-              <th>Документ Studio</th>
-              <th>Черновик</th>
-              <th>Действия</th>
+              <th>${tx("Branch")}</th>
+              <th>${tx("Commit")}</th>
+              <th>${tx("Studio document")}</th>
+              <th>${tx("Draft")}</th>
+              <th>${tx("Actions")}</th>
             </tr>
           </thead>
           <tbody>
@@ -464,33 +465,33 @@ export async function renderRepoPage(
                 <td>
                   <div style="display:flex;align-items:center;gap:6px;">
                     <span class="mono" style="font-weight:700;">${esc(b.name)}</span>
-                    ${b.protected ? `<span class="badge badge-info">Защищена</span>` : ''}
+                    ${b.protected ? `<span class="badge badge-info">${tx("Protected")}</span>` : ''}
                   </div>
                 </td>
                 <td class="mono">${esc(b.headCommit.slice(0, 8))}</td>
                 <td>
                   <div style="display:flex;align-items:center;gap:6px;">
                     <code class="mono" >${esc(b.workspaceDocId)}</code>
-                    <button class="btn btn-sm" data-copy-ws="${esc(b.workspaceDocId)}" title="Копировать docId для MCP">Копировать</button>
+                    <button class="btn btn-sm" data-copy-ws="${esc(b.workspaceDocId)}" title="${tx("Copy document ID for MCP")}">${tx("Copy")}</button>
                   </div>
                 </td>
                 <td>
                   ${
                     b.dirty.isDirty
                       ? `<span class="badge badge-warn">+${b.dirty.added} ~${b.dirty.modified} -${b.dirty.deleted} (rev ${b.dirty.liveRevision})</span>`
-                      : `<span class="badge badge-pass">Без правок · рев. ${b.dirty.liveRevision}</span>`
+                      : `<span class="badge badge-pass">${tx("Clean · rev.")} ${b.dirty.liveRevision}</span>`
                   }
                 </td>
                 <td>
                   <div class="actions-row" style="gap:6px;">
                     <a class="btn btn-sm" href="${studioUrl(b.studioDocId ?? b.workspaceDocId, { repo: slug, branch: b.name, readonly: b.protected })}" target="_blank" rel="noreferrer">
-                      В Studio ↗
+                      ${tx("Open Studio ↗")}
                     </a>
                     ${
                       b.dirty.isDirty
-                        ? `${b.protected ? '' : `<button class="btn btn-sm btn-emerald" data-commit-branch="${esc(b.name)}">Закоммитить</button>`}
-                           <button class="btn btn-sm" data-fork-draft="${esc(b.name)}">Скопировать в ветку</button>
-                           <button class="btn btn-sm" data-reset-branch="${esc(b.name)}">Сбросить</button>`
+                        ? `${b.protected ? '' : `<button class="btn btn-sm btn-emerald" data-commit-branch="${esc(b.name)}">${tx("Commit changes")}</button>`}
+                           <button class="btn btn-sm" data-fork-draft="${esc(b.name)}">${tx("Copy to branch")}</button>
+                           <button class="btn btn-sm" data-reset-branch="${esc(b.name)}">${tx("Reset")}</button>`
                         : ''
                     }
                     ${branchActions(b)}
@@ -517,7 +518,7 @@ export async function renderRepoPage(
       btn.addEventListener('click', async () => {
         const val = btn.dataset.copyWs ?? '';
         await navigator.clipboard.writeText(val);
-        ctx.toast(`Скопирован docId для MCP: ${val}`);
+        ctx.toast(`${tx("Copied MCP document ID")}: ${val}`);
       });
     });
 
@@ -525,10 +526,10 @@ export async function renderRepoPage(
       btn.addEventListener('click', async () => {
         const bname = btn.dataset.resetBranch ?? '';
         const branch = detail.branches.find((b) => b.name === bname);
-        if (!branch || !window.confirm(`Сбросить черновик «${bname}» до коммита ${branch.headCommit.slice(0, 8)}? Изменения в Studio будут заменены.`)) return;
+        if (!branch || !window.confirm(`${tx("Reset draft")} «${bname}» ${tx("to commit")} ${branch.headCommit.slice(0, 8)}? ${tx("This will replace the edits in Studio.")}`)) return;
         try {
           await api.resetBranch(slug, bname, branch.dirty.liveRevision);
-          ctx.toast(`Черновик ветки ${bname} сброшен к HEAD`);
+          ctx.toast(`${tx("Branch draft")} ${bname} ${tx("reset to HEAD")}`);
           await renderRepoPage(root, slug, ctx, 'branches');
         } catch (err) {
           ctx.toast(String(err), true);
@@ -549,9 +550,9 @@ export async function renderRepoPage(
         const bname = btn.dataset.syncBranch ?? '';
         try {
           const res = await api.syncBranch(slug, { branch: bname, target: detail.repo.defaultBranch, expectedRevision: detail.branches.find(b => b.name === bname)?.dirty.liveRevision });
-          if (res.status === 'upToDate') ctx.toast(`Ветка ${bname} уже актуальна`);
-          else if (res.status === 'synced') ctx.toast(`Изменения ${detail.repo.defaultBranch} подтянуты в ${bname}`);
-          else ctx.toast(`Конфликты при синхронизации (${res.conflicts.length})`, true);
+          if (res.status === 'upToDate') ctx.toast(`${tx("Branch")} ${bname} ${tx("already up to date")}`);
+          else if (res.status === 'synced') ctx.toast(`${tx("Changes")} ${detail.repo.defaultBranch} ${tx("merged into")} ${bname}`);
+          else ctx.toast(`${tx("Sync conflicts")} (${res.conflicts.length})`, true);
           await renderRepoPage(root, slug, ctx, 'branches');
         } catch (err) {
           ctx.toast(String(err), true);
@@ -562,10 +563,10 @@ export async function renderRepoPage(
     mainEl.querySelectorAll<HTMLButtonElement>('[data-delete-branch]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const bname = btn.dataset.deleteBranch ?? '';
-        if (!window.confirm(`Удалить ветку «${bname}» и её рабочую копию Studio?`)) return;
+        if (!window.confirm(`${tx("Delete branch")} «${bname}» ${tx("and its Studio workspace?")}`)) return;
         try {
           await api.deleteBranch(slug, bname);
-          ctx.toast(`Ветка ${bname} удалена`);
+          ctx.toast(`${tx("Branch")} ${bname} ${tx("deleted")}`);
           await renderRepoPage(root, slug, ctx, 'branches');
         } catch (err) {
           ctx.toast(String(err), true);
@@ -585,13 +586,13 @@ export async function renderRepoPage(
     mainEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">История коммитов</h1>
+          <h1 class="page-title">${tx("Commit history")}</h1>
         </div>
         <div class="actions-row">
-          <select class="select mono" aria-label="Ветка" id="commit-ref-filter" style="min-width:220px;">
-            <option value="">Все ветки (${detail.totalCommitCount} комм.)</option>
+          <select class="select mono" aria-label="${tx("Branch")}" id="commit-ref-filter" style="min-width:220px;">
+            <option value="">${tx("All branches")} (${detail.totalCommitCount} ${tx("commits)")}</option>
             ${detail.branches
-              .map((b) => `<option value="${esc(b.name)}">ветка: ${esc(b.name)}</option>`)
+              .map((b) => `<option value="${esc(b.name)}">${tx("branch")}: ${esc(b.name)}</option>`)
               .join('')}
           </select>
         </div>
@@ -603,7 +604,7 @@ export async function renderRepoPage(
     const drawCommits = () => {
       const wrap = mainEl.querySelector<HTMLElement>('#commits-table-card')!;
       if (commits.length === 0) {
-        wrap.innerHTML = `<div style="padding:16px;">Коммитов не найдено.</div>`;
+        wrap.innerHTML = `<div style="padding:16px;">${tx("No commits found.")}</div>`;
         return;
       }
 
@@ -611,12 +612,12 @@ export async function renderRepoPage(
         <table class="table">
           <thead>
             <tr>
-              <th>Коммит</th>
-              <th>Сообщение и интенты</th>
-              <th>Автор</th>
-              <th>Родители</th>
-              <th>Сущности</th>
-              <th>Действия / Экспорт</th>
+              <th>${tx("Commit")}</th>
+              <th>${tx("Message and intents")}</th>
+              <th>${tx("Author")}</th>
+              <th>${tx("Parents")}</th>
+              <th>${tx("Entities")}</th>
+              <th>${tx("Actions / Export")}</th>
             </tr>
           </thead>
           <tbody>
@@ -648,13 +649,13 @@ export async function renderRepoPage(
                     ${
                       c.parents.length > 0
                         ? `<button class="btn btn-sm ${isOpen ? 'btn-primary' : ''}" data-commit-diff="${esc(c.hash)}">
-                             ${isOpen ? 'Скрыть Diff' : 'Diff'}
+                             ${isOpen ? tx("Hide diff") : 'Diff'}
                            </button>`
                         : ''
                     }
                     <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${c.hash}/export.ifc">IFC</a>
                     <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${c.hash}/export.glb">GLB</a>
-                    <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${c.hash}/quantities" target="_blank">ТЭП</a>
+                    <a class="btn btn-sm" href="/factory/api/v1/repos/${encSlug}/commits/${c.hash}/quantities" target="_blank">${tx("Metrics")}</a>
                   </div>
                 </td>
               </tr>
@@ -664,18 +665,18 @@ export async function renderRepoPage(
                        <td colspan="6" style="background:var(--surface-muted);padding:12px 16px;">
                          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
                            <div class="actions-row" style="gap:6px;">
-                             <span class="badge badge-pass">+${diffData.diff.summary.added} добавлено</span>
-                             <span class="badge badge-warn">~${diffData.diff.summary.modified} изменено</span>
-                             <span class="badge badge-fail">-${diffData.diff.summary.deleted} удалено</span>
+                             <span class="badge badge-pass">+${diffData.diff.summary.added} ${tx("added")}</span>
+                             <span class="badge badge-warn">~${diffData.diff.summary.modified} ${tx("changed")}</span>
+                             <span class="badge badge-fail">-${diffData.diff.summary.deleted} ${tx("deleted")}</span>
                            </div>
                            <div class="mono" style="font-size:11.5px;color:var(--text-muted);">
-                             GFA: <span class="${deltaClass(diffData.tepDiff.grossFloorAreaM2.delta)}">${fmtDelta(diffData.tepDiff.grossFloorAreaM2.delta)} м²</span> ·
-                             Жилая: <span class="${deltaClass(diffData.tepDiff.residentialAreaM2.delta)}">${fmtDelta(diffData.tepDiff.residentialAreaM2.delta)} м²</span>
+                             GFA: <span class="${deltaClass(diffData.tepDiff.grossFloorAreaM2.delta)}">${fmtDelta(diffData.tepDiff.grossFloorAreaM2.delta)} ${tx("m²")}</span> ·
+                             ${tx("Residential")}: <span class="${deltaClass(diffData.tepDiff.residentialAreaM2.delta)}">${fmtDelta(diffData.tepDiff.residentialAreaM2.delta)} ${tx("m²")}</span>
                            </div>
                          </div>
                          <div style="display:flex;flex-wrap:wrap;gap:6px;">
                            ${diffData.diff.added.slice(0, 12).map((a) => `<span class="badge badge-pass">+ ${esc(a.name)}</span>`).join('')}
-                           ${diffData.diff.modified.slice(0, 12).map((m) => `<span class="badge badge-warn">~ ${esc(m.name)} (${m.fields.length} пол.)</span>`).join('')}
+                           ${diffData.diff.modified.slice(0, 12).map((m) => `<span class="badge badge-warn">~ ${esc(m.name)} (${m.fields.length} ${tx("fields)")}</span>`).join('')}
                            ${diffData.diff.deleted.slice(0, 12).map((d) => `<span class="badge badge-fail">- ${esc(d.name)}</span>`).join('')}
                          </div>
                        </td>
@@ -736,20 +737,20 @@ export async function renderRepoPage(
     try {
       artifacts = await api.listRepoArtifacts(slug, { gateRunId: gateRunFilter || undefined, limit: 500 });
     } catch (err) {
-      mainEl.innerHTML = `<div class="card">Ошибка загрузки артефактов: ${esc(String(err))}</div>`;
+      mainEl.innerHTML = `<div class="card">${tx("Could not load artifacts")}: ${esc(String(err))}</div>`;
       return;
     }
 
     mainEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Артефакты сборки</h1>
+          <h1 class="page-title">${tx("Build artifacts")}</h1>
           <p class="page-subtitle">
-            Скачайте ZIP со всеми файлами через фильтр «Комплекты». При упаковке браузер проверит SHA-256 каждого файла.
+            ${tx("Choose Packages to download all files as a ZIP. The browser verifies the SHA-256 hash of each file.")}
           </p>
         </div>
         <div class="actions-row" style="gap:8px;">
-          <select class="select mono" aria-label="Ветка для сборки" id="art-build-ref" style="min-width:min(100%,190px);">
+          <select class="select mono" aria-label="${tx("Build from branch")}" id="art-build-ref" style="min-width:min(100%,190px);">
             ${detail.branches
               .map(
                 (b) =>
@@ -757,28 +758,28 @@ export async function renderRepoPage(
               )
               .join('')}
           </select>
-          <button class="btn btn-primary" id="art-build-btn">Собрать комплект</button>
+          <button class="btn btn-primary" id="art-build-btn">${tx("Build package")}</button>
         </div>
       </div>
 
       <div class="filter-bar">
         <div class="actions-row" style="gap:6px;">
-          <button class="filter-chip active" data-art-kind="all">Все (${artifacts.length})</button>
-          <button class="filter-chip" data-art-kind="manifest">Комплекты (${artifacts.filter(a => a.kind === 'manifest').length})</button>
-          <button class="filter-chip" data-art-kind="scheduleCsv">Ведомости CSV (${artifacts.filter(a => a.kind === 'scheduleCsv').length})</button>
-          <button class="filter-chip" data-art-kind="roomsCsv">Экспликация CSV (${artifacts.filter(a => a.kind === 'roomsCsv').length})</button>
+          <button class="filter-chip active" data-art-kind="all">${tx("All")} (${artifacts.length})</button>
+          <button class="filter-chip" data-art-kind="manifest">${tx("Packages")} (${artifacts.filter(a => a.kind === 'manifest').length})</button>
+          <button class="filter-chip" data-art-kind="scheduleCsv">${tx("CSV schedules")} (${artifacts.filter(a => a.kind === 'scheduleCsv').length})</button>
+          <button class="filter-chip" data-art-kind="roomsCsv">${tx("Room schedule CSV")} (${artifacts.filter(a => a.kind === 'roomsCsv').length})</button>
           <button class="filter-chip" data-art-kind="model">BIMbo (${artifacts.filter(a => a.kind === 'model').length})</button>
-          ${artifacts.some(a => a.kind === 'asset') ? '<button class="filter-chip" data-art-kind="asset">Ресурсы</button>' : ''}
+          ${artifacts.some(a => a.kind === 'asset') ? `<button class="filter-chip" data-art-kind="asset">${tx("Assets")}</button>` : ''}
           <button class="filter-chip" data-art-kind="ifc43">IFC 4.3 (${artifacts.filter((a) => a.kind === 'ifc43').length})</button>
           <button class="filter-chip" data-art-kind="glb">GLB 3D (${artifacts.filter((a) => a.kind === 'glb').length})</button>
-          <button class="filter-chip" data-art-kind="quantities">ТЭП JSON (${artifacts.filter((a) => a.kind === 'quantities').length})</button>
+          <button class="filter-chip" data-art-kind="quantities">${tx("Metrics JSON")} (${artifacts.filter((a) => a.kind === 'quantities').length})</button>
           <button class="filter-chip" data-art-kind="storeySvg">2D SVG (${artifacts.filter((a) => a.kind === 'storeySvg').length})</button>
         </div>
         ${
           gateRunFilter
             ? `<div class="actions-row" style="gap:6px;" id="art-gate-pill">
-                 <span class="badge badge-info mono">Пайплайн: ${esc(gateRunFilter.slice(0, 14))}</span>
-                 <button class="btn btn-sm" id="art-clear-gate">Сбросить фильтр</button>
+                 <span class="badge badge-info mono">${tx("Pipeline")}: ${esc(gateRunFilter.slice(0, 14))}</span>
+                 <button class="btn btn-sm" id="art-clear-gate">${tx("Clear filter")}</button>
                </div>`
             : ''
         }
@@ -795,7 +796,7 @@ export async function renderRepoPage(
         return true;
       });
       if (filtered.length === 0) {
-        wrap.innerHTML = `<div style="padding:16px;color:var(--text-muted);">Подходящих артефактов сборки не найдено. Нажмите «Собрать артефакты» выше.</div>`;
+        wrap.innerHTML = `<div style="padding:16px;color:var(--text-muted);">${tx("No matching artifacts. Build a package first.")}</div>`;
         return;
       }
 
@@ -803,13 +804,13 @@ export async function renderRepoPage(
         <table class="table">
           <thead>
             <tr>
-              <th>Тип</th>
-              <th>Файл и описание</th>
-              <th>Источник / Коммит</th>
-              <th>Размер</th>
+              <th>${tx("Type")}</th>
+              <th>${tx("File and description")}</th>
+              <th>${tx("Source / Commit")}</th>
+              <th>${tx("Size")}</th>
               <th>SHA-256</th>
-              <th>Дата</th>
-              <th>Действия</th>
+              <th>${tx("Date")}</th>
+              <th>${tx("Actions")}</th>
             </tr>
           </thead>
           <tbody>
@@ -840,7 +841,7 @@ export async function renderRepoPage(
                   <div class="actions-row" style="gap:6px;">
                     ${packageButton(a)}
                     <a class="btn btn-sm" href="${api.artifactDownloadUrl(slug, a.id)}" download="${esc(a.filename)}">
-                      Скачать
+                      ${tx("Download")}
                     </a>
                     ${
                       a.kind === 'storeySvg' || a.kind === 'quantities'
@@ -862,7 +863,7 @@ export async function renderRepoPage(
         btn.addEventListener('click', async () => {
           const sha = btn.dataset.copySha ?? '';
           await navigator.clipboard.writeText(sha);
-          ctx.toast(`SHA-256 скопирован: ${sha}`);
+          ctx.toast(`SHA-256 ${tx("copied")}: ${sha}`);
         });
       });
     };
@@ -885,7 +886,7 @@ export async function renderRepoPage(
       const ref = mainEl.querySelector<HTMLSelectElement>('#art-build-ref')?.value;
       try {
         await api.buildRepoArtifacts(slug, { ref, actor: 'architect-ui' });
-        ctx.toast(`Собраны артефакты (IFC, GLB, ТЭП, SVG) для ${ref ?? 'main'}`);
+        ctx.toast(`${tx("Built IFC, GLB, metrics and SVG for")} ${ref ?? 'main'}`);
         if (gateRunFilter) window.location.hash = `#/repos/${encSlug}/artifacts`;
         else await renderRepoPage(root, slug, ctx, 'artifacts');
       } catch (err) {
@@ -904,98 +905,98 @@ export async function renderRepoPage(
   mainEl.innerHTML = `
     <div class="page-header">
       <div>
-        <h1 class="page-title">Стандарты проектирования</h1>
+        <h1 class="page-title">${tx("Design standards")}</h1>
         <p class="page-subtitle">
-          ${detail.automaticChecks ? 'Открытые запросы будут проверены заново.' : 'Настройки применятся при следующем запуске проверок в MR.'}
+          ${detail.automaticChecks ? tx("Open requests will be checked again.") : tx("Settings take effect the next time you run checks.")}
         </p>
       </div>
     </div>
     <div class="standards">
       <div class="standards-fields">
         <label>
-          <div style="font-size:12px;color:var(--text-muted);">Мин. высота этажа (м)</div>
+          <div style="font-size:12px;color:var(--text-muted);">${tx("Min floor height (m)")}</div>
           <input class="input" type="number" step="0.05" id="std-min-h" value="${s.minStoreyHeightM}" />
         </label>
         <label>
-          <div style="font-size:12px;color:var(--text-muted);">Макс. высота этажа (м)</div>
+          <div style="font-size:12px;color:var(--text-muted);">${tx("Max floor height (m)")}</div>
           <input class="input" type="number" step="0.05" id="std-max-h" value="${s.maxStoreyHeightM}" />
         </label>
         <label>
-          <div style="font-size:12px;color:var(--text-muted);">Мин. ширина коридора (м)</div>
+          <div style="font-size:12px;color:var(--text-muted);">${tx("Min corridor width (m)")}</div>
           <input class="input" type="number" step="0.05" id="std-corr-w" value="${s.minCorridorWidthM}" />
         </label>
         <label>
-          <div style="font-size:12px;color:var(--text-muted);">Макс. допустимых новых коллизий</div>
+          <div style="font-size:12px;color:var(--text-muted);">${tx("Max new clashes")}</div>
           <input class="input" type="number" step="1" id="std-max-clashes" value="${s.maxNewClashes}" />
         </label>
         <label>
-          <div style="font-size:12px;color:var(--text-muted);">Мин. площадь гостиной (living, м²)</div>
+          <div style="font-size:12px;color:var(--text-muted);">${tx("Min living room area (m²)")}</div>
           <input class="input" type="number" step="0.5" id="std-area-living" value="${s.minAreaByFunction['living'] ?? 14}" />
         </label>
         <label>
-          <div style="font-size:12px;color:var(--text-muted);">Мин. площадь спальни (bedroom, м²)</div>
+          <div style="font-size:12px;color:var(--text-muted);">${tx("Min bedroom area (m²)")}</div>
           <input class="input" type="number" step="0.5" id="std-area-bedroom" value="${s.minAreaByFunction['bedroom'] ?? 9}" />
         </label>
         <label>
-          <div style="font-size:12px;color:var(--text-muted);">Мин. площадь кухни (kitchen, м²)</div>
+          <div style="font-size:12px;color:var(--text-muted);">${tx("Min kitchen area (m²)")}</div>
           <input class="input" type="number" step="0.5" id="std-area-kitchen" value="${s.minAreaByFunction['kitchen'] ?? 6}" />
         </label>
         <label>
-          <div style="font-size:12px;color:var(--text-muted);">Мин. площадь санузла (bathroom, м²)</div>
+          <div style="font-size:12px;color:var(--text-muted);">${tx("Min bathroom area (m²)")}</div>
           <input class="input" type="number" step="0.5" id="std-area-bathroom" value="${s.minAreaByFunction['bathroom'] ?? 3}" />
         </label>
       </div>
       <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:14px;">
         <label style="display:flex;align-items:center;gap:6px;">
           <input type="checkbox" id="std-mep" ${s.requireMepConnected ? 'checked' : ''} />
-          <span>Требовать связность сетей MEP</span>
+          <span>${tx("Require connected MEP systems")}</span>
         </label>
         <label style="display:flex;align-items:center;gap:6px;">
           <input type="checkbox" id="std-soft" ${s.includeSoftDiagnostics ? 'checked' : ''} />
-          <span>Включать BIMbo check_model</span>
+          <span>${tx("Include BIMbo checks")}</span>
         </label>
         <label style="display:flex;align-items:center;gap:6px;">
           <input type="checkbox" id="std-soft-block" ${s.blockOnSoftDiagnostics ? 'checked' : ''} />
-          <span>Блокировать слияние при автоматических проверках</span>
+          <span>${tx("Block merge on failed automatic checks")}</span>
         </label>
         <label style="display:flex;align-items:center;gap:6px;">
           <input type="checkbox" id="std-norms-enabled" ${s.norms?.enabled !== false ? 'checked' : ''} />
-          <span>Проверять инженерные нормы (инсоляция · КЕО · пожарка · паркинг)</span>
+          <span>${tx("Check sunlight, daylight, fire safety and parking")}</span>
         </label>
         <label style="display:flex;align-items:center;gap:6px;">
           <input type="checkbox" id="std-norms-block" ${s.norms?.blockOnRegressions ? 'checked' : ''} />
-          <span>Блокировать новые и ухудшившиеся нарушения норм</span>
+          <span>${tx("Block new and worsened violations")}</span>
         </label>
-        <label><input type="checkbox" id="std-baseline" ${s.norms?.blockOnBaseline ? 'checked' : ''} /> Блокировать и фоновые нарушения</label>
+        <label><input type="checkbox" id="std-baseline" ${s.norms?.blockOnBaseline ? 'checked' : ''} /> ${tx("Also block existing violations")}</label>
       </div>
       <details style="margin-top:14px">
-        <summary>Параметры расчёта норм</summary>
-        <p class="meta">Пустые поля берут координаты и север из модели. Если участок не задан, инсоляция считается предварительно по координатам Москвы.</p>
+        <summary>${tx("Calculation settings")}</summary>
+        <p class="meta">${tx("Blank fields use coordinates and north from the model. Without a site location, the preliminary sunlight calculation uses Moscow coordinates.")}</p>
         <div class="standards-fields">
-          <label>Широта, °<input class="input" type="number" step="any" min="-90" max="90" id="std-lat" value="${solar?.latitudeDeg ?? ''}" /></label>
-          <label>Долгота, °<input class="input" type="number" step="any" min="-180" max="180" id="std-lon" value="${solar?.longitudeDeg ?? ''}" /></label>
-          <label>Север от +Y против часовой стрелки, °<input class="input" type="number" step="any" id="std-north" value="${north == null ? '' : north * 180 / Math.PI}" /></label>
-          <label>Мин. ширина двери на пути эвакуации, м<input class="input" type="number" min="0.001" step="any" id="std-door" required value="${s.norms?.config?.fire?.minEgressDoorWidthM ?? 0.9}" /></label>
+          <label>${tx("Latitude, °")}<input class="input" type="number" step="any" min="-90" max="90" id="std-lat" value="${solar?.latitudeDeg ?? ''}" /></label>
+          <label>${tx("Longitude, °")}<input class="input" type="number" step="any" min="-180" max="180" id="std-lon" value="${solar?.longitudeDeg ?? ''}" /></label>
+          <label>${tx("North counterclockwise from +Y, °")}<input class="input" type="number" step="any" id="std-north" value="${north == null ? '' : north * 180 / Math.PI}" /></label>
+          <label>${tx("Min exit door width, m")}<input class="input" type="number" min="0.001" step="any" id="std-door" required value="${s.norms?.config?.fire?.minEgressDoorWidthM ?? 0.9}" /></label>
         </div>
       </details>
       <div class="actions-row" style="margin-top:16px;">
-        <button class="btn btn-primary" id="btn-save-standards">Сохранить</button>
+        <button class="btn btn-primary" id="btn-save-standards">${tx("Save")}</button>
       </div>
       ${
         (s.waivers?.length ?? 0) > 0
           ? `<div style="margin-top:24px;">
-               <h3 style="font-size:14.5px;margin-bottom:8px;">Активные исключения (Waivers)</h3>
+               <h3 style="font-size:14.5px;margin-bottom:8px;">${tx("Active waivers")}</h3>
                <div class="table-wrap">
                  <table class="table">
-                   <thead><tr><th>Правило</th><th>Сущность</th><th>Причина</th><th>Согласовал</th><th></th></tr></thead>
+                   <thead><tr><th>${tx("Rule")}</th><th>${tx("Entity")}</th><th>${tx("Reason")}</th><th>${tx("Approved by")}</th><th></th></tr></thead>
                    <tbody>
                      ${s.waivers!.map((w) => `
                        <tr>
                          <td class="mono">${esc(w.ruleCode)}</td>
-                         <td class="mono">${w.entityId ? esc(w.entityId) : 'Все'}</td>
+                         <td class="mono">${w.entityId ? esc(w.entityId) : tx("All")}</td>
                          <td>${esc(w.reason)}</td>
                          <td>${esc(w.approvedBy)}</td>
-                         <td><button class="btn btn-sm" data-del-waiver="${esc(w.id)}">Удалить</button></td>
+                         <td><button class="btn btn-sm" data-del-waiver="${esc(w.id)}">${tx("Delete")}</button></td>
                        </tr>
                      `).join('')}
                    </tbody>
@@ -1012,7 +1013,7 @@ export async function renderRepoPage(
       const wid = btn.dataset.delWaiver ?? '';
       try {
         await api.deleteWaiver(slug, wid);
-        ctx.toast('Исключение удалено');
+        ctx.toast(tx("Waiver removed"));
         await renderRepoPage(root, slug, ctx, 'standards');
       } catch (err) {
         ctx.toast(String(err), true);
@@ -1061,7 +1062,7 @@ export async function renderRepoPage(
     };
     try {
       await api.putStandards(slug, next);
-      ctx.toast('Стандарты сохранены');
+      ctx.toast(tx("Standards saved"));
       await renderRepoPage(root, slug, ctx, 'standards');
     } catch (err) {
       ctx.toast(String(err), true);

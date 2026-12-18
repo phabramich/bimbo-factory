@@ -39,6 +39,9 @@ enum Command {
         studio_dir: Option<PathBuf>,
         #[arg(long)]
         seed_demo: bool,
+        /// Open the Swiss Dwellings water supply and drainage review.
+        #[arg(long, conflicts_with = "seed_demo")]
+        seed_plumbing: bool,
         /// Run engineering checks automatically and enforce blocking gates at merge.
         #[arg(long)]
         automatic_checks: bool,
@@ -241,6 +244,7 @@ fn main() -> ExitCode {
             web_dir,
             studio_dir,
             seed_demo,
+            seed_plumbing,
             automatic_checks,
         } => {
             let resolved_web = discover_dir(web_dir, &["web/dist", "./dist"]);
@@ -261,8 +265,13 @@ fn main() -> ExitCode {
                 }
             };
 
-            if seed_demo {
-                match seed_demo_repo(&state, false) {
+            if seed_demo || seed_plumbing {
+                let demo = if seed_plumbing {
+                    factory_server::seed_plumbing_demo(&state)
+                } else {
+                    seed_demo_repo(&state, false)
+                };
+                match demo {
                     Ok(res) => info!("{}", res.message),
                     Err(err) => {
                         eprintln!("failed to seed demo repo: {}", err.body.message);

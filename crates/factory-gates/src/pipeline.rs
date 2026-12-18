@@ -61,7 +61,7 @@ pub fn run_mr_pipeline(
             name: "BIMbo Schema Compiler".to_owned(),
             status: GateStatus::Pass,
             blocking: true,
-            summary: format!("Схема валидна ({} сущностей)", head.entities.len()),
+            summary: format!("Schema valid ({} elements)", head.entities.len()),
             details: json!({ "errorCount": 0, "errors": [] }),
         },
         Err(errors) => {
@@ -92,7 +92,7 @@ pub fn run_mr_pipeline(
                     ),
                     source: ReviewSource::CiStandard,
                     severity: ReviewSeverity::Blocker,
-                    title: format!("Ошибка схемы: {:?}", err.code),
+                    title: format!("Schema error · {:?}", err.code),
                     rule_code: Some(format!("SCHEMA_{:?}", err.code)),
                     anchor: ReviewAnchor {
                         entity_ids: ids,
@@ -111,7 +111,7 @@ pub fn run_mr_pipeline(
                 name: "BIMbo Schema Compiler".to_owned(),
                 status: GateStatus::Fail,
                 blocking: true,
-                summary: format!("Ошибки валидации модели: {}", errors.len()),
+                summary: format!("Model validation errors ({})", errors.len()),
                 details: json!({
                     "errorCount": errors.len(),
                     "errors": errors,
@@ -135,13 +135,13 @@ pub fn run_mr_pipeline(
         blocking: true,
         summary: if new_clash_count == 0 && worsened_clash_count == 0 {
             format!(
-                "Новых коллизий: 0 (исправлено: {}, фоновых: {})",
+                "No new clashes ({} resolved, {} existing)",
                 delta_clashes.resolved_clashes.len(),
                 delta_clashes.existing_clashes.len()
             )
         } else {
             format!(
-                "Новых: {new_clash_count}, ухудшившихся: {worsened_clash_count} (допустимо ≤ {})",
+                "New clashes {new_clash_count}, worsened {worsened_clash_count} (limit {})",
                 standards.max_new_clashes
             )
         },
@@ -173,7 +173,7 @@ pub fn run_mr_pipeline(
             bot_key: format!("ciClash:{:?}:{}:{}", clash.kind, pair[0], pair[1]),
             source: ReviewSource::CiClash,
             severity: ReviewSeverity::Blocker,
-            title: format!("3D коллизия: «{a_name}» × «{b_name}»"),
+            title: format!("3D clash between {a_name} and {b_name}"),
             rule_code: Some(format!("CLASH_{:?}", clash.kind)),
             anchor: ReviewAnchor {
                 entity_ids: vec![clash.entity_a.clone(), clash.entity_b.clone()],
@@ -181,7 +181,7 @@ pub fn run_mr_pipeline(
                 storey_id,
             },
             body: format!(
-                "Пересечение {:?} в точке [{:.2}, {:.2}, {:.2}] м (глубина проникновения {:.3} м).",
+                "Intersection {:?} at [{:.2}, {:.2}, {:.2}] m with {:.3} m penetration.",
                 clash.kind, clash.point[0], clash.point[1], clash.point[2], clash.penetration_m
             ),
             author: "clash-ci-bot".to_owned(),
@@ -203,13 +203,13 @@ pub fn run_mr_pipeline(
     };
     let standards_gate = GateResult {
         id: "standards".to_owned(),
-        name: "Корпоративные стандарты".to_owned(),
+        name: "Project standards".to_owned(),
         status: std_status,
         blocking: true,
         summary: if blocking_std_count == 0 && warn_std_count == 0 {
-            "Все нормы компании соблюдены".to_owned()
+            "All project standards met".to_owned()
         } else {
-            format!("Блокеров: {blocking_std_count}, предупреждений: {warn_std_count}")
+            format!("Blockers {blocking_std_count}, warnings {warn_std_count}")
         },
         details: json!({
             "blockingCount": blocking_std_count,
@@ -258,7 +258,7 @@ pub fn run_mr_pipeline(
     };
     let ai_gate = GateResult {
         id: "ai_review".to_owned(),
-        name: "AI-ревью и ТЭП".to_owned(),
+        name: "Design review and metrics".to_owned(),
         status: ai_status,
         blocking: false,
         summary: ai_review.summary.clone(),

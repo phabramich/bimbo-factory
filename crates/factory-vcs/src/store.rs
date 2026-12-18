@@ -700,7 +700,7 @@ impl VcsStore {
             || !(0.0..90.0).contains(&solar.grazing_angle_deg)
         {
             return Err(VcsError::InvalidArgument(
-                "Недопустимые параметры расчёта норм или коллизий".into(),
+                "Invalid building code or clash detection settings.".into(),
             ));
         }
         for (func, min_area) in &config.min_area_by_function {
@@ -764,7 +764,9 @@ impl VcsStore {
                 || mr.target_branch != branch.name
                 || mr.base_commit != branch.head_commit
             {
-                return Err(VcsError::MergeBlocked("Изменилась целевая ветка".into()));
+                return Err(VcsError::MergeBlocked(
+                    "The target branch has changed.".into(),
+                ));
             }
             parents.push(mr.head_commit.clone());
         } else if branch.protected {
@@ -802,7 +804,7 @@ impl VcsStore {
             model,
             author,
             ActorType::Human,
-            &format!("chore(sync): подтянуть {} в {}", target.name, branch.name),
+            &format!("chore(sync): merge {} into {}", target.name, branch.name),
             Some("ThreeWayMerge"),
             Some((branch, None)),
             &[],
@@ -827,7 +829,7 @@ impl VcsStore {
             author,
             ActorType::Human,
             &format!(
-                "feat(openings): устройство {} отверстий по заданиям MR !{number}",
+                "feat(openings): cut {} approved openings for MR !{number}",
                 pairs.len()
             ),
             Some("CreateOpening(Void)"),
@@ -892,7 +894,7 @@ impl VcsStore {
             )?;
             if updated != 1 {
                 return Err(VcsError::MergeBlocked(
-                    "Ветка уже изменилась, обновите страницу".into(),
+                    "The branch has changed. Refresh the page.".into(),
                 ));
             }
             if let Some(mr) = merge {
@@ -905,7 +907,7 @@ impl VcsStore {
                 )?;
                 if updated != 1 {
                     return Err(VcsError::MergeBlocked(
-                        "Проверенная версия MR устарела".into(),
+                        "The reviewed version of the merge request is out of date.".into(),
                     ));
                 }
             }
@@ -1204,13 +1206,13 @@ impl VcsStore {
         let branch = self.get_branch(repo_id, branch_name)?;
         if branch.protected {
             return Err(VcsError::ProtectedBranch(format!(
-                "нельзя удалить защищённую ветку '{branch_name}'"
+                "Cannot delete protected branch '{branch_name}'."
             )));
         }
         let open_mrs = self.list_open_mrs_for_branch(repo_id, branch_name)?;
         if !open_mrs.is_empty() {
             return Err(VcsError::InvalidArgument(format!(
-                "нельзя удалить ветку '{branch_name}': есть открытые Merge Request ({})",
+                "Cannot delete branch '{branch_name}' with open merge requests ({}).",
                 open_mrs.len()
             )));
         }
@@ -1305,7 +1307,7 @@ impl VcsStore {
             .optional()?;
         if let Some(existing_num) = dup_num {
             return Err(VcsError::AlreadyExists(format!(
-                "открытый MR !{existing_num} для '{} -> {}' уже существует",
+                "MR !{existing_num} for '{} -> {}' is already open.",
                 source.name, target.name
             )));
         }
@@ -1473,7 +1475,7 @@ impl VcsStore {
             current.ok_or_else(|| VcsError::NotFound(format!("MR '{mr_id}' not found")))?;
         if cur_raw == MergeRequestStatus::Merged.as_str() {
             return Err(VcsError::InvalidArgument(
-                "нельзя изменить статус уже слитого MR".to_owned(),
+                "Cannot change the status of a merged request.".to_owned(),
             ));
         }
         if status == MergeRequestStatus::Open {
@@ -1489,7 +1491,7 @@ impl VcsStore {
                 })
             {
                 return Err(VcsError::AlreadyExists(format!(
-                    "Уже есть открытый MR из {source} в {target}"
+                    "A merge request from {source} to {target} is already open."
                 )));
             }
             self.sync_mr_refs(repo_id, mr_id, &tgt.head_commit, &src.head_commit)?;
@@ -1976,7 +1978,7 @@ impl VcsStore {
         let current = self.get_family(&record.id)?;
         if current.version != expected {
             return Err(VcsError::AlreadyExists(format!(
-                "Версия изменилась на {}. Обновите библиотеку.",
+                "The version changed to {}. Refresh the library.",
                 current.version
             )));
         }
@@ -1986,7 +1988,7 @@ impl VcsStore {
             || current.category != record.category
         {
             return Err(VcsError::InvalidArgument(
-                "Несовместимый выпуск. Создайте отдельное семейство.".into(),
+                "Incompatible release. Create a separate family.".into(),
             ));
         }
         if record.version == current.version
@@ -1997,7 +1999,7 @@ impl VcsStore {
             )?
         {
             return Err(VcsError::AlreadyExists(format!(
-                "Версия {} уже опубликована",
+                "Version {} has already been published.",
                 record.version
             )));
         }
@@ -2031,7 +2033,7 @@ impl VcsStore {
                 |row| row.get(0),
             )
             .optional()?
-            .ok_or_else(|| VcsError::NotFound(format!("Не найдено семейство {id}@{v}")))?;
+            .ok_or_else(|| VcsError::NotFound(format!("Family {id}@{v} not found")))?;
         Ok(serde_json::from_str(&raw)?)
     }
 
@@ -2064,7 +2066,9 @@ impl VcsStore {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
         {
-            return Err(VcsError::InvalidArgument("Версия должна содержать от 1 до 48 знаков. Допустимы латинские буквы, цифры и .-_+".into()));
+            return Err(VcsError::InvalidArgument(
+                "Use 1–48 letters (A–Z, a–z), digits or .-_+ for the version.".into(),
+            ));
         }
         let clean_name = record.name.trim();
         if clean_name.is_empty() || clean_name.chars().count() > 256 {
@@ -2128,7 +2132,7 @@ impl VcsStore {
         )?;
         if changed == 0 {
             return Err(VcsError::AlreadyExists(format!(
-                "Семейство «{clean_slug}» уже существует. Выберите другой slug."
+                "Family '{clean_slug}' already exists. Choose another slug."
             )));
         }
         self.get_family(&record.id)
@@ -2471,7 +2475,7 @@ impl VcsStore {
                 comment_id,
                 thread_id,
                 normalize_author(actor),
-                format!("Предложенный фикс применён и закоммичен в ветку (`{short}`)."),
+                format!("Applied the suggested fix and committed it to the branch (`{short}`)."),
                 ts
             ],
         )?;
@@ -2778,7 +2782,7 @@ impl VcsStore {
             )? != 1
             {
                 return Err(VcsError::MergeBlocked(
-                    "Согласование отверстия изменилось".into(),
+                    "The opening approval has changed.".into(),
                 ));
             }
         }

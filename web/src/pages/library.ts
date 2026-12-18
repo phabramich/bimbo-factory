@@ -1,3 +1,4 @@
+import { tx } from '../i18n';
 import {
   api,
   studioUrl,
@@ -110,8 +111,8 @@ function renderFamilyBlueprintSvg(evaluated: EvaluatedFamily): string {
   return `
     <svg class="family-preview-svg" viewBox="0 0 520 188" xmlns="http://www.w3.org/2000/svg">
       <rect x="0" y="0" width="520" height="188" rx="8" fill="#f8fafc" />
-      <text x="${pad}" y="17" font-size="11" font-weight="700" fill="#475569">ПЛАН X–Y (${w.toFixed(2)} × ${d.toFixed(2)} м)</text>
-      <text x="276" y="17" font-size="11" font-weight="700" fill="#475569">ФАСАД X–Z (H = ${h.toFixed(2)} м)</text>
+      <text x="${pad}" y="17" font-size="11" font-weight="700" fill="#475569">${tx("PLAN X–Y")} (${w.toFixed(2)} × ${d.toFixed(2)} ${tx("m)")}</text>
+      <text x="276" y="17" font-size="11" font-weight="700" fill="#475569">${tx("ELEVATION X–Z (H")} = ${h.toFixed(2)} ${tx("m)")}</text>
       <line x1="260" y1="10" x2="260" y2="178" stroke="#e2e8f0" stroke-width="1" />
       <line x1="276" y1="${yFrontBottom}" x2="${276 + panelW}" y2="${yFrontBottom}" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3 3" />
       ${planShapes.join('')}
@@ -129,7 +130,7 @@ export async function renderLibraryPage(
   let activeTab: LibraryTab = opts?.initialTab ?? 'families';
   let kindFilter: 'all' | 'parametric' | 'static' = 'all';
 
-  root.innerHTML = `<div class="card">Загрузка библиотеки семейств и хранилища ассетов…</div>`;
+  root.innerHTML = `<div class="card">${tx("Loading family library and assets…")}</div>`;
 
   let repoDetail: RepoDetailResponse | null = null;
   let repos: RepoSummary[] = [];
@@ -148,7 +149,7 @@ export async function renderLibraryPage(
     assets = assetsRes;
     repoDetail = repoDetailRes;
   } catch (err) {
-    root.innerHTML = `<div class="card">Ошибка загрузки библиотеки: ${esc(String(err))}</div>`;
+    root.innerHTML = `<div class="card">${tx("Could not load library")}: ${esc(String(err))}</div>`;
     return;
   }
 
@@ -178,9 +179,9 @@ export async function renderLibraryPage(
   if (repoDetail) {
     const encSlug = encodeURIComponent(repoDetail.repo.slug);
     ctx.setBreadcrumbs([
-      { label: 'Объекты', href: '#/' },
+      { label: tx("Projects"), href: '#/' },
       { label: repoDetail.repo.name, href: `#/repos/${encSlug}` },
-      { label: 'Библиотека' },
+      { label: tx("Library") },
     ]);
     const shell = renderRepoShell(root, {
       detail: repoDetail,
@@ -191,8 +192,8 @@ export async function renderLibraryPage(
     modalEl = shell.modalEl;
   } else {
     ctx.setBreadcrumbs([
-      { label: 'Объекты', href: '#/' },
-      { label: 'Библиотека' },
+      { label: tx("Projects"), href: '#/' },
+      { label: tx("Library") },
     ]);
     root.innerHTML = `<div id="lib-host"></div><div id="lib-modal"></div>`;
     hostEl = root.querySelector<HTMLElement>('#lib-host')!;
@@ -204,14 +205,14 @@ export async function renderLibraryPage(
     modalEl.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal" style="max-width:680px;">
-          <h3 style="margin-top:0;">Intent JSON для MCP / агентов — ${esc(fam.name)}</h3>
+          <h3 style="margin-top:0;">Intent JSON ${tx("for MCP / agents")} — ${esc(fam.name)}</h3>
           <p style="font-size:12.5px;color:var(--text-muted);">
-            Передайте этот пакет в <code>/factory/api/v1/repos/{slug}/branches/intent</code> или в <code>commit_intent</code> BIMbo MCP:
+            ${tx("Pass this payload to")} <code>/factory/api/v1/repos/{slug}/branches/intent</code> ${tx("or to")} <code>commit_intent</code> BIMbo MCP:
           </p>
           <pre class="mono" style="background:var(--surface-muted);border:1px solid var(--border);border-radius:8px;padding:10px;max-height:360px;overflow:auto;font-size:11.5px;">${esc(jsonText)}</pre>
           <div class="actions-row" style="justify-content:flex-end;margin-top:14px;">
-            <button class="btn" id="im-close">Закрыть</button>
-            <button class="btn btn-primary" id="im-copy">Копировать JSON</button>
+            <button class="btn" id="im-close">${tx("Close")}</button>
+            <button class="btn btn-primary" id="im-copy">${tx("Copy JSON")}</button>
           </div>
         </div>
       </div>
@@ -219,7 +220,7 @@ export async function renderLibraryPage(
     modalEl.querySelector('#im-close')?.addEventListener('click', () => (modalEl.innerHTML = ''));
     modalEl.querySelector('#im-copy')?.addEventListener('click', async () => {
       await navigator.clipboard.writeText(jsonText);
-      ctx.toast('Intent Batch JSON скопирован в буфер обмена');
+      ctx.toast(`Intent Batch JSON ${tx("copied to clipboard")}`);
     });
   };
 
@@ -235,22 +236,22 @@ export async function renderLibraryPage(
     modalEl.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal">
-          <h3 style="margin-top:0;">Создать семейство из ассета</h3>
+          <h3 style="margin-top:0;">${tx("Create family from asset")}</h3>
           <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-bottom:10px;">
             ${esc(asset.name)} (${esc(asset.sha256.slice(0, 12))}…)
           </div>
           <div style="display:flex;flex-direction:column;gap:10px;">
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Slug семейства (латиница)</div>
+              <div style="font-size:12px;color:var(--text-muted);">Slug ${tx("family (Latin characters)")}</div>
               <input class="input mono" id="cf-slug" value="${esc(baseSlug)}" />
             </label>
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Название</div>
+              <div style="font-size:12px;color:var(--text-muted);">${tx("Name")}</div>
               <input class="input" id="cf-name" value="${esc(asset.name.replace(/\.[^.]+$/, ''))}" />
             </label>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
               <label>
-                <div style="font-size:12px;color:var(--text-muted);">Категория</div>
+                <div style="font-size:12px;color:var(--text-muted);">${tx("Category")}</div>
                 <select class="select" id="cf-cat">
                   <option value="hvacEquipment">HvacEquipment</option>
                   <option value="furniture">Furniture</option>
@@ -260,26 +261,26 @@ export async function renderLibraryPage(
                 </select>
               </label>
               <label>
-                <div style="font-size:12px;color:var(--text-muted);">IFC класс</div>
+                <div style="font-size:12px;color:var(--text-muted);">IFC ${tx("class")}</div>
                 <input class="input mono" id="cf-ifc" value="IFCBUILDINGELEMENTPROXY" />
               </label>
             </div>
-            <div id="cf-measure" role="status" style="font-size:13px">Измеряем геометрию GLB…</div>
+            <div id="cf-measure" role="status" style="font-size:13px">${tx("Measuring GLB geometry…")}</div>
             <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">
-              ${['Ширина X', 'Глубина Y', 'Высота Z', 'Мин. X', 'Мин. Y', 'Мин. Z'].map((label, i) => `
-                <label style="min-width:0;font-size:12px;color:var(--text-muted)">${label} (м)
+              ${[tx("Width X"), tx("Depth Y"), tx("Height Z"), tx("Min X"), tx("Min Y"), tx("Min Z")].map((label, i) => `
+                <label style="min-width:0;font-size:12px;color:var(--text-muted)">${label} (${tx("m)")}
                   <input class="input" type="number" step="any" style="width:100%" data-dimension="${i}" disabled />
                 </label>`).join('')}
             </div>
-            <small>Минимальные координаты отсчитываются от точки вставки. Правка габаритов не масштабирует геометрию.</small>
+            <small>${tx("Minimum coordinates are relative to the insertion point. Editing bounds does not scale the geometry.")}</small>
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Описание</div>
-              <textarea class="textarea" id="cf-desc">${esc(asset.description || 'Корпоративное 3D-семейство на основе GLB ассета')}</textarea>
+              <div style="font-size:12px;color:var(--text-muted);">${tx("Description")}</div>
+              <textarea class="textarea" id="cf-desc">${esc(asset.description || tx("Shared 3D family from a GLB asset"))}</textarea>
             </label>
           </div>
           <div class="actions-row" style="justify-content:flex-end;margin-top:14px;">
-            <button class="btn" id="cf-cancel">Отмена</button>
-            <button class="btn btn-primary" id="cf-ok" disabled>Сохранить в библиотеку</button>
+            <button class="btn" id="cf-cancel">${tx("Cancel")}</button>
+            <button class="btn btn-primary" id="cf-ok" disabled>${tx("Save to library")}</button>
           </div>
         </div>
       </div>
@@ -297,9 +298,9 @@ export async function renderLibraryPage(
       if (!save.isConnected) return;
       const dimensions = [...max.map((v, i) => v - min[i]), ...min];
       fields.forEach((field, i) => field.value = String(Number(dimensions[i].toFixed(6))));
-      status.textContent = 'Габариты измерены по GLB в осях модели. Проверьте точку вставки.';
+      status.textContent = tx("Measured in model coordinates. Check the insertion point.");
     }).catch(() => {
-      status.textContent = 'Не удалось прочитать геометрию. Проверьте GLB или задайте габариты вручную.';
+      status.textContent = tx("Could not read the geometry. Check the GLB or enter the bounds manually.");
     }).finally(() => {
       fields.forEach(field => field.disabled = false);
       save.disabled = false;
@@ -311,7 +312,7 @@ export async function renderLibraryPage(
       const ifcClassHint = (modalEl.querySelector<HTMLInputElement>('#cf-ifc')?.value ?? '').trim() || undefined;
       const values = fields.map(field => field.valueAsNumber);
       if (!values.every(Number.isFinite) || values.slice(0, 3).some(v => v <= 0)) {
-        ctx.toast('Укажите положительные размеры и координаты нижнего угла в метрах.', true);
+        ctx.toast(tx("Enter positive dimensions and the lower corner coordinates in metres."), true);
         return;
       }
       const [width, depth, height, x, y, z] = values;
@@ -330,7 +331,7 @@ export async function renderLibraryPage(
           tags: asset.tags,
         });
         modalEl.innerHTML = '';
-        ctx.toast(`Семейство ${nameVal} добавлено в библиотеку`);
+        ctx.toast(`${tx("Family")} ${nameVal} ${tx("added to library")}`);
         await renderLibraryPage(root, ctx, { repoSlug, initialTab: 'families' });
       } catch (err) {
         ctx.toast(String(err), true);
@@ -340,7 +341,7 @@ export async function renderLibraryPage(
 
   const openInsertModal = async (fam: FamilyRecord, pv: FamilyPreviewResponse) => {
     if (repos.length === 0) {
-      ctx.toast('Сначала создайте или загрузите объект (репозиторий)', true);
+      ctx.toast(tx("Create or load a project first"), true);
       return;
     }
 
@@ -348,7 +349,7 @@ export async function renderLibraryPage(
     modalEl.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal" style="max-width:560px;">
-          <h3 style="margin-top:0;">Вставить семейство в модель</h3>
+          <h3 style="margin-top:0;">${tx("Insert family into model")}</h3>
           <div style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">
             <b>${esc(pv.evaluated.typeName)} · v${esc(fam.version)}</b>
             <span class="mono" style="margin-left:6px;font-size:11.5px;">(${esc(pv.evaluated.typeId)})</span>
@@ -356,7 +357,7 @@ export async function renderLibraryPage(
           <div style="display:flex;flex-direction:column;gap:10px;" id="ins-form">
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
               <label>
-                <div style="font-size:12px;color:var(--text-muted);">Объект (репозиторий)</div>
+                <div style="font-size:12px;color:var(--text-muted);">${tx("Project repository")}</div>
                 <select class="select" id="ins-repo">
                   ${repos
                     .map(
@@ -367,46 +368,46 @@ export async function renderLibraryPage(
                 </select>
               </label>
               <label>
-                <div style="font-size:12px;color:var(--text-muted);">Ветка</div>
+                <div style="font-size:12px;color:var(--text-muted);">${tx("Branch")}</div>
                 <select class="select mono" id="ins-branch"></select>
               </label>
             </div>
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Этаж (Storey)</div>
+              <div style="font-size:12px;color:var(--text-muted);">${tx("Storey")}</div>
               <select class="select" id="ins-storey"></select>
             </label>
             <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;">
               <label>
-                <div style="font-size:12px;color:var(--text-muted);">X (м)</div>
+                <div style="font-size:12px;color:var(--text-muted);">X (${tx("m)")}</div>
                 <input class="input" type="number" step="0.2" id="ins-x" value="6.0" />
               </label>
               <label>
-                <div style="font-size:12px;color:var(--text-muted);">Y (м)</div>
+                <div style="font-size:12px;color:var(--text-muted);">Y (${tx("m)")}</div>
                 <input class="input" type="number" step="0.2" id="ins-y" value="2.5" />
               </label>
               <label>
-                <div style="font-size:12px;color:var(--text-muted);">Z локал (м)</div>
+                <div style="font-size:12px;color:var(--text-muted);">Z ${tx("local (m)")}</div>
                 <input class="input" type="number" step="0.1" id="ins-z" value="0.0" />
               </label>
               <label>
-                <div style="font-size:12px;color:var(--text-muted);">Поворот (°)</div>
+                <div style="font-size:12px;color:var(--text-muted);">${tx("Rotation (°)")}</div>
                 <input class="input" type="number" step="15" id="ins-rot" value="0" />
               </label>
             </div>
             <label>
-              <div style="font-size:12px;color:var(--text-muted);">Имя экземпляра</div>
+              <div style="font-size:12px;color:var(--text-muted);">${tx("Instance name")}</div>
               <input class="input" id="ins-name" value="${esc(pv.evaluated.typeName)}" />
             </label>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;">
               <input type="checkbox" id="ins-commit" />
-              <span>Сразу закоммитить в ветку (обновит открытые MR и гейты)</span>
+              <span>${tx("Commit to branch now and update open reviews")}</span>
             </label>
             <div id="ins-branch-note" style="font-size:12px;color:var(--amber);"></div>
           </div>
           <div id="ins-result"></div>
           <div class="actions-row" style="justify-content:flex-end;margin-top:14px;" id="ins-actions">
-            <button class="btn" id="ins-cancel">Отмена</button>
-            <button class="btn btn-primary" id="ins-ok">Вставить в live workspace</button>
+            <button class="btn" id="ins-cancel">${tx("Cancel")}</button>
+            <button class="btn btn-primary" id="ins-ok">${tx("Insert in workspace")}</button>
           </div>
         </div>
       </div>
@@ -429,21 +430,21 @@ export async function renderLibraryPage(
       if (br.protected) {
         commitChk.checked = false;
         commitChk.disabled = true;
-        noteEl.textContent = `Ветка ${br.name} доступна только для чтения. Для вставки создайте рабочую ветку.`;
+        noteEl.textContent = `${tx("Branch")} ${br.name} ${tx("is read-only. Create a working branch to insert a family.")}`;
       } else {
         commitChk.disabled = false;
         commitChk.checked = !br.dirty.isDirty;
         commitChk.disabled = br.dirty.isDirty;
-        noteEl.textContent = br.dirty.isDirty ? 'Вставка войдёт в черновик. Проверьте изменения перед коммитом.' : '';
+        noteEl.textContent = br.dirty.isDirty ? tx("This will update the draft. Review it before committing.") : '';
       }
-      storeySel.innerHTML = `<option value="">Загрузка этажей…</option>`;
+      storeySel.innerHTML = `<option value="">${tx("Loading floors…")}</option>`;
       try {
         const c = await api.getCommit(loadedRepo.repo.slug, br.headCommit);
         const storeys = c.summary.buildings.flatMap((b) => b.storeys);
         storeySel.innerHTML = storeys
           .map(
             (st) =>
-              `<option value="${esc(st.id)}">${esc(st.name)} (z=${st.elevation.toFixed(2)}м)</option>`,
+              `<option value="${esc(st.id)}">${esc(st.name)} (z=${st.elevation.toFixed(2)}${tx("m)")}</option>`,
           )
           .join('');
       } catch {
@@ -505,22 +506,22 @@ export async function renderLibraryPage(
         const resEl = modalEl.querySelector<HTMLElement>('#ins-result')!;
         resEl.innerHTML = `
           <div class="job-ok-banner" style="margin-top:12px;">
-            <div><b>Экземпляр вставлен в ветку <span class="mono">${esc(branch)}</span>!</b></div>
+            <div><b>${tx("Instance inserted on branch")} <span class="mono">${esc(branch)}</span>!</b></div>
             <div class="mono" style="font-size:11.5px;margin-top:4px;">
               Type: ${esc(res.familyTypeId)} · Instance: ${esc(res.instanceId)} · rev ${res.revision}
               ${res.commit ? ` · commit ${esc(res.commit.hash.slice(0, 8))}` : ''}
             </div>
             <div class="actions-row" style="margin-top:8px;">
               <a class="btn btn-sm btn-primary" href="${studioUrl(wsId, { repo: targetSlug, branch })}" target="_blank" rel="noreferrer">
-                Открыть в 3D Studio ↗
+                ${tx("Open in 3D Studio ↗")}
               </a>
               <a class="btn btn-sm" href="#/repos/${encodeURIComponent(targetSlug)}/branches">
-                Перейти к веткам →
+                ${tx("Go to branches →")}
               </a>
             </div>
           </div>
         `;
-        ctx.toast(`Семейство «${name || fam.name}» вставлено в ${branch}`);
+        ctx.toast(`${tx("Family")} «${name || fam.name}» ${tx("inserted in")} ${branch}`);
       } catch (err) {
         okBtn.disabled = false;
         ctx.toast(String(err), true);
@@ -537,16 +538,16 @@ export async function renderLibraryPage(
     hostEl.innerHTML = `
       <div class="page-header">
         <div>
-          <h1 class="page-title">Библиотека</h1>
+          <h1 class="page-title">${tx("Library")}</h1>
         </div>
       </div>
 
       <div class="tabs">
         <button class="tab-btn ${(activeTab as string) === 'families' ? 'active' : ''}" data-lib-tab="families">
-          Семейства (${families.length})
+          ${tx("Families")} (${families.length})
         </button>
         <button class="tab-btn ${(activeTab as string) === 'assets' ? 'active' : ''}" data-lib-tab="assets">
-          Файлы (${assets.length})
+          ${tx("Files")} (${assets.length})
         </button>
       </div>
 
@@ -571,9 +572,9 @@ export async function renderLibraryPage(
       body.innerHTML = `
         <div class="filter-bar">
           <div class="actions-row" style="gap:6px;">
-            <button class="filter-chip ${(kindFilter as string) === 'all' ? 'active' : ''}" data-fk="all">Все (${families.length})</button>
-            <button class="filter-chip ${(kindFilter as string) === 'parametric' ? 'active' : ''}" data-fk="parametric">Параметрические (${paramCount})</button>
-            <button class="filter-chip ${(kindFilter as string) === 'static' ? 'active' : ''}" data-fk="static">Фиксированные (${staticCount})</button>
+            <button class="filter-chip ${(kindFilter as string) === 'all' ? 'active' : ''}" data-fk="all">${tx("All")} (${families.length})</button>
+            <button class="filter-chip ${(kindFilter as string) === 'parametric' ? 'active' : ''}" data-fk="parametric">${tx("Parametric")} (${paramCount})</button>
+            <button class="filter-chip ${(kindFilter as string) === 'static' ? 'active' : ''}" data-fk="static">${tx("Fixed")} (${staticCount})</button>
           </div>
         </div>
         <div class="family-grid" id="families-grid"></div>
@@ -597,20 +598,20 @@ export async function renderLibraryPage(
           const ev = pv?.evaluated;
           const paramsObj = currentParams.get(fam.id) ?? {};
           const dimsStr = ev
-            ? `${(ev.bbox.max[0] - ev.bbox.min[0]).toFixed(2)} × ${(ev.bbox.max[1] - ev.bbox.min[1]).toFixed(2)} × ${(ev.bbox.max[2] - ev.bbox.min[2]).toFixed(2)} м`
+            ? `${(ev.bbox.max[0] - ev.bbox.min[0]).toFixed(2)} × ${(ev.bbox.max[1] - ev.bbox.min[1]).toFixed(2)} × ${(ev.bbox.max[2] - ev.bbox.min[2]).toFixed(2)} ${tx("m")}`
             : '—';
 
           card.innerHTML = `
             <div data-svg-wrap>
-              ${ev ? renderFamilyBlueprintSvg(ev) : '<p class="meta">Нет чертежа</p>'}
+              ${ev ? renderFamilyBlueprintSvg(ev) : `<p class="meta">${tx("No drawing")}</p>`}
               <div class="meta">${esc(dimsStr)}</div>
             </div>
             <div class="family-info">
               <div class="actions-row">
                 <h2>${esc(fam.name)}</h2>
-                <button class="btn btn-sm" data-versions>Версии · v${esc(fam.version)}${fam.version===latest.version?'':' · архив'}</button>
+                <button class="btn btn-sm" data-versions>${tx("Versions · v")}${esc(fam.version)}${fam.version===latest.version?'':` · ${tx("archive")}`}</button>
               </div>
-              <div class="meta">${fam.kind === 'parametric' ? ((fam.definition as { generator?: string } | null)?.generator === 'parametric_template_v1' ? 'Параметрическое · Шаблон' : 'Параметрическое') : 'Фиксированное'}
+              <div class="meta">${fam.kind === 'parametric' ? ((fam.definition as { generator?: string } | null)?.generator === 'parametric_template_v1' ? tx("Parametric · Template") : tx("Parametric family")) : tx("Fixed type")}
                 · ${esc(fam.category)} ${fam.ifcClassHint ? ' · '+esc(fam.ifcClassHint) : ''}</div>
               <p>${esc(fam.description)}</p>
 
@@ -657,19 +658,19 @@ export async function renderLibraryPage(
             ${
               ev
                 ? `<details class="family-details">
-                    <summary>Коннекторы (${ev.connectors.length}) и данные типа</summary>
+                    <summary>${tx("Connectors")} (${ev.connectors.length}) ${tx("and type data")}</summary>
                     <div class="meta">${ev.connectors.map(c=>esc(c.id)+' ('+esc(c.domain)+')').join(', ')}</div>
                     <div class="mono">${esc(ev.typeId)}</div>
-                    <div class="meta">Примитивов ${esc(String(ev.metrics['primCount'] ?? '—'))} · ${fam.tags.map(esc).join(', ')}</div>
+                    <div class="meta">${tx("Primitives")} ${esc(String(ev.metrics['primCount'] ?? '—'))} · ${fam.tags.map(esc).join(', ')}</div>
                    </details>` : ''
             }
             <div class="actions-row family-actions">
               ${fam.assetSha256
-                    ? `<a class="btn btn-sm quiet" href="${api.assetDownloadUrl(fam.assetSha256)}" download="${esc(fam.slug)}.glb">Скачать GLB</a>`
+                    ? `<a class="btn btn-sm quiet" href="${api.assetDownloadUrl(fam.assetSha256)}" download="${esc(fam.slug)}.glb">${tx("Download GLB")}</a>`
                     : ''}
               <button class="btn btn-sm quiet" data-show-intent>Intent JSON (MCP)</button>
-              ${repoSlug?'<button class="btn btn-sm" data-update-family>Заменить тип в ветке</button>':''}
-              <button class="btn btn-primary btn-sm" data-insert-family>Вставить в модель</button>
+              ${repoSlug?`<button class="btn btn-sm" data-update-family>${tx("Replace type in branch")}</button>`:''}
+              <button class="btn btn-primary btn-sm" data-insert-family>${tx("Insert in model")}</button>
             </div>
             </div>
           `;
@@ -754,21 +755,21 @@ export async function renderLibraryPage(
     // ================= TAB 2: GLOBAL ASSET STORE =================
     body.innerHTML = `
       <div class="card" style="margin-bottom:14px;">
-        <h3 style="margin-top:0;font-size:15.5px;">Добавить файл</h3>
+        <h3 style="margin-top:0;font-size:15.5px;">${tx("Add file")}</h3>
         <p style="font-size:12.5px;color:var(--text-muted);margin-top:0;">
-          Файлы GLB, STEP и BREP будут доступны в Studio. Из GLB можно создать семейство.
+          ${tx("GLB, STEP and BREP files will be available in Studio. Use a GLB to create a family.")}
         </p>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;align-items:end;">
           <label>
-            <div style="font-size:12px;color:var(--text-muted);">Файл (.glb, .step, .svg, .json)</div>
+            <div style="font-size:12px;color:var(--text-muted);">${tx("File (.glb, .step, .svg, .json)")}</div>
             <input class="input" type="file" id="as-file" />
           </label>
           <label>
-            <div style="font-size:12px;color:var(--text-muted);">Имя файла</div>
+            <div style="font-size:12px;color:var(--text-muted);">${tx("File name")}</div>
             <input class="input" id="as-name" placeholder="chillers-vrf.glb" />
           </label>
           <label>
-            <div style="font-size:12px;color:var(--text-muted);">Формат</div>
+            <div style="font-size:12px;color:var(--text-muted);">${tx("Format")}</div>
             <select class="select mono" id="as-fmt">
               <option value="glb">glb</option>
               <option value="step">step</option>
@@ -778,13 +779,13 @@ export async function renderLibraryPage(
             </select>
           </label>
           <label>
-            <div style="font-size:12px;color:var(--text-muted);">Теги (через запятую)</div>
+            <div style="font-size:12px;color:var(--text-muted);">${tx("Tags (comma separated)")}</div>
             <input class="input" id="as-tags" placeholder="mep,equipment" />
           </label>
         </div>
         <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap;align-items:center;">
-          <input class="input" id="as-desc" placeholder="Описание файла" style="flex:1;min-width:240px;" />
-          <button class="btn btn-primary" id="as-upload">Загрузить файл</button>
+          <input class="input" id="as-desc" placeholder="${tx("File description")}" style="flex:1;min-width:240px;" />
+          <button class="btn btn-primary" id="as-upload">${tx("Upload file")}</button>
         </div>
       </div>
 
@@ -792,19 +793,19 @@ export async function renderLibraryPage(
         <table class="table">
           <thead>
             <tr>
-              <th>Формат</th>
-              <th>Имя и описание</th>
-              <th>Связанные семейства</th>
-              <th>Размер</th>
+              <th>${tx("Format")}</th>
+              <th>${tx("Name and description")}</th>
+              <th>${tx("Related families")}</th>
+              <th>${tx("Size")}</th>
               <th>SHA-256</th>
-              <th>Дата</th>
-              <th>Действия</th>
+              <th>${tx("Date")}</th>
+              <th>${tx("Actions")}</th>
             </tr>
           </thead>
           <tbody>
             ${
               assets.length === 0
-                ? `<tr><td colspan="7" style="color:var(--text-muted);">Хранилище ассетов пусто.</td></tr>`
+                ? `<tr><td colspan="7" style="color:var(--text-muted);">${tx("No assets yet.")}</td></tr>`
                 : assets
                     .map((a) => {
                       const linkedFams = families.filter((f) => f.assetSha256 === a.sha256);
@@ -821,7 +822,7 @@ export async function renderLibraryPage(
                           <td>
                             ${
                               linkedFams.length === 0
-                                ? `<span style="color:var(--text-faint);font-size:12px;">не привязан</span>`
+                                ? `<span style="color:var(--text-faint);font-size:12px;">${tx("unlinked")}</span>`
                                 : linkedFams
                                     .map((f) => `<span class="badge badge-pass">${esc(f.slug)}</span>`)
                                     .join(' ')
@@ -837,10 +838,10 @@ export async function renderLibraryPage(
                           <td style="font-size:12px;color:var(--text-muted);">${fmtDate(a.createdAtMs)}</td>
                           <td>
                             <div class="actions-row" style="gap:6px;">
-                              <a class="btn btn-sm" href="${api.assetDownloadUrl(a.sha256)}" download="${esc(a.name)}">Скачать</a>
+                              <a class="btn btn-sm" href="${api.assetDownloadUrl(a.sha256)}" download="${esc(a.name)}">${tx("Download")}</a>
                               ${
                                 a.format === 'glb'
-                                  ? `<button class="btn btn-sm" data-create-fam="${esc(a.sha256)}">+ Семейство</button>`
+                                  ? `<button class="btn btn-sm" data-create-fam="${esc(a.sha256)}">+ ${tx("Family")}</button>`
                                   : ''
                               }
                             </div>
@@ -872,7 +873,7 @@ export async function renderLibraryPage(
     body.querySelector('#as-upload')?.addEventListener('click', async () => {
       const file = fileInp.files?.[0];
       if (!file) {
-        ctx.toast('Выберите файл для загрузки', true);
+        ctx.toast(tx("Choose a file to upload"), true);
         return;
       }
       const name = nameInp.value.trim() || file.name;
@@ -881,7 +882,7 @@ export async function renderLibraryPage(
       const description = (body.querySelector<HTMLInputElement>('#as-desc')?.value ?? '').trim();
       try {
         await api.uploadAsset({ name, format, tags, description }, file);
-        ctx.toast(`Ассет ${name} загружен`);
+        ctx.toast(`${tx("Asset")} ${name} ${tx("uploaded")}`);
         await renderLibraryPage(root, ctx, { repoSlug, initialTab: 'assets' });
       } catch (err) {
         ctx.toast(String(err), true);
@@ -892,7 +893,7 @@ export async function renderLibraryPage(
       btn.addEventListener('click', async () => {
         const sha = btn.dataset.copyAssetSha ?? '';
         await navigator.clipboard.writeText(sha);
-        ctx.toast(`SHA-256 ассета скопирован: ${sha}`);
+        ctx.toast(`SHA-256 ${tx("asset ID copied")}: ${sha}`);
       });
     });
 

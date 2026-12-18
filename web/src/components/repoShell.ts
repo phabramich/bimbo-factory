@@ -1,3 +1,4 @@
+import { tx } from '../i18n';
 import { api, studioUrl, type RepoDetailResponse } from '../api';
 import type { PageContext } from '../pages/repos';
 import { icon } from './icons';
@@ -33,47 +34,47 @@ export function renderRepoShell(root: HTMLElement, opts: RepoShellOptions): Repo
   const mainWsDocId = mainBranch?.workspaceDocId ?? `ws:${slug}:${detail.repo.defaultBranch}`;
 
   const navItems: [ForgeNavSection, string, number?][] = [
-    ['overview', 'Обзор'],
-    ['mrs', 'Запросы на слияние', detail.openMrCount],
-    ['pipelines', 'Пайплайны', detail.pipelineCount],
-    ['branches', 'Ветки', detail.branches.length],
-    ['commits', 'Коммиты', detail.totalCommitCount],
-    ['artifacts', 'Артефакты', detail.artifactCount],
-    ['library', 'Семейства', detail.libraryFamilyCount],
-    ['standards', 'Стандарты'],
+    ['overview', tx("Overview")],
+    ['mrs', tx("Merge requests"), detail.openMrCount],
+    ['pipelines', tx("Pipelines"), detail.pipelineCount],
+    ['branches', tx("Branches"), detail.branches.length],
+    ['commits', tx("Commits"), detail.totalCommitCount],
+    ['artifacts', tx("Artifacts"), detail.artifactCount],
+    ['library', tx("Families"), detail.libraryFamilyCount],
+    ['standards', tx("Standards")],
   ];
 
   root.innerHTML = `
     <div class="forge-shell">
       <aside class="forge-sidebar">
         <button id="nav-toggle" aria-expanded="false" aria-controls="project-links">
-           ${icon('menu')} <span>Разделы</span> <b>${esc(detail.repo.name)}</b>
+           ${icon('menu')} <span>${tx("Sections")}</span> <b>${esc(detail.repo.name)}</b>
         </button>
         <div id="project-links">
           <div class="sidebar-head">
-            <a href="#/">Все объекты</a>
+            <a href="#/">${tx("All projects")}</a>
             <strong>${esc(detail.repo.name)}</strong>
             <span class="mono">${esc(slug)}</span>
           </div>
-          <nav class="forge-nav" aria-label="Разделы объекта">
+          <nav class="forge-nav" aria-label="${tx("Project sections")}">
             ${navItems
               .map(
                 ([key, label, count]) => `
               <a class="forge-nav-item" ${key === activeSection ? 'aria-current="page"' : ''}
                 href="#/repos/${encSlug}${key === 'overview' ? '' : '/' + key}">
                 ${icon(key)} ${esc(label)}
-                ${key === 'branches' && dirtyCount ? `<span class="nav-dot" title="Ветки с правками в Studio · ${dirtyCount}"></span>` : ''}
+                ${key === 'branches' && dirtyCount ? `<span class="nav-dot" title="${tx("Branches with Studio edits")} · ${dirtyCount}"></span>` : ''}
                 ${count === undefined ? '' : `<span class="nav-count">${count}</span>`}
               </a>`,
               )
               .join('')}
           </nav>
-          <button id="analyze-project" class="forge-nav-item">${icon('analysis')} Анализ модели</button>
+          <button id="analyze-project" class="forge-nav-item">${icon('analysis')} ${tx("Model analysis")}</button>
           <div class="sidebar-footer">
             <a class="forge-nav-item" target="_blank" rel="noreferrer" href="${studioUrl(mainWsDocId, { repo: slug, branch: mainBranch?.name ?? detail.repo.defaultBranch, readonly: mainBranch?.protected ?? true })}">
-              ${icon('artifacts')} Открыть в Studio ${icon('external')}
+              ${icon('artifacts')} ${tx("Open in Studio")} ${icon('external')}
             </a>
-            <button class="forge-nav-item" id="sidebar-copy-mcp" title="Скопировать ID документа для MCP · ${esc(mainWsDocId)}">
+            <button class="forge-nav-item" id="sidebar-copy-mcp" title="${tx("Copy document ID for MCP")} · ${esc(mainWsDocId)}">
               ${icon('copy')} MCP <span class="mono">${esc(detail.repo.defaultBranch)}</span>
             </button>
           </div>
@@ -104,7 +105,7 @@ export function renderRepoShell(root: HTMLElement, opts: RepoShellOptions): Repo
         if (!branch.dirty.isDirty) continue;
         const key = 'draft:' + branch.name;
         drafts.set(key, { hash: branch.headCommit, branch: branch.name, revision: branch.dirty.liveRevision });
-        refs.push([key, branch.name + ' · черновик Studio · рев. ' + branch.dirty.liveRevision]);
+        refs.push([key, branch.name + ` · ${tx("Studio draft · rev.")} ` + branch.dirty.liveRevision]);
       }
       for (const [hash, message] of histories)
         refs.push([hash, hash.slice(0, 8) + ' · ' + message.slice(0, 75)]);
@@ -128,7 +129,7 @@ export function renderRepoShell(root: HTMLElement, opts: RepoShellOptions): Repo
   root.querySelector<HTMLButtonElement>('#sidebar-copy-mcp')?.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(mainWsDocId);
-      ctx.toast(`Скопирован docId для MCP: ${mainWsDocId}`);
+      ctx.toast(`${tx("Copied MCP document ID")}: ${mainWsDocId}`);
     } catch {
       ctx.toast(`MCP docId: ${mainWsDocId}`);
     }

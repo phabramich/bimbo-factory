@@ -1,3 +1,4 @@
+import { tx } from '../i18n';
 import * as THREE from 'three';
 import type { InstanceMeshRef } from '../api';
 
@@ -76,10 +77,10 @@ export function releaseObjects(root: THREE.Object3D) {
 // placement. GLB encodes (X,Z,-Y). Preserve the modelling origin.
 export async function measureFamily(sha256: string, signal: AbortSignal) {
   const template = await loadTemplate({ sha256, format: 'glb' }, signal);
-  if (!template) throw new Error('Файл недоступен');
+  if (!template) throw new Error(tx("File unavailable"));
   try {
     const box = new THREE.Box3().setFromObject(template, true);
-    if (box.isEmpty()) throw new Error('Нет геометрии');
+    if (box.isEmpty()) throw new Error(tx("No geometry"));
     return {
       min: [box.min.x, -box.max.z, box.min.y],
       max: [box.max.x, -box.min.z, box.max.y],

@@ -545,3 +545,16 @@ summary:hover { color: var(--primary); }
   .brand { font-size: 15px; gap: 4px; }
   .brand img { width: 62px; }
 }
+
+#language {
+  color: inherit;
+  font: inherit;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px;
+}
+@media (max-width: 550px) {
+  .topbar { flex-wrap: wrap; height: auto; gap: 6px; padding-block: 6px; }
+  .global-links { flex-wrap: wrap; margin-left: var(--gutter); }
+}

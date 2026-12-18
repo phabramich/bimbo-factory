@@ -84,7 +84,9 @@ pub async fn generate_opening_tasks(
         actor: None,
     });
     if !body.margin_m.is_finite() || !(0.01..=0.5).contains(&body.margin_m) {
-        return Err(VcsError::InvalidArgument("Зазор должен быть от 0,01 до 0,5 м".into()).into());
+        return Err(
+            VcsError::InvalidArgument("Clearance must be between 0.01 and 0.5 m.".into()).into(),
+        );
     }
     let actor = body.actor.unwrap_or_else(|| "opening-bot".to_owned());
     let (ctx, standards) = review(&state, &slug, number)?;
@@ -110,11 +112,11 @@ fn review(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "MR_NOT_OPEN",
-            "MR закрыт",
+            "This merge request is closed.",
         ));
     }
     if !ctx.conflicts.is_empty() || !ctx.merge_validation_errors.is_empty() {
-        return Err(VcsError::MergeBlocked("Сначала разрешите конфликты модели".into()).into());
+        return Err(VcsError::MergeBlocked("Resolve model conflicts first.".into()).into());
     }
     let standards = state.lock_vcs()?.get_standards(&repo_id)?;
     Ok((ctx, standards))
@@ -229,7 +231,7 @@ fn stale() -> FactoryApiError {
     FactoryApiError::new(
         StatusCode::CONFLICT,
         "STALE_OPENING_TASK",
-        "Пересечение изменилось. Синхронизируйте ветку и сформируйте задания заново.",
+        "The intersection has changed. Sync the branch and regenerate the requests.",
     )
 }
 
@@ -289,7 +291,7 @@ pub async fn apply_opening_tasks(
         return Err(FactoryApiError::new(
             StatusCode::BAD_REQUEST,
             "NO_APPROVED_TASKS",
-            "Нет согласованных заданий на отверстия для применения",
+            "No approved penetration requests to apply.",
         ));
     }
 
@@ -326,7 +328,7 @@ pub async fn apply_opening_tasks(
                 let sill = task.point[2] - (storey_wp.position[2] + wall.base_offset) - 0.5 * h;
                 if offset < 0. || sill < 0. || offset + w > wall_len || sill + h > wall_h {
                     return Err(VcsError::InvalidArgument(
-                        "Согласованный вырез не помещается в стене".into(),
+                        "The approved opening does not fit in the wall.".into(),
                     )
                     .into());
                 }
@@ -369,7 +371,7 @@ pub async fn apply_opening_tasks(
             id: Some(opening_id.clone()),
             host_id: Some(task.host_entity_id.clone()),
             wall_id: None,
-            name: format!("Отверстие под {}", task.mep_entity_id),
+            name: format!("Opening for {}", task.mep_entity_id),
             kind: OpeningKind::Void,
             type_id: None,
             placement: Some(placement),
@@ -417,7 +419,7 @@ pub async fn apply_opening_tasks(
             return Err(FactoryApiError::new(
                 StatusCode::CONFLICT,
                 "OPENING_CLASH_REMAINS",
-                "Согласованный вырез не устраняет пересечение. Проверьте габариты.",
+                "The approved opening leaves a clash. Check its dimensions.",
             ));
         }
         Ok(next)

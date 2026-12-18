@@ -1,3 +1,4 @@
+import { tx } from '../i18n';
 import { api, type MrListItem, type RepoDetailResponse, type RepoPipelineRun } from '../api';
 import { esc, fmtDate, gateIcon, mrStatusBadge, shortGateName } from './format';
 import { icon } from './icons';
@@ -14,22 +15,22 @@ export function requestRows(path: string, items: MrListItem[], withStatus = fals
         </div>
       </div>
       <div class="review-result">
-        ${m.openThreadCount ? `<a href="${link}/overview">Замечаний ${m.openThreadCount}${m.unresolvedBlockerCount ? ` · блокеров ${m.unresolvedBlockerCount}` : ''}</a>` : ''}
+        ${m.openThreadCount ? `<a href="${link}/overview">${tx("Comments")} ${m.openThreadCount}${m.unresolvedBlockerCount ? ` · ${tx("blockers")} ${m.unresolvedBlockerCount}` : ''}</a>` : ''}
       </div>
-      <a class="view-link" href="${link}/3d" aria-label="Открыть MR !${m.number} в 3D">${icon('artifacts')} 3D</a>
+      <a class="view-link" href="${link}/3d" aria-label="${tx("Open MR !")}${m.number} ${tx("in 3D")}">${icon('artifacts')} 3D</a>
     </article>`;
     })
     .join('');
 }
 
 function recentRuns(path: string, runs: RepoPipelineRun[]) {
-  if (!runs.length) return '<p class="empty">Проверок пока нет.</p>';
+  if (!runs.length) return `<p class="empty">${tx("No checks yet.")}</p>`;
   const columns = new Map(
     runs.flatMap((r) => r.gates.map((g) => [g.id, shortGateName(g.id, g.name)] as const)),
   );
   return `<div class="table-wrap">
     <table class="table runs" style="--gate-cols:${columns.size}">
-      <thead><tr><th>Запуск</th>${[...columns.values()].map((name) => `<th>${esc(name)}</th>`).join('')}</tr></thead>
+      <thead><tr><th>${tx("Run")}</th>${[...columns.values()].map((name) => `<th>${esc(name)}</th>`).join('')}</tr></thead>
       <tbody>${runs
         .map((r) => {
           const link = `${path}/pipelines?run=${encodeURIComponent(r.id)}`;
@@ -63,15 +64,15 @@ async function planPreview(host: HTMLElement, slug: string, hash: string) {
     }
     const floors = document.createElement('select');
     floors.className = 'select';
-    floors.setAttribute('aria-label', 'Этаж для просмотра');
-    for (const f of head) floors.add(new Option(`${f.name} · ${f.z.toFixed(2)} м · ${f.parent}`, f.id));
+    floors.setAttribute('aria-label', tx("Display floor"));
+    for (const f of head) floors.add(new Option(`${f.name} · ${f.z.toFixed(2)} ${tx("m")} · ${f.parent}`, f.id));
     const controls = document.createElement('div');
     controls.className = 'floor-preview-bar';
     const draftingLabel = document.createElement('label');
     draftingLabel.className = 'floor-drafting-toggle';
     const draftingChk = document.createElement('input');
     draftingChk.type = 'checkbox';
-    draftingLabel.append(draftingChk, ' Чертёж');
+    draftingLabel.append(draftingChk, ` ${tx("Drawing")}`);
     controls.append(floors, draftingLabel);
     const area = document.createElement('div');
     const draw = () => {
@@ -81,10 +82,10 @@ async function planPreview(host: HTMLElement, slug: string, hash: string) {
       link.href = url;
       link.target = '_blank';
       link.rel = 'noreferrer';
-      link.title = 'Открыть план в новой вкладке';
+      link.title = tx("Open plan in a new tab");
       const img = document.createElement('img');
-      img.alt = 'План · ' + floors.selectedOptions[0].text;
-      img.onerror = () => link.replaceWith('План недоступен');
+      img.alt = `${tx("Plan")} · ` + floors.selectedOptions[0].text;
+      img.onerror = () => link.replaceWith(tx("Plan unavailable"));
       img.src = url;
       link.append(img);
       area.replaceChildren(link);
@@ -94,7 +95,7 @@ async function planPreview(host: HTMLElement, slug: string, hash: string) {
     draftingChk.onchange = draw;
     draw();
   } catch {
-    host.textContent = 'Не удалось получить планы этажей.';
+    host.textContent = tx("Could not load floor plans.");
   }
 }
 
@@ -112,45 +113,45 @@ export function overview(
   const open = mrs.filter((m) => m.status === 'open');
   const metrics = m
     ? [
-        ['Этажи', m.storeyCount],
-        ['Помещения', m.roomCount],
-        ['Поэтажная площадь (GFA)', m.grossFloorAreaM2.toFixed(1) + ' м²'],
-        ['Жилое использование', m.residentialAreaM2.toFixed(1) + ' м²'],
-        ['Общие помещения', m.commonAreaM2.toFixed(1) + ' м²'],
-        ['Коэффициент K1', m.efficiencyK1.toFixed(3)],
-        ['Инженерные сети', m.mepTotalLengthM.toFixed(1) + ' м'],
-        ['Элементы', m.entityCount],
+        [tx("Floors"), m.storeyCount],
+        [tx("Rooms"), m.roomCount],
+        [tx("Gross floor area (GFA)"), m.grossFloorAreaM2.toFixed(1) + ` ${tx("m²")}`],
+        [tx("Residential use"), m.residentialAreaM2.toFixed(1) + ` ${tx("m²")}`],
+        [tx("Common areas"), m.commonAreaM2.toFixed(1) + ` ${tx("m²")}`],
+        [tx("K1 ratio"), m.efficiencyK1.toFixed(3)],
+        [tx("Building services"), m.mepTotalLengthM.toFixed(1) + ` ${tx("m")}`],
+        [tx("Elements"), m.entityCount],
       ]
     : [];
   host.innerHTML = `<div class="page-header">
     <div><h1 class="page-title">${esc(name)}</h1>${description ? `<p class="page-subtitle">${esc(description)}</p>` : ''}</div>
     <div class="actions-row">
-      <button class="btn" id="ov-new-branch">Новая ветка</button>
-      <button class="btn btn-primary" id="ov-new-mr">${icon('plus')} Создать MR</button>
+      <button class="btn" id="ov-new-branch">${tx("New branch")}</button>
+      <button class="btn btn-primary" id="ov-new-mr">${icon('plus')} ${tx("Create MR")}</button>
     </div>
   </div>
   <div class="work-split">
     <div>
       <section>
-        <div class="section-title"><h2>Открытые запросы <span class="count">${open.length}</span></h2>
-          <a href="${path}/mrs">Все MR</a></div>
-        ${open.length ? requestRows(path, open.slice(0, 5)) : '<p class="empty">Нет открытых запросов на слияние.</p>'}
+        <div class="section-title"><h2>${tx("Open requests")} <span class="count">${open.length}</span></h2>
+          <a href="${path}/mrs">${tx("All requests")}</a></div>
+        ${open.length ? requestRows(path, open.slice(0, 5)) : `<p class="empty">${tx("No open merge requests.")}</p>`}
       </section>
       <section>
-        <div class="section-title"><h2>Последние проверки</h2><a href="${path}/pipelines">Все запуски</a></div>
+        <div class="section-title"><h2>${tx("Recent checks")}</h2><a href="${path}/pipelines">${tx("All runs")}</a></div>
         ${recentRuns(path, runs.slice(0, 5))}
       </section>
     </div>
     <aside class="properties">
-      <div class="section-title"><h2>Модель</h2><a href="${path}/commits" class="mono">${esc(defaultBranch)} ${esc(hash?.slice(0, 8) ?? '')}</a></div>
-      ${m?.storeyCount ? '<div class="floor-preview">Загрузка плана…</div>' : ''}
+      <div class="section-title"><h2>${tx("Model")}</h2><a href="${path}/commits" class="mono">${esc(defaultBranch)} ${esc(hash?.slice(0, 8) ?? '')}</a></div>
+      ${m?.storeyCount ? `<div class="floor-preview">${tx("Loading plan…")}</div>` : ''}
       <dl class="facts">${metrics.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>
       ${
         hash
           ? `<div class="exports">
         <a href="${base}/export.ifc">${icon('download')} IFC 4.3</a>
         <a href="${base}/export.glb">${icon('download')} GLB</a>
-        <a href="${base}/quantities" target="_blank" rel="noreferrer">ТЭП JSON ${icon('external')}</a>
+        <a href="${base}/quantities" target="_blank" rel="noreferrer">${tx("Metrics JSON")} ${icon('external')}</a>
       </div>`
           : ''
       }

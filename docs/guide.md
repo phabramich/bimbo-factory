@@ -12,7 +12,17 @@
 
 *(Либо вручную: `cd web && pnpm install && pnpm typecheck && pnpm build` и `cd vendor/bimbo-core/clients/viewer && pnpm install && pnpm build`.)*
 
-### 2. Запуск сервера и демо «ЖК Речной — Секция 1»
+### 2. Водоснабжение и канализация в Swiss Dwellings
+
+```bash
+cargo run -p factory-cli -- serve --seed-plumbing --data-dir "$(mktemp -d)"
+```
+
+[Откройте сравнение веток](http://127.0.0.1:4100/#/repos/swiss-dwellings-plumbing/mr/1/3d). В `main` находится исходное здание. В `design/water-and-drainage` агент проложил сети и добавил два технических помещения в подвале. Найдите `inst:plumbing-p1`, чтобы перейти к насосной установке, или `open:plumbing-w-1`, чтобы проверить проходку. Включите контекст здания. Подробности и условия использования приведены в [описании модели](../examples/swiss-dwellings/README.md).
+
+В существующем хранилище пример можно загрузить из списка объектов. Повторное открытие сохраняет правки и обсуждения. Для проверки автоматических исправлений и выдачи комплектов ниже приведён отдельный небольшой пример.
+
+### Дополнительный пример для проверок и выдачи
 
 ```bash
 cargo run -p factory-cli -- serve --seed-demo

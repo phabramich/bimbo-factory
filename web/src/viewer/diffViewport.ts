@@ -1,3 +1,4 @@
+import { tx } from '../i18n';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
@@ -998,7 +999,7 @@ export class DiffViewport {
         box,
         color,
         entityId: change.id,
-        name: change.name + ' · габарит',
+        name: change.name + ` · ${tx("bounding box")}`,
         entityType: 'Opening',
         discipline: 'arch',
       });
@@ -1058,7 +1059,7 @@ export class DiffViewport {
         gen,
       ).catch(() => {
         if (!signal.aborted && gen === this.sceneGeneration) {
-          this.setAssetStatusText('Ошибка загрузки внешней геометрии');
+          this.setAssetStatusText(tx("Could not load external geometry"));
         }
       });
     }
@@ -1139,7 +1140,7 @@ export class DiffViewport {
     this.contextController = controller;
     const gen = this.sceneGeneration;
     if (!this.lastAssetStatus) {
-      this.assetLabel.textContent = 'Загрузка контекста модели…';
+      this.assetLabel.textContent = tx("Loading building context…");
     }
 
     const promise = (async () => {
@@ -1150,14 +1151,14 @@ export class DiffViewport {
         this.applyLoadedContext(plan, controller.signal, gen);
       } catch (err) {
         if (!controller.signal.aborted && gen === this.sceneGeneration) {
-          this.assetLabel.textContent = this.lastAssetStatus || 'Ошибка загрузки контекста';
+          this.assetLabel.textContent = this.lastAssetStatus || tx("Could not load context");
           console.error('Failed to load MR context render plan:', err);
         }
       } finally {
         if (gen === this.sceneGeneration && this.contextController === controller) {
           this.contextLoadPromise = null;
           this.contextController = null;
-          if (!controller.signal.aborted && this.assetLabel.textContent === 'Загрузка контекста модели…') {
+          if (!controller.signal.aborted && this.assetLabel.textContent === tx("Loading building context…")) {
             this.assetLabel.textContent = this.lastAssetStatus;
           }
         }
@@ -1470,13 +1471,13 @@ export class DiffViewport {
   private refreshAssetStatus(): void {
     const warnings = [
       this.missingAssets.size &&
-        `Показаны только габариты у ${this.missingAssets.size} объектов. Проверьте формат и наличие файлов.`,
+        `${tx("Only bounds are visible for")} ${this.missingAssets.size} ${tx("objects. Check the file format and availability.")}`,
       this.outsideAssets.size &&
-        `За габарит семейства выходит геометрия ${this.outsideAssets.size} объектов. Проверьте размеры и точку вставки.`,
+        `${tx("Geometry exceeds the family bounds for")} ${this.outsideAssets.size} ${tx("objects. Check dimensions and insertion point.")}`,
     ].filter(Boolean);
     const text =
       warnings.join(' ') ||
-      (this.loadedAssetShas.size > 0 ? `Внешние ресурсы · ${this.loadedAssetShas.size}` : '');
+      (this.loadedAssetShas.size > 0 ? `${tx("External assets")} · ${this.loadedAssetShas.size}` : '');
     this.setAssetStatusText(text);
   }
 
@@ -1494,7 +1495,7 @@ export class DiffViewport {
     signal: AbortSignal,
     gen: number,
   ): Promise<void> {
-    this.setAssetStatusText('Загрузка внешних ресурсов…');
+    this.setAssetStatusText(tx("Loading external assets…"));
     for (const isBase of [false, true]) {
       for (const ref of isBase ? base : head) {
         if (signal.aborted || gen !== this.sceneGeneration) return;

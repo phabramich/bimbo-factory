@@ -12,3 +12,4 @@
 | [mr-review](mr-review/journal.md) | `done` | Черновик Studio в 3D, показателях и планах MR, коммит с контролем ревизии и ручной запуск проверок. |
 | [perf-and-viewer-v2](perf-and-viewer-v2/journal.md) | `done` | Оптимизация производительности, тесселяции (`GeometryQuality`), кешей, BMBP v2 и общего `BatchedSceneRenderer`. |
 | [public-release](public-release/journal.md) | `done` | Public project overview, worked design comparison and Studio languages. |
+| [plumbing-review](plumbing-review/journal.md) | `done` | Swiss Dwellings water supply and drainage review, example data, screenshots and interface languages. |

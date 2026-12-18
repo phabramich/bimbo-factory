@@ -1138,3 +1138,80 @@ pub fn seed_demo_repo(
             .to_owned(),
     })
 }
+
+/// Open a saved design for review. Reopening the example preserves edits and discussions.
+pub fn seed_plumbing_demo(state: &FactoryState) -> Result<DemoSeedResult, FactoryApiError> {
+    use factory_vcs::VcsError;
+    const SLUG: &str = "swiss-dwellings-plumbing";
+    let existing = state.lock_vcs()?.get_repo_by_slug(SLUG);
+    match existing {
+        Ok(repo) => {
+            let vcs = state.lock_vcs()?;
+            return Ok(DemoSeedResult {
+                branches: vcs
+                    .list_branches(&repo.id)?
+                    .into_iter()
+                    .map(|b| b.name)
+                    .collect(),
+                mr_numbers: vcs
+                    .list_mrs(&repo.id)?
+                    .into_iter()
+                    .map(|m| m.number)
+                    .collect(),
+                repo,
+                message: "Opened Swiss Dwellings.".into(),
+            });
+        }
+        Err(VcsError::NotFound(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let base: BimboModel = serde_json::from_str(include_str!(
+        "../../../examples/swiss-dwellings/18565.bim.json"
+    ))
+    .map_err(VcsError::from)?;
+    let changes: std::collections::BTreeMap<_, std::sync::Arc<bimbo_schema::Entity>> =
+        serde_json::from_str(include_str!(
+            "../../../examples/swiss-dwellings/plumbing.json"
+        ))
+        .map_err(VcsError::from)?;
+    let mut proposal = base.clone();
+    proposal.entities.extend(changes);
+    validate_model(&base).map_err(VcsError::Validation)?;
+    validate_model(&proposal).map_err(VcsError::Validation)?;
+
+    let (repo, main, initial) = state.lock_vcs()?.create_repo(
+        SLUG, "Swiss Dwellings · 18565",
+        "Water supply and drainage study. Building adapted from Swiss Dwellings v3.0.0 by Matthias Standfest et al. (CC BY 4.0, doi:10.5281/zenodo.7788422).",
+        &base, "model-import", ActorType::Human, Some("Import the 22-level building from Swiss Dwellings"),
+    )?;
+    state.sync_workspace_to_model(&main.workspace_doc_id, &base, "model-import")?;
+    let branch =
+        state
+            .lock_vcs()?
+            .create_branch(&repo, "design/water-and-drainage", Some(&main.name))?;
+    let commit = state.lock_vcs()?.commit_model(
+        &repo.id,
+        vec![initial.hash],
+        &proposal,
+        "plumbing-agent",
+        ActorType::AiAgent,
+        "Route water supply, hot water returns and drainage in two pressure zones",
+        None,
+    )?;
+    state
+        .lock_vcs()?
+        .update_branch_head(&repo.id, &branch.name, &commit.hash)?;
+    state.sync_workspace_to_model(&branch.workspace_doc_id, &proposal, "plumbing-agent")?;
+    let mr = state.lock_vcs()?.create_mr(
+        &repo.id, "Water supply and drainage",
+        "Review the risers serving floors 1–10 and 11–21. Check where the pipes pass through walls and slabs and how the two plant rooms fit in the basement. This is a routing study. Hydraulic sizing and final connections inside apartments remain open.",
+        &branch.name, &main.name, "plumbing-agent",
+    )?;
+    Ok(DemoSeedResult {
+        repo,
+        branches: vec![main.name, branch.name],
+        mr_numbers: vec![mr.number],
+        message: "Loaded Swiss Dwellings.".into(),
+    })
+}

@@ -113,9 +113,9 @@ pub fn evaluate_standards(
                     findings.push(StandardFinding {
                         rule_code: "STOREY_HEIGHT_TOO_LOW".to_owned(),
                         severity: ReviewSeverity::Blocker,
-                        title: format!("Высота этажа «{}» ниже стандарта", storey.name),
+                        title: format!("Floor '{}' is too low", storey.name),
                         message: format!(
-                            "Высота этажа '{}' ({:.2} м) меньше минимально допустимой по корпоративному стандарту ({:.2} м).",
+                            "Floor '{}' is {:.2} m high. The project requires at least {:.2} m.",
                             storey.name, storey.height, config.min_storey_height_m
                         ),
                         entity_ids: ids,
@@ -128,9 +128,9 @@ pub fn evaluate_standards(
                     findings.push(StandardFinding {
                         rule_code: "STOREY_HEIGHT_TOO_HIGH".to_owned(),
                         severity: ReviewSeverity::Blocker,
-                        title: format!("Высота этажа «{}» выше стандарта", storey.name),
+                        title: format!("Floor '{}' is too high", storey.name),
                         message: format!(
-                            "Высота этажа '{}' ({:.2} м) превышает максимально допустимую ({:.2} м).",
+                            "Floor '{}' is {:.2} m high. The project allows up to {:.2} m.",
                             storey.name, storey.height, config.max_storey_height_m
                         ),
                         entity_ids: ids,
@@ -163,9 +163,9 @@ pub fn evaluate_standards(
                         findings.push(StandardFinding {
                             rule_code: "CORRIDOR_TOO_NARROW".to_owned(),
                             severity: ReviewSeverity::Blocker,
-                            title: format!("Узкий коридор «{}»", space.name),
+                            title: format!("Narrow corridor '{}'", space.name),
                             message: format!(
-                                "Ширина коридора «{}» по контуру не превышает {:.2} м. Корпоративный минимум — {:.2} м.",
+                                "The outline of corridor '{}' is at most {:.2} m wide. The project requires at least {:.2} m.",
                                 space.name, width, config.min_corridor_width_m
                             ),
                             entity_ids: ids.clone(),
@@ -183,9 +183,9 @@ pub fn evaluate_standards(
                         findings.push(StandardFinding {
                             rule_code: "ROOM_AREA_TOO_SMALL".to_owned(),
                             severity: ReviewSeverity::Blocker,
-                            title: format!("Площадь помещения «{}» ниже нормы", space.name),
+                            title: format!("Room '{}' falls below the minimum area", space.name),
                             message: format!(
-                                "Помещение '{}' ({}) имеет площадь {:.2} м² при минимальном корпоративном стандарте {:.2} м².",
+                                "Room '{}' ({}) measures {:.2} m². The project requires at least {:.2} m².",
                                 space.name, func_key, area, min_area
                             ),
                             entity_ids: ids,
@@ -219,9 +219,9 @@ pub fn evaluate_standards(
                     findings.push(StandardFinding {
                         rule_code: "MEP_DISCONNECTED".to_owned(),
                         severity: ReviewSeverity::Blocker,
-                        title: format!("Разорвана инженерная сеть «{}»", sys.name),
+                        title: format!("Disconnected system '{}'", sys.name),
                         message: format!(
-                            "Система '{}' разбита на {} несвязанных компонент(ы). Все участки трассы должны быть соединены.",
+                            "System '{}' has {} disconnected components. All segments must connect.",
                             sys.name,
                             sys.connected_components.len()
                         ),

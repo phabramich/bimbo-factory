@@ -56,6 +56,8 @@ pub struct FactoryHealthResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SeedDemoRequest {
     #[serde(default)]
+    pub plumbing: bool,
+    #[serde(default)]
     pub reset: bool,
 }
 
@@ -741,19 +743,19 @@ fn read_mr_detail(
 
     let mut blocked_reasons = Vec::new();
     if ctx.mr.status != MergeRequestStatus::Open {
-        blocked_reasons.push(format!("MR уже находится в статусе {:?}", ctx.mr.status));
+        blocked_reasons.push(format!("The merge request is already {:?}", ctx.mr.status));
     }
     if target_dirty.is_dirty {
         blocked_reasons.push(format!(
-            "В целевой ветке «{}» есть несохранённые в коммите правки Studio",
+            "Target branch '{}' has uncommitted Studio edits.",
             ctx.mr.target_branch
         ));
     }
     if source_dirty.is_dirty {
-        blocked_reasons.push("Сохраните черновик исходной ветки перед слиянием.".into());
+        blocked_reasons.push("Commit the source branch draft before merging.".into());
     }
     if ctx.mr.base_commit == ctx.mr.head_commit && !source_dirty.is_dirty {
-        blocked_reasons.push("Ветки указывают на один коммит.".into());
+        blocked_reasons.push("Both branches point to the same commit.".into());
     }
     if state.automatic_checks {
         match &latest_gate_run {
@@ -762,9 +764,10 @@ fn read_mr_detail(
                     && (run.base_commit != ctx.mr.base_commit
                         || run.head_commit != ctx.mr.head_commit) =>
             {
-                blocked_reasons.push("После проверки ветки изменились. Перезапустите CI.".into());
+                blocked_reasons
+                    .push("Branches changed after the last run. Run checks again.".into());
             }
-            None => blocked_reasons.push("Гейты проверки ещё не запускались".to_owned()),
+            None => blocked_reasons.push("Checks have not run yet.".to_owned()),
             Some(run) => {
                 for gate in &run.gates {
                     if gate.blocking && gate.status == GateStatus::Fail {
@@ -784,19 +787,19 @@ fn read_mr_detail(
         .count();
     if open_human_blockers > 0 {
         blocked_reasons.push(format!(
-            "Есть открытые Blocker-замечания ревьюверов ({open_human_blockers})"
+            "Unresolved blocking comments ({open_human_blockers})"
         ));
     }
 
     if !ctx.conflicts.is_empty() {
         blocked_reasons.push(format!(
-            "Обнаружены 3-way конфликты ({})",
+            "Three-way merge conflicts ({})",
             ctx.conflicts.len()
         ));
     }
     if !ctx.merge_validation_errors.is_empty() {
         blocked_reasons.push(format!(
-            "Объединённая модель не проходит валидацию ({} ошибок)",
+            "Merged model validation failed ({} errors)",
             ctx.merge_validation_errors.len()
         ));
     }
@@ -839,8 +842,16 @@ pub async fn seed_demo(
     State(state): State<FactoryState>,
     req: Option<Json<SeedDemoRequest>>,
 ) -> Result<Json<DemoSeedResult>, FactoryApiError> {
-    let reset = req.map(|r| r.reset).unwrap_or(false);
-    let res = seed_demo_repo(&state, reset)?;
+    let Json(req) = req.unwrap_or_default();
+    let res = tokio::task::spawn_blocking(move || {
+        if req.plumbing {
+            crate::seed_plumbing_demo(&state)
+        } else {
+            seed_demo_repo(&state, req.reset)
+        }
+    })
+    .await
+    .map_err(|e| factory_vcs::VcsError::Storage(e.to_string()))??;
     Ok(Json(res))
 }
 
@@ -1161,7 +1172,7 @@ pub async fn sync_branch(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "WORKSPACE_DIRTY",
-            "Рабочая копия изменилась. Проверьте и сохраните черновик перед синхронизацией.",
+            "The workspace has changed. Review and commit the draft before syncing.",
         ));
     }
     match three_way_merge(&lca_model, &src_model, &tgt_model, &BTreeMap::new())? {
@@ -1172,7 +1183,7 @@ pub async fn sync_branch(
                     || vcs.get_branch(&repo_id, &target_name)? != target_branch
                 {
                     return Err(VcsError::MergeBlocked(
-                        "Ветки изменились. Повторите синхронизацию.".into(),
+                        "Branches have changed. Sync again.".into(),
                     )
                     .into());
                 }
@@ -1207,7 +1218,7 @@ pub async fn sync_branch(
             status: StatusCode::UNPROCESSABLE_ENTITY,
             body: crate::error::ApiErrorBody {
                 code: "MERGE_VALIDATION_FAILED".to_owned(),
-                message: "Слияние нарушает инварианты модели".to_owned(),
+                message: "The merge would violate model invariants.".to_owned(),
                 errors,
                 details: None,
             },
@@ -1258,7 +1269,7 @@ pub async fn create_branch(
                 return Err(FactoryApiError::new(
                     StatusCode::CONFLICT,
                     "REVISION_CONFLICT",
-                    "Черновик уже изменился. Обновите список веток.",
+                    "The draft has changed. Refresh the branch list.",
                 ));
             }
             snapshot
@@ -1314,7 +1325,7 @@ pub async fn delete_branch(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "WORKSPACE_DIRTY",
-            "В ветке есть черновик. Сохраните изменения или явно сбросьте их перед удалением.",
+            "Commit or discard the draft before deleting the branch.",
         ));
     }
     // Keep the VCS lock until deletion completes. A clean workspace can be
@@ -1326,7 +1337,7 @@ pub async fn delete_branch(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "REVISION_CONFLICT",
-            "В Studio появилась новая правка. Удаление ветки отменено.",
+            "A new Studio edit prevented branch deletion.",
         ));
     }
     vcs.delete_branch(&repo.id, &req.branch)?;
@@ -1346,7 +1357,7 @@ pub async fn apply_intent_to_branch(
     };
     if branch.protected {
         return Err(VcsError::ProtectedBranch(format!(
-            "ветка '{}' доступна только для чтения — создайте рабочую ветку",
+            "Branch '{}' is read-only. Create a working branch.",
             branch.name
         ))
         .into());
@@ -1429,7 +1440,7 @@ pub async fn create_commit(
     };
     if branch.protected {
         return Err(VcsError::ProtectedBranch(format!(
-            "прямой коммит в защищённую ветку '{}' запрещён — используйте Merge Request",
+            "Branch '{}' is protected. Open a merge request.",
             branch.name
         ))
         .into());
@@ -1451,7 +1462,7 @@ pub async fn create_commit(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "REVISION_CONFLICT",
-            "Черновик изменился с момента открытия страницы. Проверьте изменения перед коммитом.",
+            "The draft has changed since you opened this page. Review it before committing.",
         ));
     }
 
@@ -1469,7 +1480,7 @@ pub async fn create_commit(
             return Err(FactoryApiError::new(
                 StatusCode::BAD_REQUEST,
                 "EMPTY_COMMIT",
-                "В рабочей области ветки нет незафиксированных изменений",
+                "The branch workspace has no uncommitted changes.",
             ));
         }
     }
@@ -1856,7 +1867,7 @@ fn stale_draft() -> FactoryApiError {
     FactoryApiError::new(
         StatusCode::CONFLICT,
         "STALE_REVIEW",
-        "Ветка или черновик изменились. Обновите сравнение.",
+        "The branch or draft has changed. Refresh the comparison.",
     )
 }
 
@@ -1938,7 +1949,7 @@ pub async fn design(
 ) -> Result<Json<Value>, FactoryApiError> {
     if req.query.revision.is_some() || req.query.base_revision.is_some() {
         return Err(VcsError::InvalidArgument(
-            "Укажите версии через base и head либо номер MR.".into(),
+            "Specify base and head or a merge request number.".into(),
         )
         .into());
     }
@@ -1959,7 +1970,7 @@ pub async fn design(
                 return Err(FactoryApiError::new(
                     StatusCode::CONFLICT,
                     "STALE_REVIEW",
-                    "Модель изменилась. Откройте MR заново.",
+                    "The model has changed. Reopen the merge request.",
                 ));
             }
             (
@@ -2028,7 +2039,7 @@ fn review_for_render(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "STALE_REVIEW",
-            "За время загрузки 3D модель изменилась. Обновите страницу для сравнения.",
+            "The model changed while loading the 3D view. Refresh the comparison.",
         ));
     }
     Ok(snap)
@@ -2235,14 +2246,14 @@ fn publish_autofix(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "STALE_REVIEW",
-            "Перед автоисправлением запустите проверки для текущих версий и настроек.",
+            "Run checks with the current versions and settings before applying fixes.",
         ));
     }
     if branch.head_commit != mr.head_commit {
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "STALE_REVIEW",
-            "Обновите проверки перед автоисправлением",
+            "Run checks again before applying fixes.",
         ));
     }
     state.sync_workspace_checked(&branch.workspace_doc_id, model, actor, Some(revision))?;
@@ -2283,7 +2294,7 @@ pub async fn apply_thread_fix(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "MR_NOT_OPEN",
-            "Невозможно применить фикс к закрытому/слитому MR",
+            "Only open merge requests can receive fixes.",
         ));
     }
 
@@ -2294,7 +2305,7 @@ pub async fn apply_thread_fix(
             StatusCode::CONFLICT,
             "WORKSPACE_DIRTY",
             format!(
-                "В рабочей области ветки '{}' есть незакоммиченные правки в 3D Studio (+{} ~{} -{}). Закоммитьте или сбросьте их перед применением авто-фикса.",
+                "Branch '{}' has uncommitted Studio edits (+{} ~{} -{}). Commit or discard them before applying the fix.",
                 branch.name, dirty.added, dirty.modified, dirty.deleted
             ),
         )
@@ -2305,14 +2316,14 @@ pub async fn apply_thread_fix(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "THREAD_NOT_OPEN",
-            "Замечание уже закрыто",
+            "This discussion is already resolved.",
         ));
     }
     let intent_val = thread.suggested_intent.ok_or_else(|| {
         FactoryApiError::new(
             StatusCode::BAD_REQUEST,
             "NO_SUGGESTED_FIX",
-            "У этого треда нет автоматического исправления",
+            "No automatic fix is available for this discussion.",
         )
     })?;
     let intent: Intent =
@@ -2370,7 +2381,7 @@ pub async fn apply_all_fixes(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "MR_NOT_OPEN",
-            "Невозможно применить фиксы к закрытому/слитому MR",
+            "Only open merge requests can receive fixes.",
         ));
     }
 
@@ -2381,7 +2392,7 @@ pub async fn apply_all_fixes(
             StatusCode::CONFLICT,
             "WORKSPACE_DIRTY",
             format!(
-                "В рабочей области ветки '{}' есть незакоммиченные правки в 3D Studio (+{} ~{} -{}). Закоммитьте или сбросьте их перед применением авто-фиксов.",
+                "Branch '{}' has uncommitted Studio edits (+{} ~{} -{}). Commit or discard them before applying fixes.",
                 branch.name, dirty.added, dirty.modified, dirty.deleted
             ),
         )
@@ -2454,12 +2465,12 @@ pub async fn apply_all_fixes(
         return Err(FactoryApiError::new(
             StatusCode::BAD_REQUEST,
             "NO_APPLICABLE_FIXES",
-            "Нет доступных автоматических фиксов для открытых тредов",
+            "No automatic fixes are available for the open discussions.",
         ));
     }
 
     let commit_msg = format!(
-        "fix(ai): применено {} авто-фиксов по замечаниям CI/AI",
+        "fix(review): apply {} suggested fixes",
         applied_thread_ids.len()
     );
     let intent_summary = applied_summaries.join("; ");
@@ -2492,7 +2503,7 @@ pub async fn merge_mr(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "MR_NOT_OPEN",
-            format!("MR !{number} уже имеет статус {:?}", mr.status),
+            format!("MR !{number} is already {:?}", mr.status),
         ));
     };
     if body
@@ -2507,7 +2518,7 @@ pub async fn merge_mr(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "STALE_REVIEW",
-            "После открытия MR одна из веток изменилась. Обновите страницу и проверьте изменения.",
+            "A branch changed after you opened the merge request. Refresh and review the changes.",
         ));
     }
     if !ctx.conflicts.is_empty() {
@@ -2515,7 +2526,7 @@ pub async fn merge_mr(
             StatusCode::CONFLICT,
             "MERGE_CONFLICTS",
             format!(
-                "Осталось конфликтов — {}. Выберите решение для каждой сущности",
+                "Remaining conflicts ({}). Choose a resolution for each element.",
                 ctx.conflicts.len()
             ),
         )
@@ -2528,7 +2539,7 @@ pub async fn merge_mr(
         state.branch_dirty_status(&repo_id, &target.head_commit, &target.workspace_doc_id)?;
     if dirty.is_dirty {
         return Err(FactoryApiError::new(StatusCode::CONFLICT, "WORKSPACE_DIRTY",
-            format!("Слияние затронет черновик «{}». Сначала сохраните его в отдельной ветке или сбросьте.", target.name))
+            format!("Merging would affect the draft on '{}'. Save it on a separate branch or discard it first.", target.name))
             .with_details(json!(dirty)));
     }
     let standards = state.lock_vcs()?.get_standards(&repo_id)?;
@@ -2537,7 +2548,7 @@ pub async fn merge_mr(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "EMPTY_MERGE",
-            "В ветках один и тот же коммит.",
+            "Both branches point to the same commit.",
         ));
     }
     if state.automatic_checks {
@@ -2556,7 +2567,7 @@ pub async fn merge_mr(
                 StatusCode::CONFLICT,
                 "MERGE_BLOCKED_BY_GATES",
                 format!(
-                    "Слияние заблокировано проверками объединённой модели. {}",
+                    "Checks on the merged model blocked the merge. {}",
                     failed.join("; ")
                 ),
             )
@@ -2587,7 +2598,7 @@ pub async fn merge_mr(
             return Err(FactoryApiError::new(
                 StatusCode::CONFLICT,
                 "MERGE_BLOCKED_BY_THREADS",
-                "Слияние заблокировано открытым замечанием ревьювера",
+                "A reviewer has an unresolved blocking comment.",
             ));
         }
         // Studio uses a separate mutex/database. The revision is compared again
@@ -2762,7 +2773,7 @@ pub async fn upload_asset(
         return Err(FactoryApiError::new(
             StatusCode::BAD_REQUEST,
             "EMPTY_ASSET",
-            "Файл ассета пуст",
+            "Empty asset file",
         ));
     }
     let format = query
@@ -3078,7 +3089,7 @@ pub async fn instantiate_family_on_branch(
     };
     if branch.protected {
         return Err(VcsError::ProtectedBranch(format!(
-            "ветка '{}' доступна только для чтения — создайте рабочую ветку",
+            "Branch '{}' is read-only. Create a working branch.",
             branch.name
         ))
         .into());
@@ -3092,7 +3103,7 @@ pub async fn instantiate_family_on_branch(
             let blob = state
                 .lock_vcs()?
                 .get_factory_asset(sha)?
-                .ok_or_else(|| VcsError::NotFound(format!("Не найден файл семейства {sha}")))?;
+                .ok_or_else(|| VcsError::NotFound(format!("Family file {sha} not found")))?;
             state.engine.put_asset(&blob.meta.format, &blob.data)?;
         }
     }
@@ -3152,7 +3163,7 @@ pub async fn instantiate_family_on_branch(
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| {
                 format!(
-                    "feat(library): вставлено семейство «{}» ({})",
+                    "feat(library): insert family '{}' ({})",
                     instance_name, family.slug
                 )
             });

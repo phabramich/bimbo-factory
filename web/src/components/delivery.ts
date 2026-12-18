@@ -1,3 +1,4 @@
+import { tx } from '../i18n';
 import { api, type BuildArtifactRecord } from '../api';
 import { esc } from './format';
 
@@ -14,36 +15,36 @@ interface Manifest {
 
 async function verifiedFile(slug: string, file: Entry) {
   const response = await fetch(api.artifactDownloadUrl(slug, file.id));
-  if (!response.ok) throw new Error(`Не удалось получить ${file.filename} (${response.status})`);
+  if (!response.ok) throw new Error(`${tx("Could not retrieve")} ${file.filename} (${response.status})`);
   const bytes = await response.arrayBuffer();
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   const hex = Array.from(hash, (n) => n.toString(16).padStart(2, '0')).join('');
   if (bytes.byteLength !== file.sizeBytes || file.sha256 !== hex) {
-    throw new Error(`Не совпадает размер или SHA-256 файла ${file.filename}. Архив не создан.`);
+    throw new Error(`${tx("File size or SHA-256 mismatch")} ${file.filename}. ${tx("Archive not created.")}`);
   }
   return new Uint8Array(bytes);
 }
 
 async function downloadPackage(slug: string, record: BuildArtifactRecord, button: HTMLButtonElement) {
-  if (!crypto.subtle) throw new Error('Для проверки SHA-256 откройте Factory через HTTPS или localhost.');
+  if (!crypto.subtle) throw new Error(tx("Use HTTPS or localhost to verify SHA-256."));
   const raw = await verifiedFile(slug, record);
   const manifest: Manifest = JSON.parse(new TextDecoder().decode(raw));
   if (manifest.format !== 'bimbo-factory-package' || manifest.version !== 1 ||
       manifest.repoSlug !== slug || manifest.gateRunId !== (record.gateRunId ?? null)) {
-    throw new Error('Состав комплекта не соответствует сборке.');
+    throw new Error(tx("The package contents differ from the build."));
   }
-  if (manifest.warnings.length && !window.confirm(`${manifest.warnings.join('\n')}\nСкачать комплект?`)) return;
+  if (manifest.warnings.length && !window.confirm(`${manifest.warnings.join('\n')}\n${tx("Download package?")}`)) return;
 
   const files: Record<string, Uint8Array> = { [record.filename]: raw };
   let n = 0;
   for (const entry of manifest.files) {
     if (!/^[\w.-]+$/.test(entry.filename) || entry.filename.startsWith('.') || entry.filename in files) {
-      throw new Error('Некорректное или повторное имя файла в комплекте.');
+      throw new Error(tx("Invalid or duplicate file name in package."));
     }
-    button.textContent = `Проверка ${++n}/${manifest.files.length}`;
+    button.textContent = `${tx("Check")} ${++n}/${manifest.files.length}`;
     files[entry.filename] = await verifiedFile(slug, entry);
   }
-  button.textContent = 'Упаковка…';
+  button.textContent = tx("Packing…");
   const { zip } = await import('fflate');
   const blob = await new Promise<Blob>((resolve, reject) => {
     zip(files, { level: 4 }, (err, data) => {
@@ -60,7 +61,7 @@ async function downloadPackage(slug: string, record: BuildArtifactRecord, button
 
 export function packageButton(record: BuildArtifactRecord | undefined): string {
   return record?.kind === 'manifest'
-    ? `<button type="button" class="btn btn-sm btn-primary" data-package="${esc(record.id)}" title="Скачать весь комплект с проверкой SHA-256">Скачать ZIP</button>`
+    ? `<button type="button" class="btn btn-sm btn-primary" data-package="${esc(record.id)}" title="${tx("Download all files and verify SHA-256")}">${tx("Download ZIP")}</button>`
     : '';
 }
 

@@ -1,3 +1,4 @@
+import { tx } from '../i18n';
 import { api, type BranchView } from '../api';
 import { esc } from './format';
 import type { PageContext } from '../pages/repos';
@@ -9,13 +10,13 @@ export function openCommit(
   const d = branch.dirty;
   host.innerHTML = `<dialog class="modal commit-dialog" aria-labelledby="commit-title">
     <form>
-      <h3 id="commit-title">Коммит в ${esc(branch.name)}</h3>
-      <p class="meta">Изменения Studio · добавлено ${d.added}, изменено ${d.modified}, удалено ${d.deleted}</p>
-      <label>Сообщение коммита<input class="input" id="cm-msg" required value="Правки из Studio" /></label>
-      <label>Автор<input class="input" id="cm-author" value="architect" /></label>
+      <h3 id="commit-title">${tx("Commit to")} ${esc(branch.name)}</h3>
+      <p class="meta">${tx("Studio edits · added")} ${d.added}, ${tx("changed")} ${d.modified}, ${tx("deleted")} ${d.deleted}</p>
+      <label>${tx("Commit message")}<input class="input" id="cm-msg" required value="${tx("Edits from Studio")}" /></label>
+      <label>${tx("Author")}<input class="input" id="cm-author" value="architect" /></label>
       <div role="alert" class="blocked"></div>
-      <div class="actions-row"><button type="button" class="btn" id="m-cancel">Отмена</button>
-        <button type="submit" class="btn btn-primary" id="m-ok">Закоммитить</button></div>
+      <div class="actions-row"><button type="button" class="btn" id="m-cancel">${tx("Cancel")}</button>
+        <button type="submit" class="btn btn-primary" id="m-ok">${tx("Commit changes")}</button></div>
     </form>
   </dialog>`;
   const dialog = host.querySelector('dialog')!;
@@ -30,13 +31,13 @@ export function openCommit(
     event.preventDefault();
     if (save.disabled) return;
     if (!message.value.trim()) {
-      error.textContent = 'Введите сообщение коммита.';
+      error.textContent = tx("Enter a commit message.");
       message.focus();
       return;
     }
     error.textContent = '';
     save.disabled = cancel.disabled = true;
-    save.textContent = 'Сохраняем…';
+    save.textContent = tx("Saving…");
     try {
       const commit = await api.createCommit(slug, {
         branch: branch.name, message: message.value.trim(),
@@ -44,11 +45,11 @@ export function openCommit(
         expectedRevision: d.liveRevision, expectedHeadCommit: branch.headCommit,
       });
       dialog.close();
-      ctx.toast(`Коммит ${commit.hash.slice(0, 8)} сохранён в ${branch.name}`);
+      ctx.toast(`${tx("Commit")} ${commit.hash.slice(0, 8)} ${tx("saved to")} ${branch.name}`);
     } catch (err) {
       error.textContent = String(err);
       save.disabled = cancel.disabled = false;
-      save.textContent = 'Закоммитить';
+      save.textContent = tx("Commit changes");
       return;
     }
     if (host.isConnected) await refresh();

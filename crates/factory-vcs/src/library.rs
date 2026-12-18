@@ -19,28 +19,28 @@ fn static_ahu_shape_and_connectors() -> (ShapeAsset, Vec<ConnectorDef>, Vec<Libr
     let materials = vec![
         LibraryMaterialSpec {
             id: "mat:lib_steel_panel".to_owned(),
-            name: "Сталь корпусная (библиотека)".to_owned(),
+            name: "Casing steel (library)".to_owned(),
             category: MaterialCategory::Steel,
             color: "#546E7A".to_owned(),
             opacity: 1.0,
         },
         LibraryMaterialSpec {
             id: "mat:lib_anthracite".to_owned(),
-            name: "Сталь антрацит (библиотека)".to_owned(),
+            name: "Anthracite steel (library)".to_owned(),
             category: MaterialCategory::Steel,
             color: "#263238".to_owned(),
             opacity: 1.0,
         },
         LibraryMaterialSpec {
             id: "mat:lib_accent_blue".to_owned(),
-            name: "Панель автоматики синяя (библиотека)".to_owned(),
+            name: "Blue control panel (library)".to_owned(),
             category: MaterialCategory::Finish,
             color: "#1E88E5".to_owned(),
             opacity: 1.0,
         },
         LibraryMaterialSpec {
             id: "mat:lib_galvanized".to_owned(),
-            name: "Оцинкованная сталь (библиотека)".to_owned(),
+            name: "Galvanized steel (library)".to_owned(),
             category: MaterialCategory::Aluminum,
             color: "#90A4AE".to_owned(),
             opacity: 1.0,
@@ -145,8 +145,8 @@ pub fn default_family_records() -> Vec<FamilyRecord> {
     let ahu = FamilyRecord {
         id: "fam:hvac-ahu-compact".to_owned(),
         slug: "hvac-ahu-compact".to_owned(),
-        name: "Приточно-вытяжная установка ПВУ-800 (Рекуператор)".to_owned(),
-        description: "Фиксированное корпоративное MEP-семейство приточно-вытяжной установки производительностью 800 м³/ч с виброопорами, шкафом автоматики и двумя патрубками Ø200 мм.".to_owned(),
+        name: "AHU-800 with heat recovery".to_owned(),
+        description: "Air handling unit rated at 800 m³/h, with vibration isolators, a control cabinet and two 200 mm duct connections.".to_owned(),
         category: ComponentCategory::HvacEquipment,
         hosting: HostingMode::Floor,
         kind: FamilyKind::Static,
@@ -170,8 +170,8 @@ pub fn default_family_records() -> Vec<FamilyRecord> {
     let kitchen = FamilyRecord {
         id: "fam:param-kitchen-module".to_owned(),
         slug: "param-kitchen-module".to_owned(),
-        name: "Параметрический кухонный модуль (Кухня-линия)".to_owned(),
-        description: "Параметрическое архитектурно-технологическое семейство линейного кухонного гарнитура с настройкой ширины, глубины, высоты столешницы, числа секций, верхних шкафов и мокрой зоны с коннекторами ХВС/К1.".to_owned(),
+        name: "Linear kitchen".to_owned(),
+        description: "Adjust the cabinet layout and worktop dimensions. Optional wall units and sink with cold water and waste connections.".to_owned(),
         category: ComponentCategory::Casework,
         hosting: HostingMode::Floor,
         kind: FamilyKind::Parametric,
@@ -187,69 +187,69 @@ pub fn default_family_records() -> Vec<FamilyRecord> {
         params_schema: vec![
             FamilyParamDef {
                 key: "widthM".to_owned(),
-                label: "Общая длина гарнитура".to_owned(),
+                label: "Overall length".to_owned(),
                 param_type: FamilyParamType::Number,
-                unit: Some("м".to_owned()),
+                unit: Some("m".to_owned()),
                 min: Some(1.2),
                 max: Some(4.8),
                 step: Some(0.3),
                 default_value: json!(2.4),
-                description: "Линейный габарит кухонной линии вдоль стены (1.2 – 4.8 м)".to_owned(),
+                description: "Length along the wall (1.2–4.8 m)".to_owned(),
             },
             FamilyParamDef {
                 key: "depthM".to_owned(),
-                label: "Глубина столешницы".to_owned(),
+                label: "Worktop depth".to_owned(),
                 param_type: FamilyParamType::Number,
-                unit: Some("м".to_owned()),
+                unit: Some("m".to_owned()),
                 min: Some(0.55),
                 max: Some(0.80),
                 step: Some(0.05),
                 default_value: json!(0.60),
-                description: "Глубина нижних тумб и столешницы (0.55 – 0.80 м)".to_owned(),
+                description: "Depth of the base units and worktop (0.55–0.80 m)".to_owned(),
             },
             FamilyParamDef {
                 key: "counterHeightM".to_owned(),
-                label: "Высота столешницы".to_owned(),
+                label: "Worktop height".to_owned(),
                 param_type: FamilyParamType::Number,
-                unit: Some("м".to_owned()),
+                unit: Some("m".to_owned()),
                 min: Some(0.80),
                 max: Some(0.95),
                 step: Some(0.05),
                 default_value: json!(0.85),
-                description: "Эргономическая отметка верха столешницы (0.80 – 0.95 м)".to_owned(),
+                description: "Height to the top of the worktop (0.80–0.95 m)".to_owned(),
             },
             FamilyParamDef {
                 key: "sections".to_owned(),
-                label: "Количество секций".to_owned(),
+                label: "Cabinets".to_owned(),
                 param_type: FamilyParamType::Integer,
-                unit: Some("шт".to_owned()),
+                unit: Some("pcs".to_owned()),
                 min: Some(2.0),
                 max: Some(8.0),
                 step: Some(1.0),
                 default_value: json!(4),
-                description: "Число модульных тумб/шкафов по ширине (2 – 8)".to_owned(),
+                description: "Number of cabinets along the wall (2–8)".to_owned(),
             },
             FamilyParamDef {
                 key: "includeUpperCabinets".to_owned(),
-                label: "Верхние навесные шкафы".to_owned(),
+                label: "Wall units".to_owned(),
                 param_type: FamilyParamType::Boolean,
                 unit: None,
                 min: None,
                 max: None,
                 step: None,
                 default_value: json!(true),
-                description: "Добавлять верхний ярус навесных шкафов".to_owned(),
+                description: "Include a row of wall units".to_owned(),
             },
             FamilyParamDef {
                 key: "includeSinkZone".to_owned(),
-                label: "Зона мойки + коннекторы ВК".to_owned(),
+                label: "Sink and plumbing".to_owned(),
                 param_type: FamilyParamType::Boolean,
                 unit: None,
                 min: None,
                 max: None,
                 step: None,
                 default_value: json!(true),
-                description: "Включить чашу мойки, смеситель и точки подключения ХВС и канализации".to_owned(),
+                description: "Include a sink, tap and connections for cold water and drainage".to_owned(),
             },
         ],
         definition: json!({
@@ -355,28 +355,28 @@ fn kitchen_materials() -> Vec<LibraryMaterialSpec> {
     vec![
         LibraryMaterialSpec {
             id: "mat:lib_anthracite".to_owned(),
-            name: "Сталь антрацит (библиотека)".to_owned(),
+            name: "Anthracite steel (library)".to_owned(),
             category: MaterialCategory::Steel,
             color: "#263238".to_owned(),
             opacity: 1.0,
         },
         LibraryMaterialSpec {
             id: "mat:lib_oak".to_owned(),
-            name: "Дуб натуральный (библиотека)".to_owned(),
+            name: "Natural oak (library)".to_owned(),
             category: MaterialCategory::Timber,
             color: "#C89D70".to_owned(),
             opacity: 1.0,
         },
         LibraryMaterialSpec {
             id: "mat:lib_quartz_white".to_owned(),
-            name: "Кварц матовый белый (библиотека)".to_owned(),
+            name: "Matt white quartz (library)".to_owned(),
             category: MaterialCategory::Finish,
             color: "#ECEFF1".to_owned(),
             opacity: 1.0,
         },
         LibraryMaterialSpec {
             id: "mat:lib_galvanized".to_owned(),
-            name: "Оцинкованная сталь (библиотека)".to_owned(),
+            name: "Galvanized steel (library)".to_owned(),
             category: MaterialCategory::Aluminum,
             color: "#90A4AE".to_owned(),
             opacity: 1.0,
@@ -543,13 +543,13 @@ fn evaluate_kitchen_parametric(
     });
 
     let type_name = format!(
-        "Кухня-линия {:.1}м ({} секц.{})",
+        "Linear kitchen {:.1} m ({} units{})",
         width,
         sections,
         if include_upper {
-            ", верх+низ"
+            ", with wall units"
         } else {
-            ", низ"
+            ", base only"
         }
     );
 

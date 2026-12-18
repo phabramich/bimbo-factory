@@ -1,3 +1,4 @@
+import { language, tx } from '../i18n';
 import { icon } from './icons';
 import type { ArtifactKind, GateStatus, Point3, ReviewSeverity } from '../api';
 
@@ -7,7 +8,7 @@ export function esc(s: string): string {
 
 export function fmtDate(ms: number): string {
   if (!ms) return '';
-  return new Date(ms).toLocaleString('ru-RU', {
+  return new Date(ms).toLocaleString(language, {
     day: '2-digit',
     month: '2-digit',
     hour: '2-digit',
@@ -27,9 +28,9 @@ export function deltaClass(v: number): string {
 }
 
 const results: Record<GateStatus, string> = {
-  pass: 'Пройдено',
-  warn: 'Предупреждения',
-  fail: 'Ошибки',
+  pass: tx("Passed"),
+  warn: tx("Warnings"),
+  fail: tx("Failures"),
 };
 
 export function gateIcon(status: GateStatus): string {
@@ -39,27 +40,27 @@ export function gateIcon(status: GateStatus): string {
 export function shortGateName(id: string, fallbackName?: string): string {
   switch (id) {
     case 'schema':
-      return 'Схема';
+      return tx("Schema");
     case 'clashes':
-      return 'Коллизии';
+      return tx("Clashes");
     case 'standards':
-      return 'Стандарты';
+      return tx("Standards");
     case 'norms':
-      return 'Нормы';
+      return tx("Building codes");
     case 'ai_review':
-      return 'Разбор ТЭП';
+      return tx("Design metrics");
     default:
       return fallbackName ?? id;
   }
 }
 
 export function gateStatusBadge(status?: GateStatus | null): string {
-  if (!status) return '<span class="meta">Нет проверок</span>';
+  if (!status) return `<span class="meta">${tx("No checks")}</span>`;
   return `<span class="result ${status}">${icon(status)}${results[status]}</span>`;
 }
 
 export function mrStatusBadge(status: string): string {
-  return `<span class="meta">${status === 'merged' ? 'Слит' : status === 'closed' ? 'Закрыт' : 'Открыт'}</span>`;
+  return `<span class="meta">${status === 'merged' ? tx("Merged") : status === 'closed' ? tx("Closed") : tx("Open")}</span>`;
 }
 
 export function actorBadge(actorType: string, author: string): string {
@@ -69,23 +70,23 @@ export function actorBadge(actorType: string, author: string): string {
 export function sourceLabel(src: string): string {
   switch (src) {
     case 'ciClash':
-      return 'Коллизия';
+      return tx("Clash");
     case 'ciStandard':
-      return 'Стандарт';
+      return tx("Standard");
     case 'ciNorm':
-      return 'Нормы';
+      return tx("Building codes");
     case 'aiReviewer':
-      return 'ИИ-ревью';
+      return tx("AI review");
     default:
-      return 'Рецензент';
+      return tx("Reviewer");
   }
 }
 
 export function severityBadge(sev: ReviewSeverity): string {
-  if (sev === 'blocker') return '<span class="badge badge-fail">Блокер</span>';
-  if (sev === 'warning') return '<span class="badge badge-warn">Предупреждение</span>';
-  if (sev === 'suggestion') return '<span class="badge badge-info">Предложение</span>';
-  return '<span class="badge badge-muted">К сведению</span>';
+  if (sev === 'blocker') return `<span class="badge badge-fail">${tx("Blocker")}</span>`;
+  if (sev === 'warning') return `<span class="badge badge-warn">${tx("Warning")}</span>`;
+  if (sev === 'suggestion') return `<span class="badge badge-info">${tx("Suggestion")}</span>`;
+  return `<span class="badge badge-muted">${tx("Info")}</span>`;
 }
 
 export function buildMr3dLink(
@@ -110,10 +111,10 @@ export function buildMr3dLink(
 }
 
 export function fmtBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 Б';
-  if (bytes < 1024) return `${bytes} Б`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} МБ`;
+  if (!Number.isFinite(bytes) || bytes < 0) return `0 ${tx("B")}`;
+  if (bytes < 1024) return `${bytes} ${tx("B")}`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} ${tx("KB")}`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} ${tx("MB")}`;
 }
 
 export function artifactKindBadge(kind: ArtifactKind): string {
@@ -123,23 +124,23 @@ export function artifactKindBadge(kind: ArtifactKind): string {
     case 'glb':
       return `<span class="badge badge-muted">GLB 3D</span>`;
     case 'quantities':
-      return `<span class="badge badge-muted">ТЭП JSON</span>`;
+      return `<span class="badge badge-muted">${tx("Metrics JSON")}</span>`;
     case 'storeySvg':
       return `<span class="badge badge-muted">2D SVG</span>`;
     case 'model':
       return '<span class="badge badge-muted">BIMbo</span>';
     case 'asset':
-      return '<span class="badge badge-muted">Ресурс</span>';
+      return `<span class="badge badge-muted">${tx("Asset")}</span>`;
     case 'scheduleCsv':
-      return '<span class="badge badge-muted">Ведомость CSV</span>';
+      return `<span class="badge badge-muted">${tx("Schedule CSV")}</span>`;
     case 'roomsCsv':
-      return '<span class="badge badge-muted">Экспликация CSV</span>';
+      return `<span class="badge badge-muted">${tx("Room schedule CSV")}</span>`;
     case 'normsReport':
-      return '<span class="badge badge-muted">Нормы JSON</span>';
+      return `<span class="badge badge-muted">${tx("Code checks JSON")}</span>`;
     case 'normsCsv':
-      return '<span class="badge badge-muted">Нормы CSV</span>';
+      return `<span class="badge badge-muted">${tx("Code checks CSV")}</span>`;
     case 'manifest':
-      return '<span class="badge badge-muted">Комплект</span>';
+      return `<span class="badge badge-muted">${tx("Package")}</span>`;
     default:
       return `<span class="badge badge-muted">${esc(kind)}</span>`;
   }

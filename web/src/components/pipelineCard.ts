@@ -1,3 +1,4 @@
+import { tx } from '../i18n';
 import type { ClashReport, GateResult, GateRunRecord, NormFindingItem, NormsReport, Point3, RepoPipelineRun, ReviewSeverity } from '../api';
 import {
   buildMr3dLink,
@@ -85,7 +86,7 @@ function renderGateJobDetails(
     const missing = Array.isArray(details.missingAssets) ? details.missingAssets : [];
     const resources = missing.length
       ? `<div class="card" style="background:var(--amber-bg);overflow-wrap:anywhere">
-      Не найдены файлы по SHA-256. Загрузите их в библиотеку и повторите проверку.
+      ${tx("Missing files. Upload the assets with the listed SHA-256 hashes and check again.")}
       ${missing.map((hash) => `<div class="mono">${esc(String(hash))}</div>`).join('')}
     </div>`
       : '';
@@ -97,9 +98,9 @@ function renderGateJobDetails(
       <table class="table">
         <thead>
           <tr>
-            <th>Код ошибки</th>
-            <th>Сущность</th>
-            <th>Описание</th>
+            <th>${tx("Error code")}</th>
+            <th>${tx("Entity")}</th>
+            <th>${tx("Description")}</th>
             <th>3D</th>
           </tr>
         </thead>
@@ -114,7 +115,7 @@ function renderGateJobDetails(
               <td>
                 ${
                   err.entityId
-                    ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: err.entityId })}">В 3D</a>`
+                    ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, { entityId: err.entityId })}">${tx("View in 3D")}</a>`
                     : '—'
                 }
               </td>
@@ -134,27 +135,27 @@ function renderGateJobDetails(
     const resolvedCount = Array.isArray(report?.resolvedClashes) ? report.resolvedClashes.length : 0;
     const existingCount = Array.isArray(report?.existingClashes) ? report.existingClashes.length : 0;
     const activeClashes = [
-      ...newClashes.map((c) => ({ c, label: 'Новая' })),
-      ...worsenedClashes.map((c) => ({ c, label: 'Ухудшилась' })),
+      ...newClashes.map((c) => ({ c, label: tx("New") })),
+      ...worsenedClashes.map((c) => ({ c, label: tx("Worse") })),
     ];
 
     return `
       <div class="actions-row" style="margin-bottom:10px;gap:8px;">
-        <span class="badge ${newClashes.length > 0 ? 'badge-fail' : 'badge-pass'}">Новых: ${newClashes.length}</span>
-        ${worsenedClashes.length > 0 ? `<span class="badge badge-fail">Ухудшилось: ${worsenedClashes.length}</span>` : ''}
-        <span class="badge badge-info">Устранено: ${resolvedCount}</span>
-        <span class="badge badge-muted">Уже были: ${existingCount}</span>
+        <span class="badge ${newClashes.length > 0 ? 'badge-fail' : 'badge-pass'}">${tx("New clashes")}: ${newClashes.length}</span>
+        ${worsenedClashes.length > 0 ? `<span class="badge badge-fail">${tx("Worsened")}: ${worsenedClashes.length}</span>` : ''}
+        <span class="badge badge-info">${tx("Resolved")}: ${resolvedCount}</span>
+        <span class="badge badge-muted">${tx("Existing")}: ${existingCount}</span>
       </div>
       ${
         activeClashes.length === 0
-          ? `<div class="job-ok-banner">Новых и ухудшившихся 3D-коллизий относительно целевой ветки не обнаружено.</div>`
+          ? `<div class="job-ok-banner">${tx("No new or worsened clashes compared with the target branch.")}</div>`
           : `<table class="table">
                <thead>
                  <tr>
-                   <th>Тип</th>
-                   <th>Элементы</th>
-                   <th>Проникновение</th>
-                   <th>Координаты [x, y, z]</th>
+                   <th>${tx("Type")}</th>
+                   <th>${tx("Elements")}</th>
+                   <th>${tx("Penetration depth")}</th>
+                   <th>${tx("Coordinates")} [x, y, z]</th>
                    <th>3D</th>
                  </tr>
                </thead>
@@ -165,13 +166,13 @@ function renderGateJobDetails(
                    <tr>
                      <td><span class="badge badge-fail">${esc(c.kind)} · ${label}</span></td>
                      <td class="mono">${esc(c.entityA)} × ${esc(c.entityB)}</td>
-                     <td><b>${(c.penetrationM * 1000).toFixed(0)} мм</b> (${c.penetrationM.toFixed(3)} м)</td>
+                     <td><b>${(c.penetrationM * 1000).toFixed(0)} ${tx("mm")}</b> (${c.penetrationM.toFixed(3)} ${tx("m)")}</td>
                      <td class="mono">[${c.point.map((p) => p.toFixed(2)).join(', ')}]</td>
                      <td>
                        <a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
                          point: c.point,
                          entityIds: [c.entityA, c.entityB],
-                       })}">Показать в 3D</a>
+                       })}">${tx("Show in 3D")}</a>
                      </td>
                    </tr>
                  `,
@@ -188,7 +189,7 @@ function renderGateJobDetails(
     if (findings.length === 0) {
       return `
         <div class="job-ok-banner">
-          Нарушений по настроенным правилам нет.
+          ${tx("No violations of the configured rules.")}
         </div>
       `;
     }
@@ -196,11 +197,11 @@ function renderGateJobDetails(
       <table class="table">
         <thead>
           <tr>
-            <th>Статус</th>
-            <th>Правило</th>
-            <th>Нарушение / диагностика</th>
-            <th>Сущности</th>
-            <th>3D / Действия</th>
+            <th>${tx("Status")}</th>
+            <th>${tx("Rule")}</th>
+            <th>${tx("Finding")}</th>
+            <th>${tx("Entities")}</th>
+            <th>3D / ${tx("Actions")}</th>
           </tr>
         </thead>
         <tbody>
@@ -211,7 +212,7 @@ function renderGateJobDetails(
               <td>
                 <div class="actions-row" style="gap:4px;">
                   ${severityBadge(f.severity)}
-                  ${f.blocking && f.severity !== 'blocker' ? `<span class="badge badge-fail">Блокирует</span>` : ''}
+                  ${f.blocking && f.severity !== 'blocker' ? `<span class="badge badge-fail">${tx("Blocking")}</span>` : ''}
                 </div>
               </td>
               <td class="mono">${esc(f.ruleCode)}</td>
@@ -227,12 +228,12 @@ function renderGateJobDetails(
                       ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
                           point: f.point,
                           entityIds: f.entityIds,
-                        })}">В 3D</a>`
+                        })}">${tx("View in 3D")}</a>`
                       : '—'
                   }
                   ${
                     hasWaive
-                      ? `<button class="btn btn-sm quiet" data-waive-rule="${esc(f.ruleCode)}" data-waive-entity="${esc(f.entityIds[0] ?? '')}">Исключить</button>`
+                      ? `<button class="btn btn-sm quiet" data-waive-rule="${esc(f.ruleCode)}" data-waive-entity="${esc(f.entityIds[0] ?? '')}">${tx("Waive")}</button>`
                       : ''
                   }
                 </div>
@@ -247,9 +248,9 @@ function renderGateJobDetails(
   }
 
   if (gate.id === 'norms') {
-    if (details.enabled === false) return '<div class="meta">Проверка отключена в стандартах проекта.</div>';
+    if (details.enabled === false) return `<div class="meta">${tx("This check is disabled in project standards.")}</div>`;
     const report = details['report'] as NormsReport | undefined;
-    if (report?.overallStatus === 'notApplicable') return '<div class="meta">Нет применимых проверок для этой модели.</div>';
+    if (report?.overallStatus === 'notApplicable') return `<div class="meta">${tx("No checks apply to this model.")}</div>`;
     const regressions = (Array.isArray(details['regressions']) ? details['regressions'] : []) as NormFindingItem[];
     const baseline = (Array.isArray(details['baselineFailures']) ? details['baselineFailures'] : []) as NormFindingItem[];
     const allFindings = report?.findings ?? [...regressions, ...baseline];
@@ -259,35 +260,35 @@ function renderGateJobDetails(
     const worsened = new Map(((details.worsened ?? []) as { before: NormFindingItem; after: NormFindingItem }[])
       .map(row => [key(row.after), row.before.measured]));
     const sun = report?.insolation;
-    const site = sun?.worldSource === 'defaultMoscow' ? 'Координаты по умолчанию' : 'Участок';
+    const site = sun?.worldSource === 'defaultMoscow' ? tx("Default coordinates") : tx("Site");
     const location = sun && Number.isFinite(sun.latitudeDeg) && Number.isFinite(sun.longitudeDeg)
       ? ' · ' + site + ' ' + sun.latitudeDeg.toFixed(4) + '°, ' + sun.longitudeDeg.toFixed(4) + '°' : '';
-    const method = report?.methodVersion ? ' · методика v' + report.methodVersion : '';
+    const method = report?.methodVersion ? ` · ${tx("method v")}` + report.methodVersion : '';
 
     return `
       ${
         report
-          ? `<div class="meta">Предварительная проверка${esc(method + location)}</div>
+          ? `<div class="meta">${tx("Preliminary check")}${esc(method + location)}</div>
              <div class="actions-row" style="margin-bottom:10px;gap:8px;flex-wrap:wrap;">
-               <span class="badge badge-muted">Инсоляция: ${report.insolation?.windows?.length ?? 0} окон</span>
-               <span class="badge badge-muted">КЕО: ${report.keo?.spaces?.length ?? 0} помещений</span>
-               <span class="badge badge-muted">Пути эвакуации · проверено ${report.fire.checkedEgressSpaces} · без данных ${report.fire.uncheckedEgressSpaces ?? '—'}</span>
-               <span class="badge badge-muted">Паркинг · зон ${report.parking.checkedZones} · рамп ${report.parking.checkedRamps}</span>
-               <span class="badge ${regressions.length > 0 ? 'badge-fail' : 'badge-pass'}">Новых и ухудшившихся: ${regressions.length}</span>
+               <span class="badge badge-muted">${tx("Sunlight exposure")}: ${report.insolation?.windows?.length ?? 0} ${tx("windows")}</span>
+               <span class="badge badge-muted">${tx("Daylight factor")}: ${report.keo?.spaces?.length ?? 0} ${tx("rooms")}</span>
+               <span class="badge badge-muted">${tx("Escape routes · checked")} ${report.fire.checkedEgressSpaces} · ${tx("missing data")} ${report.fire.uncheckedEgressSpaces ?? '—'}</span>
+               <span class="badge badge-muted">${tx("Parking · zones")} ${report.parking.checkedZones} · ${tx("ramps")} ${report.parking.checkedRamps}</span>
+               <span class="badge ${regressions.length > 0 ? 'badge-fail' : 'badge-pass'}">${tx("New or worsened")}: ${regressions.length}</span>
              </div>`
           : ''
       }
       ${
         allFindings.length === 0
-          ? `<div class="job-ok-banner">Нарушений инженерных норм (Инсоляция · КЕО · Пожарка · Паркинг) не выявлено.</div>`
+          ? `<div class="job-ok-banner">${tx("No violations found in the sunlight, daylight, fire safety or parking checks.")}</div>`
           : `<table class="table">
                <thead>
                  <tr>
-                   <th>Статус</th>
-                   <th>Раздел / Код</th>
-                   <th>Показатель</th>
-                   <th>Сущность</th>
-                   <th>Действия</th>
+                   <th>${tx("Status")}</th>
+                   <th>${tx("Discipline / Code")}</th>
+                   <th>${tx("Metric")}</th>
+                   <th>${tx("Entity")}</th>
+                   <th>${tx("Actions")}</th>
                  </tr>
                </thead>
                <tbody>
@@ -296,16 +297,16 @@ function renderGateJobDetails(
                      const isReg = regKeys.has(key(f));
                      const before = worsened.get(key(f));
                      const isWaived = waived.has(key(f));
-                     const badge = isWaived ? '<span class="badge badge-muted">Исключено</span>'
-                       : before != null ? `<span class="badge badge-fail">Ухудшилось · было ${before.toFixed(2)}</span>`
+                     const badge = isWaived ? `<span class="badge badge-muted">${tx("Waived")}</span>`
+                       : before != null ? `<span class="badge badge-fail">${tx("Worse · previously")} ${before.toFixed(2)}</span>`
                        : f.severity === 'fail'
-                         ? `<span class="badge badge-fail">${isReg ? 'Регрессия' : 'Нарушение'}</span>`
+                         ? `<span class="badge badge-fail">${isReg ? tx("Regression") : tx("Violation")}</span>`
                          : f.severity === 'warn'
-                           ? `<span class="badge badge-warn">Предупреждение</span>`
-                           : `<span class="badge badge-pass">Ок</span>`;
+                           ? `<span class="badge badge-warn">${tx("Warning")}</span>`
+                           : `<span class="badge badge-pass">${tx("OK")}</span>`;
                      const metric =
                        f.measured !== undefined && f.measured !== null && f.limit !== undefined && f.limit !== null
-                         ? `<div class="mono" style="font-size:11.5px;">${f.measured.toFixed(2)} / норма ${f.limit.toFixed(2)}</div>`
+                         ? `<div class="mono" style="font-size:11.5px;">${f.measured.toFixed(2)} / ${tx("requirement")} ${f.limit.toFixed(2)}</div>`
                          : '';
                      return `
                        <tr>
@@ -320,12 +321,12 @@ function renderGateJobDetails(
                                  ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
                                      point: f.point,
                                      entityIds: f.entityIds,
-                                   })}">В 3D</a>`
+                                   })}">${tx("View in 3D")}</a>`
                                  : ''
                              }
                              ${
                                hasWaive && !isWaived && f.severity === 'fail'
-                                 ? `<button class="btn btn-sm quiet" data-waive-rule="${esc(f.ruleCode)}" data-waive-entity="${esc(f.entityIds[0] ?? '')}">Исключить</button>`
+                                 ? `<button class="btn btn-sm quiet" data-waive-rule="${esc(f.ruleCode)}" data-waive-entity="${esc(f.entityIds[0] ?? '')}">${tx("Waive")}</button>`
                                  : ''
                              }
                            </div>
@@ -344,9 +345,9 @@ function renderGateJobDetails(
   const mode = details['mode'];
   const method =
     mode === 'deterministic-heuristic' || mode === 'deterministic'
-      ? 'Расчёт по правилам без языковой модели'
+      ? tx("Rules only, no language model")
       : mode === 'llm+deterministic'
-        ? 'Расчёт по правилам и комментарии языковой модели'
+        ? tx("Rule checks with language model comments")
         : '';
   const notes = (Array.isArray(details['notes']) ? details['notes'] : []) as AiNoteItem[];
   const tep = run.tepDiff;
@@ -356,19 +357,19 @@ function renderGateJobDetails(
     ${
       tep?.grossFloorAreaM2
         ? `<div class="tep-mini-row">
-             <span><b>GFA:</b> ${tep.grossFloorAreaM2.head.toFixed(1)} м² (<span class="${deltaClass(tep.grossFloorAreaM2.delta)}">${fmtDelta(tep.grossFloorAreaM2.delta)}</span>)</span>
-             <span><b>Жилое использование</b> ${tep.residentialAreaM2.head.toFixed(1)} м² (<span class="${deltaClass(tep.residentialAreaM2.delta)}">${fmtDelta(tep.residentialAreaM2.delta)}</span>)</span>
-             <span><b>МОП:</b> ${tep.commonAreaM2.head.toFixed(1)} м² (<span class="${deltaClass(tep.commonAreaM2.delta)}">${fmtDelta(tep.commonAreaM2.delta)}</span>)</span>
-             ${tep.areaCoverage ? `<span>По зонам ${tep.areaCoverage.explicitM2.head.toFixed(1)} м² · по функциям ${tep.areaCoverage.inferredM2.head.toFixed(1)} м² · конфликты ${tep.areaCoverage.conflictingM2.head.toFixed(1)} м²</span>` : ''}
+             <span><b>GFA:</b> ${tep.grossFloorAreaM2.head.toFixed(1)} ${tx("m²")} (<span class="${deltaClass(tep.grossFloorAreaM2.delta)}">${fmtDelta(tep.grossFloorAreaM2.delta)}</span>)</span>
+             <span><b>${tx("Residential use")}</b> ${tep.residentialAreaM2.head.toFixed(1)} ${tx("m²")} (<span class="${deltaClass(tep.residentialAreaM2.delta)}">${fmtDelta(tep.residentialAreaM2.delta)}</span>)</span>
+             <span><b>${tx("Common areas")}:</b> ${tep.commonAreaM2.head.toFixed(1)} ${tx("m²")} (<span class="${deltaClass(tep.commonAreaM2.delta)}">${fmtDelta(tep.commonAreaM2.delta)}</span>)</span>
+             ${tep.areaCoverage ? `<span>${tx("By zone")} ${tep.areaCoverage.explicitM2.head.toFixed(1)} ${tx("m² · by use")} ${tep.areaCoverage.inferredM2.head.toFixed(1)} ${tx("m² · conflicts")} ${tep.areaCoverage.conflictingM2.head.toFixed(1)} ${tx("m²")}</span>` : ''}
              <span><b>K1:</b> ${tep.efficiencyK1.head.toFixed(3)} (<span class="${deltaClass(tep.efficiencyK1.delta)}">${fmtDelta(tep.efficiencyK1.delta, 3)}</span>)</span>
-             <span><b>Сети ОВ:</b> ${tep.mepTotalLengthM.head.toFixed(1)} м (<span class="${deltaClass(tep.mepTotalLengthM.delta)}">${fmtDelta(tep.mepTotalLengthM.delta)}</span>)</span>
+             <span><b>${tx("Building services")}:</b> ${tep.mepTotalLengthM.head.toFixed(1)} ${tx("m")} (<span class="${deltaClass(tep.mepTotalLengthM.delta)}">${fmtDelta(tep.mepTotalLengthM.delta)}</span>)</span>
            </div>`
         : ''
     }
 
     ${
       notes.length === 0
-        ? `<div class="job-ok-banner" style="margin-top:8px;">Дополнительных замечаний нет.</div>`
+        ? `<div class="job-ok-banner" style="margin-top:8px;">${tx("No further comments.")}</div>`
         : `<div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
              ${notes
                .map(
@@ -385,7 +386,7 @@ function renderGateJobDetails(
                        ? `<a class="btn btn-sm" href="${buildMr3dLink(slug, mrNumber, {
                            point: n.point,
                            entityIds: n.entityIds,
-                         })}">В 3D</a>`
+                         })}">${tx("View in 3D")}</a>`
                        : ''
                    }
                  </div>
@@ -437,13 +438,13 @@ export function createPipelineCard(opts: PipelineCardOptions): HTMLElement {
         <div class="actions-row">
           ${
             opts.canRerun && opts.onRerun
-              ? '<button class="btn btn-sm quiet" data-rerun-pipeline>Запустить заново</button>'
+              ? `<button class="btn btn-sm quiet" data-rerun-pipeline>${tx("Run again")}</button>`
               : ''
           }
-          <a class="btn btn-sm quiet" href="${path}/artifacts?gateRunId=${encodeURIComponent(run.id)}">Артефакты</a>
-          <a class="btn btn-sm quiet" href="${buildMr3dLink(slug, mrNumber)}">В 3D</a>
+          <a class="btn btn-sm quiet" href="${path}/artifacts?gateRunId=${encodeURIComponent(run.id)}">${tx("Artifacts")}</a>
+          <a class="btn btn-sm quiet" href="${buildMr3dLink(slug, mrNumber)}">${tx("View in 3D")}</a>
           <button class="btn btn-sm" data-toggle-details aria-expanded="${expanded}">
-            ${expanded ? 'Скрыть отчёт' : 'Отчёт'}
+            ${expanded ? tx("Hide report") : tx("Report")}
           </button>
         </div>
       </div>
@@ -464,7 +465,7 @@ export function createPipelineCard(opts: PipelineCardOptions): HTMLElement {
           ? `<div class="pipeline-job-panel">
           <div class="job-panel-header">
             <strong>${esc(activeGate.summary)}</strong>
-            <span class="meta" title="${esc(run.id)}">${opts.automaticChecks && activeGate.blocking ? 'Обязательная проверка' : 'Рекомендации'} · ${esc(run.id.slice(0, 13))}</span>
+            <span class="meta" title="${esc(run.id)}">${opts.automaticChecks && activeGate.blocking ? tx("Required check") : tx("Recommendations")} · ${esc(run.id.slice(0, 13))}</span>
           </div>
           <div class="table-wrap">${renderGateJobDetails(slug, mrNumber, run, activeGate, Boolean(opts.onWaive))}</div>
         </div>`

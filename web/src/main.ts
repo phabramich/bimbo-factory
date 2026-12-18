@@ -1,3 +1,4 @@
+import { language, languageSelect, tx } from './i18n';
 import './style.css';
 import { esc } from './components/format';
 import { icon } from './components/icons';
@@ -15,15 +16,17 @@ app.innerHTML = `
     <a class="brand" href="#/" aria-label="BIMbo Factory">
       <img alt="BIMbo" width="76" height="19" src="${wordmark}">Factory
     </a>
-    <nav class="breadcrumbs" id="breadcrumbs" aria-label="Путь к разделу"></nav>
-    <nav class="global-links" aria-label="Приложения">
-      <a href="#/library">Библиотека</a>
-      <a href="/studio/?lang=ru" target="_blank" rel="noreferrer">3D Studio ${icon('external')}</a>
+    <nav class="breadcrumbs" id="breadcrumbs" aria-label="${tx("Breadcrumbs")}"></nav>
+    <nav class="global-links" aria-label="${tx("Applications")}">
+      <a href="#/library">${tx("Library")}</a>
+      <a href="/studio/?lang=${language}" target="_blank" rel="noreferrer">3D Studio ${icon('external')}</a>
     </nav>
   </header>
   <main class="container" id="page-root"></main>
   <div id="toast-root" role="status"></div>
 `;
+
+app.querySelector('.global-links')!.append(languageSelect());
 
 const breadcrumbsEl = app.querySelector<HTMLElement>('#breadcrumbs')!;
 const main = app.querySelector<HTMLElement>('#page-root')!;

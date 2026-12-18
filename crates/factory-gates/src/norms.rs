@@ -44,10 +44,10 @@ pub fn evaluate_norms_gate(
         return NormsGateOutcome {
             gate: GateResult {
                 id: "norms".to_owned(),
-                name: "Инженерные нормы (Инсоляция · КЕО · Пожарка · Паркинг)".to_owned(),
+                name: "Building codes (sunlight, daylight, fire safety and parking)".to_owned(),
                 status: GateStatus::Pass,
                 blocking: false,
-                summary: "Проверка инженерных норм отключена в настройках репозитория".to_owned(),
+                summary: "Building code checks are disabled in project settings.".to_owned(),
                 details: json!({ "enabled": false, "report": report }),
             },
             report,
@@ -148,7 +148,7 @@ pub fn evaluate_norms_gate(
                     f.domain,
                     f.message,
                     match (f.measured, f.limit) {
-                        (Some(m), Some(l)) => format!(" (замер: {m:.2}, норма: {l:.2})"),
+                        (Some(m), Some(l)) => format!(" (measured {m:.2}, required {l:.2})"),
                         _ => String::new(),
                     }
                 ),
@@ -168,15 +168,22 @@ pub fn evaluate_norms_gate(
         GateStatus::Pass
     };
     let summary = if head_report.overall_status == NormStatus::NotApplicable {
-        "Нет применимых проверок для этой модели".into()
+        "No applicable checks for this model".into()
     } else {
-        format!("Новых: {}, ухудшений: {}, фоновых: {}, предупреждений: {}, исправлено: {}, исключений: {}",
-            regressions.len()-worsened.len(),worsened.len(),baseline_failures.len(),warn_count,resolved_count,waived_count)
+        format!(
+            "New {}, worsened {}, existing {}, warnings {}, resolved {}, waived {}",
+            regressions.len() - worsened.len(),
+            worsened.len(),
+            baseline_failures.len(),
+            warn_count,
+            resolved_count,
+            waived_count
+        )
     };
 
     let gate = GateResult {
         id: "norms".to_owned(),
-        name: "Инженерные нормы (Инсоляция · КЕО · Пожарка · Паркинг)".to_owned(),
+        name: "Building codes (sunlight, daylight, fire safety and parking)".to_owned(),
         status,
         blocking: cfg.block_on_regressions || cfg.block_on_baseline,
         summary,

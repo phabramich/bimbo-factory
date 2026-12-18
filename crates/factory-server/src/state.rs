@@ -177,7 +177,7 @@ impl FactoryState {
                 };
                 let asset = self.lock_vcs()?.put_factory_asset(
                     filename,
-                    &format!("3D-ассет семейства «{}» (по умолчанию)", saved.name),
+                    &format!("Default 3D asset for {}", saved.name),
                     "glb",
                     "model/gltf-binary",
                     &saved.tags,
@@ -223,26 +223,26 @@ impl FactoryState {
         let mut files = Vec::new();
         let mut warnings = Vec::new();
         if mode == "conflictFallback" {
-            warnings.push("Конфликт не разрешён. В пакете исходная ветка без слияния.");
+            warnings.push("Unresolved conflict. This package contains the source branch only.");
         }
         let serialization = |e: serde_json::Error| VcsError::Serialization(e.to_string());
         files.push(BuildFile::new(
             ArtifactKind::Model,
-            "Исходная модель BIMbo",
+            "BIMbo source model",
             format!("{prefix}.bimbo.json"),
             "application/json",
             serde_json::to_vec(model).map_err(serialization)?,
         ));
         files.push(BuildFile::new(
             ArtifactKind::RoomsCsv,
-            "Экспликация помещений",
+            "Room schedule",
             format!("{prefix}-rooms.csv"),
             "text/csv; charset=utf-8",
             crate::schedules::rooms_csv(model)?,
         ));
         files.push(BuildFile::new(
             ArtifactKind::ScheduleCsv,
-            "Ведомость элементов и материалов",
+            "Element and material schedule",
             format!("{prefix}-schedule.csv"),
             "text/csv; charset=utf-8",
             bimbo_engine::design::schedule_csv(&bimbo_engine::design::schedule_rows(model, None))
@@ -253,7 +253,7 @@ impl FactoryState {
             if let Some(asset) = self.engine.get_asset(&sha)? {
                 files.push(BuildFile::new(
                     ArtifactKind::Asset,
-                    "Внешний ресурс модели",
+                    "External model asset",
                     format!("asset-{sha}.{}", sanitize_filename_part(&asset.format)),
                     "application/octet-stream",
                     asset.data,
@@ -263,7 +263,7 @@ impl FactoryState {
             }
         }
         if !missing.is_empty() {
-            warnings.push("Часть ресурсов модели отсутствует в хранилище.");
+            warnings.push("Some model assets are missing from storage.");
         }
 
         let opts_spaces = RenderPlanOptions {
@@ -301,12 +301,12 @@ impl FactoryState {
 
         if !plan_ifc.instances.is_empty() || !plan_glb.instances.is_empty() {
             warnings
-                .push("Внешняя геометрия не встроена в IFC и GLB. Проверьте ресурсы в комплекте.");
+                .push("External geometry is stored separately from IFC and GLB. Check the assets in this package.");
         }
         let suffix = if warnings.is_empty() {
             ""
         } else {
-            " · см. предупреждения"
+            " · see warnings"
         };
         files.push(BuildFile::new(
             ArtifactKind::Ifc43,
@@ -324,7 +324,7 @@ impl FactoryState {
         ));
         files.push(BuildFile::new(
             ArtifactKind::Quantities,
-            "Ведомость объёмов и ТЭП",
+            "Quantities and design metrics",
             format!("{prefix}-tep.json"),
             "application/json; charset=utf-8",
             quantities_bytes,
@@ -349,14 +349,14 @@ impl FactoryState {
             .map_err(|e| VcsError::Serialization(e.to_string()))?;
         files.push(BuildFile::new(
             ArtifactKind::NormsReport,
-            "Отчёт по инженерным нормам (JSON)",
+            "Building code report (JSON)",
             format!("{prefix}-norms.json"),
             "application/json; charset=utf-8",
             norms_json,
         ));
         files.push(BuildFile::new(
             ArtifactKind::NormsCsv,
-            "Сводка нарушений норм (CSV)",
+            "Code violations (CSV)",
             format!("{prefix}-norms.csv"),
             "text/csv; charset=utf-8",
             bimbo_engine::norms_summary_csv(&norms_report).into_bytes(),
@@ -366,7 +366,7 @@ impl FactoryState {
             let sid = sanitize_filename_part(&st.id);
             files.push(BuildFile::new(
                 ArtifactKind::StoreySvg,
-                format!("План этажа — {}", st.name),
+                format!("Floor plan · {}", st.name),
                 format!("{prefix}-{:03}-{sid}.svg", i + 1),
                 "image/svg+xml; charset=utf-8",
                 svg.into_bytes(),
@@ -388,7 +388,7 @@ impl FactoryState {
         });
         files.push(BuildFile::new(
             ArtifactKind::Manifest,
-            format!("Состав комплекта · {short_hash}{suffix}"),
+            format!("Package manifest · {short_hash}{suffix}"),
             format!("{prefix}-manifest.json"),
             "application/json; charset=utf-8",
             serde_json::to_vec_pretty(&manifest).map_err(serialization)?,
@@ -456,8 +456,11 @@ impl FactoryState {
                 .lock_vcs()?
                 .load_model_arc(&branch.repo_id, &branch.head_commit)?;
             if live.entities != committed.entities || live.roots != committed.roots {
-                return Err(FactoryApiError::new(StatusCode::CONFLICT, "WORKSPACE_DIRTY",
-                    "В рабочей копии есть изменения. Сначала сохраните черновик отдельным коммитом."));
+                return Err(FactoryApiError::new(
+                    StatusCode::CONFLICT,
+                    "WORKSPACE_DIRTY",
+                    "The workspace has changes. Commit the draft first.",
+                ));
             }
         }
         Ok(live)
@@ -517,7 +520,7 @@ impl FactoryState {
             FactoryApiError::new(
                 StatusCode::CONFLICT,
                 "REVISION_CONFLICT",
-                "Рабочая копия изменилась во время проверки. Обновите страницу.",
+                "The workspace changed during review. Refresh the page.",
             )
         };
         match self.engine.get_snapshot(doc_id) {
@@ -896,15 +899,14 @@ impl FactoryState {
             schema.details["missingAssets"] = serde_json::json!(missing);
             if !missing.is_empty() && schema.status == GateStatus::Pass {
                 schema.status = GateStatus::Warn;
-                schema.summary =
-                    format!("В хранилище не хватает ресурсов модели ({})", missing.len());
+                schema.summary = format!("Missing model assets ({})", missing.len());
                 if out.overall_status == GateStatus::Pass {
                     out.overall_status = GateStatus::Warn;
                 }
             }
             if ctx.evaluation_mode == "conflictFallback" {
                 schema.status = GateStatus::Fail;
-                schema.summary = "Нет объединённой модели. Проверен только исходный снимок".into();
+                schema.summary = "No merge result. Only the source snapshot was checked.".into();
                 schema.details["errors"] = serde_json::json!(ctx.merge_validation_errors);
                 schema.details["errorCount"] = serde_json::json!(ctx.merge_validation_errors.len());
                 out.overall_status = GateStatus::Fail;
@@ -993,7 +995,7 @@ pub(crate) fn require_current_review(
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
             "STALE_REVIEW",
-            "Ветки, статус MR или стандарты изменились во время проверки. Обновите страницу.",
+            "Branches, merge request status or standards changed during review. Refresh the page.",
         ));
     }
     Ok(())
