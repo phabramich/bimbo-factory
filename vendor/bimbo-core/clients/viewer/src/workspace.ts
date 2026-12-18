@@ -77,21 +77,21 @@ function mainMenu(
   reload.onclick = () => refresh.click();
   find.onclick = () => commands.click();
 
-  const lang: HTMLButtonElement[] = [];
-  const languages = el('div', 'menu-languages');
-  languages.setAttribute('role', 'group');
-  languages.setAttribute('aria-label', tx('Language'));
-  languages.append(icon('globe'), el('span', '', tx('Language')));
+  const lang = el('select');
+  const languages = el('label', 'menu-languages');
+  languages.append(icon('globe'), el('span', '', tx('Language')), lang);
   for (const code of Object.values(Language)) {
-    const option = el('button', '', languageNames[code]);
+    const option = new Option(languageNames[code], code);
     option.lang = code;
-    option.tabIndex = -1;
-    option.setAttribute('role', 'menuitemradio');
-    option.setAttribute('aria-checked', String(code === language));
-    if (code !== language) option.onclick = () => setLanguage(code);
-    languages.append(option);
-    lang.push(option);
+    lang.add(option);
   }
+  lang.value = language;
+  lang.onchange = () => {
+    const next = Object.values(Language).find((code) => code === lang.value);
+    if (next) setLanguage(next);
+    // A cancelled reload (e.g. unsaved offline edits) leaves the current UI in place.
+    lang.value = language;
+  };
   popup.append(newDoc, summary, reload, el('hr'), find, fullscreen, el('hr'), languages);
 
   function close(restore = false) {
@@ -100,7 +100,7 @@ function mainMenu(
     if (restore) brand.focus({ preventScroll: true });
   }
   function items() {
-    return Array.from(popup.querySelectorAll<HTMLButtonElement>('button:enabled:not([hidden])'));
+    return Array.from(popup.querySelectorAll<HTMLElement>('button:enabled:not([hidden]), select:enabled'));
   }
   function open(last = false) {
     beforeOpen();
@@ -130,7 +130,7 @@ function mainMenu(
   );
   // Clicking a divider or a group label must not send the next keystroke to the drawing.
   popup.onmousedown = (e) => {
-    if (e.target instanceof Element && !e.target.closest('button:enabled')) e.preventDefault();
+    if (e.target instanceof Element && !e.target.closest('button:enabled, select:enabled')) e.preventDefault();
   };
   popup.onkeydown = (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -143,11 +143,11 @@ function mainMenu(
       e.preventDefault();
       return close(true);
     }
-    if (e.key === 'Enter' || e.key === ' ') return;
+    if (e.target === lang || e.key === 'Enter' || e.key === ' ') return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     e.preventDefault();
     const rows = items();
-    const current = rows.indexOf(document.activeElement as HTMLButtonElement);
+    const current = rows.indexOf(document.activeElement as HTMLElement);
     const step =
       e.key === 'ArrowDown' || e.key === 'ArrowRight'
         ? 1

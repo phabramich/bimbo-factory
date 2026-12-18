@@ -112,7 +112,7 @@ try {
   async function switchViews() {
     await button('Floor plan').click();
     await plan.waitFor();
-    assert.ok(await plan.locator('[data-system-id]').count() > 0, 'Expected coordinated routes');
+    await plan.locator('[data-system-id]').first().waitFor({ state: 'attached' });
     await checkLayout('floor plan');
     const before = await plan.boundingBox();
     await button('Browse').click();
@@ -216,8 +216,11 @@ try {
   assert.equal(await active(), 'survey-probe');
   const options = page.locator('.tool-options-strip');
   await mainMenu.click();
-  assert.equal(await menu.getByRole('menuitemradio', { name: 'Русский' }).isDisabled(), true);
-  await menu.getByText('Language', { exact: true }).click();
+  assert.equal(await menu.getByRole('combobox', { name: 'Language' }).isDisabled(), true);
+  // Exercise an actual pointer click on the label of the disabled select.
+  const label = await menu.getByText('Language', { exact: true }).boundingBox();
+  assert.ok(label);
+  await page.mouse.click(label.x + label.width / 2, label.y + label.height / 2);
   await page.keyboard.press('Escape');
   assert.equal(await active(), 'survey-probe');
   await mainMenu.click();

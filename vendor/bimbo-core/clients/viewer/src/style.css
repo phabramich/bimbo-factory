@@ -161,13 +161,10 @@ input[type=checkbox] { width: 15px; height: 15px; }
 .main-item kbd { font: inherit; margin-left: auto; color: var(--muted); font-size: 12px; }
 .main-menu .main-item:focus-visible { background: var(--active); color: var(--ink); outline: 0; }
 .main-item:focus-visible kbd { color: inherit; }
-.menu-languages { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 6px; }
-.menu-languages > .glyph { grid-area: 1 / 1; margin-left: 4px; }
-.menu-languages span { grid-area: 1 / 1 / 2 / -1; margin: 4px 0 4px 30px; }
-.menu-languages button { font-size: 12px; padding: 7px 2px; }
-.menu-languages [aria-checked=true] { color: var(--ink); background: #ededee; font-weight: 600; }
+.menu-languages { padding-right: 5px; }
+.menu-languages select { margin-left: auto; min-width: 116px; max-width: 60%; font-size: 13px; }
 @media (pointer: coarse) {
-  .main-item, .menu-languages button { min-height: 42px; }
+  .main-item, .menu-languages select { min-height: 42px; }
 }
 /* A click that dismisses the menu cannot add a point or select an object underneath. */
 .shell:has(.main-menu:not([hidden])) :is(.viewport-canvas-host, .room-label, .modal-body) {

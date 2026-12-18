@@ -2371,10 +2371,8 @@ function bootstrap(): void {
     }
     ui.choices.querySelector('[data-tool=polygon]')?.after(ui.room);
     if (!activate) return;
-    for (const option of ui.lang) {
-      option.disabled = activeId !== 'select' && activeId !== 'pan';
-      option.title = option.disabled ? tx('Return to Select (Esc)') : '';
-    }
+    ui.lang.disabled = activeId !== 'select' && activeId !== 'pan';
+    ui.lang.title = ui.lang.disabled ? tx('Return to Select (Esc)') : '';
     ui.magnetLabel.hidden=!['tape','move','polygon','wall','opening','place','route'].includes(activeId);
     ui.magnetic.onchange=()=>{viewport.snapToObjects=ui.magnetic.checked;};
     ui.snapLabel.hidden=!['polygon','wall','place','route','move','tape'].includes(activeId);
