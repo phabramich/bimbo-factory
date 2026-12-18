@@ -1,5 +1,22 @@
-import { parseRenderPlanBinary, type RenderPlan } from '../../vendor/bimbo-core/clients/viewer/src/api';
-export type { RenderPlan, RenderMesh, RenderLine } from '../../vendor/bimbo-core/clients/viewer/src/api';
+import {
+  decodeRenderPlanBinary,
+  type InstanceMeshRef,
+  type RenderLine,
+  type RenderMesh,
+  type RenderPlan,
+  type RenderTemplate,
+  type RenderTemplateInstance,
+} from '../../vendor/bimbo-core/clients/viewer/src/render/bmbp';
+export type {
+  InstanceMeshRef,
+  RenderLine,
+  RenderMesh,
+  RenderPlan,
+  RenderTemplate,
+  RenderTemplateInstance,
+};
+export type RenderQuality = 'interactive' | 'review' | 'export';
+export type MrRenderScope = 'full' | 'changes' | 'context';
 export type ActorType = 'human' | 'aiAgent' | 'pipeline';
 export type GateStatus = 'pass' | 'warn' | 'fail';
 export type MergeRequestStatus = 'open' | 'merged' | 'closed';
@@ -272,29 +289,32 @@ export interface DiffAddedItem {
   id: string;
   entityType: string;
   name: string;
+  parent?: string;
   storeyId?: string | null;
   aabb?: Aabb3 | null;
-  after: unknown;
+  after?: unknown;
 }
 
 export interface DiffModifiedItem {
   id: string;
   entityType: string;
   name: string;
+  parent?: string;
   storeyId?: string | null;
   aabb?: Aabb3 | null;
   fields: FieldChange[];
-  before: unknown;
-  after: unknown;
+  before?: unknown;
+  after?: unknown;
 }
 
 export interface DiffDeletedItem {
   id: string;
   entityType: string;
   name: string;
+  parent?: string;
   storeyId?: string | null;
   aabb?: Aabb3 | null;
-  before: unknown;
+  before?: unknown;
 }
 
 export interface SemanticDiff {
@@ -596,15 +616,6 @@ export interface InstantiateFamilyResponse {
   evaluated: EvaluatedFamily;
 }
 
-export interface InstanceMeshRef {
-  entityId: string;
-  sha256: string;
-  format: string;
-  transform: number[];
-  bbox: Aabb3;
-  materialOverrideColor?: string | null;
-}
-
 export interface CommitDetailResponse {
   commit: CommitRecord;
   summary: {
@@ -770,6 +781,37 @@ export const api = {
       `/factory/api/v1/repos/${encodeURIComponent(slug)}/commits/${encodeURIComponent(hash)}/render-plan?spaces=true&grid=true`,
     ),
 
+  getCommitRenderPlanBinary: async (
+    slug: string,
+    hash: string,
+    opts?: {
+      spaces?: boolean;
+      grid?: boolean;
+      openings?: boolean;
+      v?: number;
+      quality?: RenderQuality;
+      signal?: AbortSignal;
+    },
+  ): Promise<RenderPlan> => {
+    const query = new URLSearchParams({
+      spaces: String(opts?.spaces ?? true),
+      grid: String(opts?.grid ?? true),
+      openings: String(opts?.openings ?? true),
+      binary: 'true',
+      v: String(opts?.v ?? 2),
+      quality: opts?.quality ?? 'review',
+    });
+    const response = await fetch(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/commits/${encodeURIComponent(hash)}/render-plan?${query}`,
+      opts?.signal ? { signal: opts.signal } : undefined,
+    );
+    if (!response.ok) {
+      const error = await response.json().catch(() => null);
+      throw new Error(error?.message ?? `Ошибка загрузки 3D (${response.status})`);
+    }
+    return decodeRenderPlanBinary(await response.arrayBuffer());
+  },
+
   listMrs: (slug: string) =>
     fetchJson<MrListItem[]>(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs`),
 
@@ -791,20 +833,56 @@ export const api = {
       `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/pipelines?limit=${limit}`,
     ),
 
-  getMrRenderPlan: async (slug: string, num: number, side: 'base' | 'head', review: MrDetailResponse) => {
+  getMrRenderPlan: async (
+    slug: string,
+    num: number,
+    side: 'base' | 'head',
+    review: MrDetailResponse,
+    opts?: {
+      spaces?: boolean;
+      grid?: boolean;
+      openings?: boolean;
+      binary?: boolean;
+      v?: number;
+      quality?: RenderQuality;
+      scope?: MrRenderScope;
+      signal?: AbortSignal;
+    },
+  ): Promise<RenderPlan> => {
+    const binary = opts?.binary ?? true;
     const query = new URLSearchParams({
-      side, spaces: 'true', grid: 'true', binary: 'true',
+      side,
+      spaces: String(opts?.spaces ?? true),
+      grid: String(opts?.grid ?? true),
       expectedBaseCommit: review.mr.baseCommit,
       expectedHeadCommit: review.mr.headCommit,
       expectedMode: review.evaluationMode,
     });
-    if (review.draftRevision !== undefined) query.set('expectedDraftRevision', String(review.draftRevision));
-    const response = await fetch(`/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/render-plan?${query}`);
+    if (opts?.openings !== undefined) query.set('openings', String(opts.openings));
+    if (opts?.scope) query.set('scope', opts.scope);
+    if (binary) {
+      query.set('binary', 'true');
+      query.set('v', String(opts?.v ?? 2));
+      query.set('quality', opts?.quality ?? 'review');
+    } else {
+      if (opts?.v !== undefined) query.set('v', String(opts.v));
+      if (opts?.quality !== undefined) query.set('quality', opts.quality);
+    }
+    if (review.draftRevision !== undefined) {
+      query.set('expectedDraftRevision', String(review.draftRevision));
+    }
+    const response = await fetch(
+      `/factory/api/v1/repos/${encodeURIComponent(slug)}/mrs/${num}/render-plan?${query}`,
+      opts?.signal ? { signal: opts.signal } : undefined,
+    );
     if (!response.ok) {
       const error = await response.json().catch(() => null);
       throw new Error(error?.message ?? `Ошибка загрузки 3D (${response.status})`);
     }
-    return parseRenderPlanBinary(await response.arrayBuffer());
+    if (!binary) {
+      return (await response.json()) as RenderPlan;
+    }
+    return decodeRenderPlanBinary(await response.arrayBuffer());
   },
 
   setMrStatus: (slug: string, num: number, status: 'open' | 'closed') =>

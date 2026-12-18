@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 
 use bimbo_schema::{
     compose_placement2_with_placement3, dist2, dist3, placement3_to_mat4, point_in_polygon,
-    quat_from_z_angle, quat_identity, ring_signed_area, transform_point2, transform_point3,
-    transform_point3_by_placement3, Aabb2, Aabb3, BimboModel, BrepFormat, ColumnEntity,
-    CoveringEntity, CoveringSurface, CurtainGridEdgeRef, CurtainPanelReplacement,
+    quat_from_z_angle, quat_identity, quat_rotate_point3, ring_signed_area, transform_point2,
+    transform_point3, transform_point3_by_placement3, Aabb2, Aabb3, BimboModel, BrepFormat,
+    ColumnEntity, CoveringEntity, CoveringSurface, CurtainGridEdgeRef, CurtainPanelReplacement,
     CurtainWallEntity, Curve2, Curve3, Entity, EntityId, EntityType, FamilyInstanceEntity,
     FootingEntity, FootingGeometry, GridLayoutRule, HostPlacement, LayerRole, MassEntity, MassForm,
     MassOperation, MassUsage, MaterialLayer, MemberEntity, MepNodeEntity, MepSegmentEntity,
@@ -19,7 +19,10 @@ use bimbo_schema::{
 use crate::poly2d::{
     clip_convex_by_halfplane, ensure_ring_orientation, subtract_polygons, triangulate_polygon,
 };
-use crate::types::{InstanceMeshRef, RenderLine, RenderMesh, RenderPlan, RenderPlanOptions};
+use crate::types::{
+    GeometryQuality, InstanceMeshRef, RenderLine, RenderMesh, RenderPlan, RenderPlanOptions,
+    RenderTemplate, RenderTemplateInstance,
+};
 
 const DEFAULT_COLOR: &str = "#CCCCCC";
 const GRID_LINE_COLOR: &str = "#64748B";
@@ -96,6 +99,8 @@ fn build_render_plan_impl(
 
     let mut meshes = Vec::new();
     let mut instances = Vec::new();
+    let mut template_registry = TemplateRegistry::new(opts.quality);
+    let mut template_instances = Vec::new();
     let mut lines = Vec::new();
 
     for entity_arc in model.entities.values() {
@@ -286,13 +291,31 @@ fn build_render_plan_impl(
                 if !mep_segment_storey_matches(&index, seg, storey_filter.as_ref()) {
                     continue;
                 }
-                meshes.extend(build_mep_segment_meshes(&index, seg, max_err));
+                if opts.instanced {
+                    let (seg_meshes, seg_insts) = build_mep_segment_instanced(
+                        &index,
+                        seg,
+                        max_err,
+                        opts.quality,
+                        &mut template_registry,
+                    );
+                    meshes.extend(seg_meshes);
+                    template_instances.extend(seg_insts);
+                } else {
+                    meshes.extend(build_mep_segment_meshes(&index, seg, max_err, opts.quality));
+                }
             }
             Entity::MepNode(node) => {
                 if !mep_node_storey_matches(&index, node, storey_filter.as_ref()) {
                     continue;
                 }
-                if let Some(mesh) = build_mep_node_mesh(&index, node) {
+                if opts.instanced {
+                    if let Some(inst) =
+                        build_mep_node_instanced(&index, node, &mut template_registry)
+                    {
+                        template_instances.push(inst);
+                    }
+                } else if let Some(mesh) = build_mep_node_mesh(&index, node, opts.quality) {
                     meshes.push(mesh);
                 }
             }
@@ -375,6 +398,12 @@ fn build_render_plan_impl(
             None => inst.bbox,
         });
     }
+    for inst in &template_instances {
+        world_aabb = Some(match world_aabb {
+            Some(cur) => cur.union(&inst.aabb),
+            None => inst.aabb,
+        });
+    }
     for line in &lines {
         world_aabb = Some(match world_aabb {
             Some(mut cur) => {
@@ -394,6 +423,8 @@ fn build_render_plan_impl(
         revision: model.revision,
         meshes,
         instances,
+        templates: template_registry.templates,
+        template_instances,
         lines,
         world_aabb,
     }
@@ -694,10 +725,33 @@ fn normalize3(v: Point3) -> Option<Point3> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct VertexKey {
+    pos: [i64; 3],
+    norm: [i32; 3],
+}
+
+fn quantize_pos(p: [f64; 3]) -> [i64; 3] {
+    [
+        (p[0] * 1_000_000.0).round() as i64,
+        (p[1] * 1_000_000.0).round() as i64,
+        (p[2] * 1_000_000.0).round() as i64,
+    ]
+}
+
+fn quantize_norm(n: [f64; 3]) -> [i32; 3] {
+    [
+        (n[0] * 10_000.0).round() as i32,
+        (n[1] * 10_000.0).round() as i32,
+        (n[2] * 10_000.0).round() as i32,
+    ]
+}
+
 struct MeshBuilder {
     positions: Vec<[f64; 3]>,
     normals: Vec<[f64; 3]>,
     indices: Vec<u32>,
+    vertex_map: HashMap<VertexKey, u32>,
 }
 
 impl MeshBuilder {
@@ -706,32 +760,62 @@ impl MeshBuilder {
             positions: Vec::new(),
             normals: Vec::new(),
             indices: Vec::new(),
+            vertex_map: HashMap::new(),
         }
+    }
+
+    /// Inserts or reuses a vertex keyed by quantized `(position, normal)` in deterministic insertion order.
+    fn push_vertex(&mut self, pos: Point3, normal: [f64; 3]) -> Option<u32> {
+        if !pos.iter().all(|v| v.is_finite()) || !normal.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let unit_n = normalize3(normal)?;
+        let key = VertexKey {
+            pos: quantize_pos(pos),
+            norm: quantize_norm(unit_n),
+        };
+        if let Some(&idx) = self.vertex_map.get(&key) {
+            return Some(idx);
+        }
+        let idx = u32::try_from(self.positions.len()).ok()?;
+        self.positions.push(pos);
+        self.normals.push(unit_n);
+        self.vertex_map.insert(key, idx);
+        Some(idx)
+    }
+
+    fn push_tri_indices(&mut self, i0: u32, i1: u32, i2: u32) {
+        if i0 != i1 && i1 != i2 && i2 != i0 {
+            self.indices.extend_from_slice(&[i0, i1, i2]);
+        }
+    }
+
+    fn push_quad_indices(&mut self, i0: u32, i1: u32, i2: u32, i3: u32) {
+        self.push_tri_indices(i0, i1, i2);
+        self.push_tri_indices(i0, i2, i3);
     }
 
     fn push_quad(&mut self, verts: [Point3; 4], normal: [f64; 3]) {
-        let Ok(base) = u32::try_from(self.positions.len()) else {
+        let (Some(i0), Some(i1), Some(i2), Some(i3)) = (
+            self.push_vertex(verts[0], normal),
+            self.push_vertex(verts[1], normal),
+            self.push_vertex(verts[2], normal),
+            self.push_vertex(verts[3], normal),
+        ) else {
             return;
         };
-        if u32::try_from(self.positions.len().saturating_add(4)).is_err() {
-            return;
-        }
-        self.positions.extend_from_slice(&verts);
-        self.normals.extend_from_slice(&[normal; 4]);
-        self.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        self.push_quad_indices(i0, i1, i2, i3);
     }
 
     fn push_triangle(&mut self, verts: [Point3; 3], normal: [f64; 3]) {
-        let Ok(base) = u32::try_from(self.positions.len()) else {
+        let (Some(i0), Some(i1), Some(i2)) = (
+            self.push_vertex(verts[0], normal),
+            self.push_vertex(verts[1], normal),
+            self.push_vertex(verts[2], normal),
+        ) else {
             return;
         };
-        if u32::try_from(self.positions.len().saturating_add(3)).is_err() {
-            return;
-        }
-        self.positions.extend_from_slice(&verts);
-        self.normals.extend_from_slice(&[normal; 3]);
-        self.indices.extend_from_slice(&[base, base + 1, base + 2]);
+        self.push_tri_indices(i0, i1, i2);
     }
 
     fn push_tri_auto(&mut self, verts: [Point3; 3]) {
@@ -743,8 +827,18 @@ impl MeshBuilder {
     }
 
     fn push_quad_auto(&mut self, verts: [Point3; 4]) {
-        self.push_tri_auto([verts[0], verts[1], verts[2]]);
-        self.push_tri_auto([verts[0], verts[2], verts[3]]);
+        let n1 = normalize3(cross3(sub3(verts[1], verts[0]), sub3(verts[2], verts[0])));
+        let n2 = normalize3(cross3(sub3(verts[2], verts[0]), sub3(verts[3], verts[0])));
+        match (n1, n2) {
+            (Some(a), Some(b)) if dot3(a, b) >= 1.0 - 1e-6 => {
+                let n = normalize3(add3(a, b)).unwrap_or(a);
+                self.push_quad(verts, n);
+            }
+            _ => {
+                self.push_tri_auto([verts[0], verts[1], verts[2]]);
+                self.push_tri_auto([verts[0], verts[2], verts[3]]);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1863,7 +1957,16 @@ fn profile_polygon_with_justify(
     justify: SectionJustify,
     roll_rad: f64,
 ) -> Polygon2 {
-    let mut poly = profile.to_polygon(PROFILE_ARC_SEGMENTS);
+    profile_polygon_with_justify_segments(profile, justify, roll_rad, PROFILE_ARC_SEGMENTS)
+}
+
+fn profile_polygon_with_justify_segments(
+    profile: &Profile2,
+    justify: SectionJustify,
+    roll_rad: f64,
+    arc_segments: usize,
+) -> Polygon2 {
+    let mut poly = profile.to_polygon(arc_segments);
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for &p in &poly.outer {
@@ -1914,6 +2017,16 @@ fn sweep_profile_along_polyline(
     poly: &Polygon2,
     pts: &[Point3],
     placement: &Placement2,
+) {
+    sweep_profile_along_polyline_with_smoothing(builder, poly, pts, placement, false);
+}
+
+fn sweep_profile_along_polyline_with_smoothing(
+    builder: &mut MeshBuilder,
+    poly: &Polygon2,
+    pts: &[Point3],
+    placement: &Placement2,
+    smooth_outer: bool,
 ) {
     if pts.len() < 2 || poly.outer.len() < 3 {
         return;
@@ -1986,20 +2099,61 @@ fn sweep_profile_along_polyline(
         }
     }
 
-    for ring in &all_rings {
+    for (ring_idx, ring) in all_rings.iter().enumerate() {
         let rn = ring.len();
-        let mut prev_pts = map_ring(ring, 0);
-        for k in 1..m {
-            let cur_pts = map_ring(ring, k);
-            for i in 0..rn {
-                let next = (i + 1) % rn;
-                builder.push_quad_auto([prev_pts[i], prev_pts[next], cur_pts[next], cur_pts[i]]);
+        if smooth_outer && ring_idx == 0 {
+            let cx = ring.iter().map(|p| p[0]).sum::<f64>() / (rn as f64);
+            let cy = ring.iter().map(|p| p[1]).sum::<f64>() / (rn as f64);
+            let map_smooth_ring = |b: &mut MeshBuilder, k: usize| -> Option<Vec<u32>> {
+                let (r_k, u_k) = frames[k];
+                let base = pts[k];
+                let mut indices = Vec::with_capacity(rn);
+                for &p in ring {
+                    let pos_local = add3(base, add3(scale3(r_k, p[0]), scale3(u_k, p[1])));
+                    let pos_world = transform_point3(pos_local, placement);
+                    let rad_local = add3(scale3(r_k, p[0] - cx), scale3(u_k, p[1] - cy));
+                    let norm_world = normalize3(rotate_normal_z(rad_local, placement))?;
+                    let vi = b.push_vertex(pos_world, norm_world)?;
+                    indices.push(vi);
+                }
+                Some(indices)
+            };
+            if let Some(mut prev_idx) = map_smooth_ring(builder, 0) {
+                for k in 1..m {
+                    let Some(cur_idx) = map_smooth_ring(builder, k) else {
+                        break;
+                    };
+                    for i in 0..rn {
+                        let next = (i + 1) % rn;
+                        builder.push_quad_indices(
+                            prev_idx[i],
+                            prev_idx[next],
+                            cur_idx[next],
+                            cur_idx[i],
+                        );
+                    }
+                    prev_idx = cur_idx;
+                }
             }
-            prev_pts = cur_pts;
+        } else {
+            let mut prev_pts = map_ring(ring, 0);
+            for k in 1..m {
+                let cur_pts = map_ring(ring, k);
+                for i in 0..rn {
+                    let next = (i + 1) % rn;
+                    builder.push_quad_auto([
+                        prev_pts[i],
+                        prev_pts[next],
+                        cur_pts[next],
+                        cur_pts[i],
+                    ]);
+                }
+                prev_pts = cur_pts;
+            }
         }
     }
 
-    // End caps
+    // End caps (flat sharp normals)
     let tris = triangulate_polygon(poly);
     let map_pt = |p: Point2, k: usize| -> Point3 {
         let (r_k, u_k) = frames[k];
@@ -2136,7 +2290,13 @@ fn build_curtain_wall_meshes(
                     let p2 = cw.curve.point_at_distance(s);
                     pts3.push([p2[0], p2[1], z]);
                 }
-                sweep_profile_along_polyline(bld, &trans_poly, &pts3, &frame.placement);
+                sweep_profile_along_polyline_with_smoothing(
+                    bld,
+                    &trans_poly,
+                    &pts3,
+                    &frame.placement,
+                    matches!(trans_pt.profile, Profile2::Circle { .. }),
+                );
             }
         }
     }
@@ -2403,7 +2563,13 @@ fn build_member_mesh(
 
     let poly = profile_polygon_with_justify(&pt.profile, mem.justify, mem.roll_rad);
     let mut builder = MeshBuilder::new();
-    sweep_profile_along_polyline(&mut builder, &poly, &trimmed, &frame.placement);
+    sweep_profile_along_polyline_with_smoothing(
+        &mut builder,
+        &poly,
+        &trimmed,
+        &frame.placement,
+        matches!(pt.profile, Profile2::Circle { .. }),
+    );
     builder.finish(
         mem.id.clone(),
         EntityType::Member,
@@ -2925,12 +3091,19 @@ fn build_railing_mesh(
         holes: Vec::new(),
     };
 
+    let smooth_rail = matches!(index.get(&rail.type_id), Some(Entity::ProfileType(pt)) if matches!(pt.profile, Profile2::Circle { .. }));
     for line in &polylines {
         let top_line: Vec<Point3> = line
             .iter()
             .map(|&p| [p[0], p[1], p[2] + rail.height])
             .collect();
-        sweep_profile_along_polyline(&mut builder, &rail_poly, &top_line, &frame.placement);
+        sweep_profile_along_polyline_with_smoothing(
+            &mut builder,
+            &rail_poly,
+            &top_line,
+            &frame.placement,
+            smooth_rail,
+        );
 
         // Vertical posts along path at ~1.0m spacing
         let mut dist_acc = 0.0;
@@ -3164,6 +3337,203 @@ fn push_prim_tri(
     }
 }
 
+fn transform_normal_by_placement3(
+    n: Point3,
+    placement: &Placement3,
+    scale: Option<Point3>,
+    mirrored: bool,
+) -> Option<Point3> {
+    let mut v = n;
+    if mirrored {
+        v[0] = -v[0];
+    }
+    if let Some(s) = scale {
+        if s[0].abs() <= 1e-12 || s[1].abs() <= 1e-12 || s[2].abs() <= 1e-12 {
+            return None;
+        }
+        v = [v[0] / s[0], v[1] / s[1], v[2] / s[2]];
+    }
+    normalize3(quat_rotate_point3(placement.rotation, v))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_cylinder_mesh(
+    builder: &mut MeshBuilder,
+    base: Point3,
+    radius: f64,
+    height: f64,
+    axis: Point3,
+    segs: usize,
+    world_p: &Placement3,
+    scale: Option<Point3>,
+    mirrored: bool,
+) {
+    if radius <= EPS || height <= EPS || segs < 3 || !radius.is_finite() || !height.is_finite() {
+        return;
+    }
+    let Some(w) = normalize3(axis) else {
+        return;
+    };
+    let (u, v) = if w[0].abs() < 1e-12 && w[1].abs() < 1e-12 && w[2] > 0.0 {
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    } else {
+        let up = if w[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let Some(u) = normalize3(cross3(up, w)) else {
+            return;
+        };
+        let v = cross3(w, u);
+        (u, v)
+    };
+    let top_center = add3(base, scale3(w, height));
+    let xform_p = |p: Point3| transform_point3_by_placement3(p, world_p, scale, mirrored);
+    let xform_n = |n: Point3| transform_normal_by_placement3(n, world_p, scale, mirrored);
+
+    let Some(bot_n) = xform_n(scale3(w, -1.0)) else {
+        return;
+    };
+    let Some(top_n) = xform_n(w) else {
+        return;
+    };
+    let Some(bot_center_idx) = builder.push_vertex(xform_p(base), bot_n) else {
+        return;
+    };
+    let Some(top_center_idx) = builder.push_vertex(xform_p(top_center), top_n) else {
+        return;
+    };
+
+    let mut side_bot = Vec::with_capacity(segs);
+    let mut side_top = Vec::with_capacity(segs);
+    let mut cap_bot = Vec::with_capacity(segs);
+    let mut cap_top = Vec::with_capacity(segs);
+
+    for i in 0..segs {
+        let ang = 2.0 * PI * (i as f64) / (segs as f64);
+        let (s, c_ang) = ang.sin_cos();
+        let radial = add3(scale3(u, c_ang), scale3(v, s));
+        let Some(side_n) = xform_n(radial) else {
+            return;
+        };
+        let b_pos = xform_p(add3(base, scale3(radial, radius)));
+        let t_pos = xform_p(add3(top_center, scale3(radial, radius)));
+
+        let (Some(sb), Some(st), Some(cb), Some(ct)) = (
+            builder.push_vertex(b_pos, side_n),
+            builder.push_vertex(t_pos, side_n),
+            builder.push_vertex(b_pos, bot_n),
+            builder.push_vertex(t_pos, top_n),
+        ) else {
+            return;
+        };
+        side_bot.push(sb);
+        side_top.push(st);
+        cap_bot.push(cb);
+        cap_top.push(ct);
+    }
+
+    for i in 0..segs {
+        let j = (i + 1) % segs;
+        if mirrored {
+            builder.push_quad_indices(side_bot[i], side_top[i], side_top[j], side_bot[j]);
+            builder.push_tri_indices(bot_center_idx, cap_bot[i], cap_bot[j]);
+            builder.push_tri_indices(top_center_idx, cap_top[j], cap_top[i]);
+        } else {
+            builder.push_quad_indices(side_bot[i], side_bot[j], side_top[j], side_top[i]);
+            builder.push_tri_indices(bot_center_idx, cap_bot[j], cap_bot[i]);
+            builder.push_tri_indices(top_center_idx, cap_top[i], cap_top[j]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_sphere_mesh(
+    builder: &mut MeshBuilder,
+    center: Point3,
+    radius: f64,
+    rings: usize,
+    sectors: usize,
+    world_p: &Placement3,
+    scale: Option<Point3>,
+    mirrored: bool,
+) {
+    if radius <= EPS || rings < 2 || sectors < 3 || !radius.is_finite() {
+        return;
+    }
+    let xform_p = |p: Point3| transform_point3_by_placement3(p, world_p, scale, mirrored);
+    let xform_n = |n: Point3| transform_normal_by_placement3(n, world_p, scale, mirrored);
+
+    let Some(south_n) = xform_n([0.0, 0.0, -1.0]) else {
+        return;
+    };
+    let Some(north_n) = xform_n([0.0, 0.0, 1.0]) else {
+        return;
+    };
+    let Some(south_idx) =
+        builder.push_vertex(xform_p([center[0], center[1], center[2] - radius]), south_n)
+    else {
+        return;
+    };
+    let Some(north_idx) =
+        builder.push_vertex(xform_p([center[0], center[1], center[2] + radius]), north_n)
+    else {
+        return;
+    };
+
+    let mut ring_indices: Vec<Vec<u32>> = Vec::with_capacity(rings - 1);
+    for r_idx in 1..rings {
+        let phi = -0.5 * PI + PI * (r_idx as f64) / (rings as f64);
+        let (sp, cp) = phi.sin_cos();
+        let mut row = Vec::with_capacity(sectors);
+        for s_idx in 0..sectors {
+            let theta = 2.0 * PI * (s_idx as f64) / (sectors as f64);
+            let (st, ct) = theta.sin_cos();
+            let dir = [cp * ct, cp * st, sp];
+            let pos = [
+                center[0] + radius * dir[0],
+                center[1] + radius * dir[1],
+                center[2] + radius * dir[2],
+            ];
+            let Some(n) = xform_n(dir) else {
+                return;
+            };
+            let Some(vi) = builder.push_vertex(xform_p(pos), n) else {
+                return;
+            };
+            row.push(vi);
+        }
+        ring_indices.push(row);
+    }
+
+    for s in 0..sectors {
+        let s1 = (s + 1) % sectors;
+        if mirrored {
+            builder.push_tri_indices(south_idx, ring_indices[0][s], ring_indices[0][s1]);
+        } else {
+            builder.push_tri_indices(south_idx, ring_indices[0][s1], ring_indices[0][s]);
+        }
+        for r in 0..(ring_indices.len().saturating_sub(1)) {
+            let a = ring_indices[r][s];
+            let b = ring_indices[r][s1];
+            let c = ring_indices[r + 1][s1];
+            let d = ring_indices[r + 1][s];
+            if mirrored {
+                builder.push_quad_indices(a, d, c, b);
+            } else {
+                builder.push_quad_indices(a, b, c, d);
+            }
+        }
+        let last = ring_indices.len() - 1;
+        if mirrored {
+            builder.push_tri_indices(ring_indices[last][s1], ring_indices[last][s], north_idx);
+        } else {
+            builder.push_tri_indices(ring_indices[last][s], ring_indices[last][s1], north_idx);
+        }
+    }
+}
+
 fn push_solid_prim(
     builder: &mut MeshBuilder,
     prim: &SolidPrim,
@@ -3198,76 +3568,12 @@ fn push_solid_prim(
             axis,
             ..
         } => {
-            let Some(w) = normalize3(*axis) else {
-                return;
-            };
-            let up = if w[2].abs() < 0.9 {
-                [0.0, 0.0, 1.0]
-            } else {
-                [1.0, 0.0, 0.0]
-            };
-            let Some(u) = normalize3(cross3(up, w)) else {
-                return;
-            };
-            let v = cross3(w, u);
-            let segs = 20usize;
-            let top_center = add3(*base, scale3(w, *height));
-            let ring_pt = |c: Point3, idx: usize| -> Point3 {
-                let ang = 2.0 * PI * (idx as f64) / (segs as f64);
-                let (s, c_ang) = ang.sin_cos();
-                add3(c, add3(scale3(u, *radius * c_ang), scale3(v, *radius * s)))
-            };
-            for i in 0..segs {
-                let j = (i + 1) % segs;
-                let b0 = ring_pt(*base, i);
-                let b1 = ring_pt(*base, j);
-                let t0 = ring_pt(top_center, i);
-                let t1 = ring_pt(top_center, j);
-                push_prim_quad(builder, [b0, b1, t1, t0], world_p, scale, mirrored);
-                push_prim_tri(builder, [*base, b1, b0], world_p, scale, mirrored);
-                push_prim_tri(builder, [top_center, t0, t1], world_p, scale, mirrored);
-            }
+            push_cylinder_mesh(
+                builder, *base, *radius, *height, *axis, 20, world_p, scale, mirrored,
+            );
         }
         SolidPrim::Sphere { center, radius, .. } => {
-            let rings = 8usize;
-            let sectors = 16usize;
-            let spt = |r_idx: usize, s_idx: usize| -> Point3 {
-                let phi = -0.5 * PI + PI * (r_idx as f64) / (rings as f64);
-                let theta = 2.0 * PI * (s_idx as f64) / (sectors as f64);
-                let (sp, cp) = phi.sin_cos();
-                let (st, ct) = theta.sin_cos();
-                [
-                    center[0] + radius * cp * ct,
-                    center[1] + radius * cp * st,
-                    center[2] + radius * sp,
-                ]
-            };
-            let south = [center[0], center[1], center[2] - radius];
-            let north = [center[0], center[1], center[2] + radius];
-            for s in 0..sectors {
-                let s1 = (s + 1) % sectors;
-                push_prim_tri(
-                    builder,
-                    [south, spt(1, s1), spt(1, s)],
-                    world_p,
-                    scale,
-                    mirrored,
-                );
-                for r in 1..(rings - 1) {
-                    let a = spt(r, s);
-                    let b = spt(r, s1);
-                    let c = spt(r + 1, s1);
-                    let d = spt(r + 1, s);
-                    push_prim_quad(builder, [a, b, c, d], world_p, scale, mirrored);
-                }
-                push_prim_tri(
-                    builder,
-                    [spt(rings - 1, s), spt(rings - 1, s1), north],
-                    world_p,
-                    scale,
-                    mirrored,
-                );
-            }
+            push_sphere_mesh(builder, *center, *radius, 8, 16, world_p, scale, mirrored);
         }
         SolidPrim::Extrude {
             region,
@@ -3338,28 +3644,161 @@ fn push_solid_prim(
     }
 }
 
-fn build_mep_segment_meshes(
-    index: &ModelIndex<'_>,
-    seg: &MepSegmentEntity,
-    max_chord_err: f64,
-) -> Vec<RenderMesh> {
-    let Some(sys_id) = seg.parent.as_deref() else {
-        return Vec::new();
-    };
-    let Some(Entity::MepSystem(sys)) = index.get(sys_id) else {
-        return Vec::new();
-    };
-    let Some(Entity::ProfileType(pt)) = index.get(&seg.type_id) else {
-        return Vec::new();
-    };
-    let Some(curve) = index.mep_segment_curve3(&seg.id) else {
-        return Vec::new();
-    };
-    let pts = curve.sample_polyline(max_chord_err.min(0.05));
-    if pts.len() < 2 {
-        return Vec::new();
+fn mep_node_sphere_tessellation(quality: GeometryQuality) -> (usize, usize) {
+    match quality {
+        GeometryQuality::Interactive => (5, 8),
+        GeometryQuality::Review => (6, 8),
+        GeometryQuality::Export => (8, 16),
+    }
+}
+
+fn mep_circle_sectors(quality: GeometryQuality) -> usize {
+    match quality {
+        GeometryQuality::Interactive => 8,
+        GeometryQuality::Review => 10,
+        GeometryQuality::Export => PROFILE_ARC_SEGMENTS,
+    }
+}
+
+fn transform_point3_by_mat4(m: &[f64; 16], p: Point3) -> Point3 {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
+}
+
+struct TemplateRegistry {
+    quality: GeometryQuality,
+    sphere_id: Option<u32>,
+    cylinder_id: Option<u32>,
+    box_id: Option<u32>,
+    templates: Vec<RenderTemplate>,
+}
+
+impl TemplateRegistry {
+    fn new(quality: GeometryQuality) -> Self {
+        Self {
+            quality,
+            sphere_id: None,
+            cylinder_id: None,
+            box_id: None,
+            templates: Vec::new(),
+        }
     }
 
+    fn unit_sphere_id(&mut self) -> u32 {
+        if let Some(id) = self.sphere_id {
+            return id;
+        }
+        let id = self.templates.len() as u32;
+        let (rings, sectors) = mep_node_sphere_tessellation(self.quality);
+        let mut builder = MeshBuilder::new();
+        push_sphere_mesh(
+            &mut builder,
+            [0.0, 0.0, 0.0],
+            1.0,
+            rings,
+            sectors,
+            &Placement3::default(),
+            None,
+            false,
+        );
+        self.templates.push(RenderTemplate {
+            id,
+            positions: builder.positions,
+            normals: builder.normals,
+            indices: builder.indices,
+        });
+        self.sphere_id = Some(id);
+        id
+    }
+
+    fn unit_cylinder_id(&mut self) -> u32 {
+        if let Some(id) = self.cylinder_id {
+            return id;
+        }
+        let id = self.templates.len() as u32;
+        let sectors = mep_circle_sectors(self.quality);
+        let mut builder = MeshBuilder::new();
+        push_cylinder_mesh(
+            &mut builder,
+            [0.0, 0.0, 0.0],
+            1.0,
+            1.0,
+            [0.0, 0.0, 1.0],
+            sectors,
+            &Placement3::default(),
+            None,
+            false,
+        );
+        self.templates.push(RenderTemplate {
+            id,
+            positions: builder.positions,
+            normals: builder.normals,
+            indices: builder.indices,
+        });
+        self.cylinder_id = Some(id);
+        id
+    }
+
+    fn unit_box_id(&mut self) -> u32 {
+        if let Some(id) = self.box_id {
+            return id;
+        }
+        let id = self.templates.len() as u32;
+        let mut builder = MeshBuilder::new();
+        builder.push_oriented_box(
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            -0.5,
+            0.5,
+            -0.5,
+            0.5,
+            0.0,
+            1.0,
+            &Placement2::default(),
+        );
+        self.templates.push(RenderTemplate {
+            id,
+            positions: builder.positions,
+            normals: builder.normals,
+            indices: builder.indices,
+        });
+        self.box_id = Some(id);
+        id
+    }
+
+    fn template_aabb(&self, template_id: u32, transform: &[f64; 16]) -> Option<Aabb3> {
+        let tmpl = self.templates.get(template_id as usize)?;
+        Aabb3::from_points(
+            tmpl.positions
+                .iter()
+                .map(|&p| transform_point3_by_mat4(transform, p)),
+        )
+    }
+}
+
+struct MepSegmentContext<'a> {
+    sys: &'a bimbo_schema::MepSystemEntity,
+    pt: &'a bimbo_schema::ProfileTypeEntity,
+    curve: Curve3,
+    frame: EntityFrame,
+}
+
+fn mep_segment_context<'a>(
+    index: &'a ModelIndex<'a>,
+    seg: &MepSegmentEntity,
+) -> Option<MepSegmentContext<'a>> {
+    let sys_id = seg.parent.as_deref()?;
+    let Entity::MepSystem(sys) = index.get(sys_id)? else {
+        return None;
+    };
+    let Entity::ProfileType(pt) = index.get(&seg.type_id)? else {
+        return None;
+    };
+    let curve = index.mep_segment_curve3(&seg.id)?;
     let sys_frame = index.mep_system_frame(sys_id);
     let storey_id = [seg.start_node_id.as_str(), seg.end_node_id.as_str()]
         .into_iter()
@@ -3372,19 +3811,57 @@ fn build_mep_segment_meshes(
         storey_id,
         placement: sys_frame,
     };
+    Some(MepSegmentContext {
+        sys,
+        pt,
+        curve,
+        frame,
+    })
+}
+
+fn build_mep_segment_meshes(
+    index: &ModelIndex<'_>,
+    seg: &MepSegmentEntity,
+    max_chord_err: f64,
+    quality: GeometryQuality,
+) -> Vec<RenderMesh> {
+    let Some(ctx) = mep_segment_context(index, seg) else {
+        return Vec::new();
+    };
+    let pts = ctx.curve.sample_polyline(max_chord_err.min(0.05));
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+
+    let arc_segments = mep_circle_sectors(quality);
+    let smooth_outer = matches!(
+        ctx.pt.profile,
+        Profile2::Circle { .. } | Profile2::Pipe { .. }
+    );
 
     let mut out = Vec::new();
-    let core_poly = profile_polygon_with_justify(&pt.profile, SectionJustify::Center, seg.roll_rad);
+    let core_poly = profile_polygon_with_justify_segments(
+        &ctx.pt.profile,
+        SectionJustify::Center,
+        seg.roll_rad,
+        arc_segments,
+    );
     let mut core_builder = MeshBuilder::new();
-    sweep_profile_along_polyline(&mut core_builder, &core_poly, &pts, &frame.placement);
+    sweep_profile_along_polyline_with_smoothing(
+        &mut core_builder,
+        &core_poly,
+        &pts,
+        &ctx.frame.placement,
+        smooth_outer,
+    );
     if let Some(mesh) = core_builder.finish(
         seg.id.clone(),
         EntityType::MepSegment,
         seg.name.clone(),
-        &frame,
+        &ctx.frame,
         MeshStyle {
-            material_id: Some(pt.material_id.clone()),
-            color: sys.color.clone(),
+            material_id: Some(ctx.pt.material_id.clone()),
+            color: ctx.sys.color.clone(),
             opacity: 1.0,
         },
     ) {
@@ -3393,21 +3870,29 @@ fn build_mep_segment_meshes(
 
     if let Some(ins) = seg.insulation_thickness {
         if ins > EPS {
-            let ins_poly = expand_profile_for_insulation(&pt.profile, ins, seg.roll_rad);
+            let ins_poly =
+                expand_profile_for_insulation(&ctx.pt.profile, ins, seg.roll_rad, arc_segments);
             let mut ins_builder = MeshBuilder::new();
-            sweep_profile_along_polyline(&mut ins_builder, &ins_poly, &pts, &frame.placement);
-            let ins_mat_id = pt
+            sweep_profile_along_polyline_with_smoothing(
+                &mut ins_builder,
+                &ins_poly,
+                &pts,
+                &ctx.frame.placement,
+                smooth_outer,
+            );
+            let ins_mat_id = ctx
+                .pt
                 .insulation_material_id
                 .clone()
-                .unwrap_or_else(|| pt.material_id.clone());
+                .unwrap_or_else(|| ctx.pt.material_id.clone());
             if let Some(mesh) = ins_builder.finish(
                 seg.id.clone(),
                 EntityType::MepSegment,
                 format!("{} (Insulation)", seg.name),
-                &frame,
+                &ctx.frame,
                 MeshStyle {
                     material_id: Some(ins_mat_id),
-                    color: sys.color.clone(),
+                    color: ctx.sys.color.clone(),
                     opacity: 0.35,
                 },
             ) {
@@ -3419,25 +3904,206 @@ fn build_mep_segment_meshes(
     out
 }
 
-fn expand_profile_for_insulation(profile: &Profile2, ins: f64, roll_rad: f64) -> Polygon2 {
+fn build_mep_segment_instanced(
+    index: &ModelIndex<'_>,
+    seg: &MepSegmentEntity,
+    max_chord_err: f64,
+    quality: GeometryQuality,
+    registry: &mut TemplateRegistry,
+) -> (Vec<RenderMesh>, Vec<RenderTemplateInstance>) {
+    let Some(ctx) = mep_segment_context(index, seg) else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let (start, end) = match ctx.curve {
+        Curve3::Line { start, end } => (start, end),
+        _ => {
+            return (
+                build_mep_segment_meshes(index, seg, max_chord_err, quality),
+                Vec::new(),
+            );
+        }
+    };
+
+    let (template_id, sx_core, sy_core, sx_ins, sy_ins) = match ctx.pt.profile {
+        Profile2::Circle { radius } => {
+            if radius <= EPS || !radius.is_finite() {
+                return (Vec::new(), Vec::new());
+            }
+            let ins = seg.insulation_thickness.unwrap_or(0.0);
+            (
+                registry.unit_cylinder_id(),
+                radius,
+                radius,
+                radius + ins,
+                radius + ins,
+            )
+        }
+        Profile2::Pipe { outer_diameter, .. } => {
+            let radius = 0.5 * outer_diameter;
+            if radius <= EPS || !radius.is_finite() {
+                return (Vec::new(), Vec::new());
+            }
+            let ins = seg.insulation_thickness.unwrap_or(0.0);
+            (
+                registry.unit_cylinder_id(),
+                radius,
+                radius,
+                radius + ins,
+                radius + ins,
+            )
+        }
+        Profile2::Rect { width, height } | Profile2::HollowRect { width, height, .. } => {
+            if width <= EPS || height <= EPS || !width.is_finite() || !height.is_finite() {
+                return (Vec::new(), Vec::new());
+            }
+            let ins = seg.insulation_thickness.unwrap_or(0.0);
+            (
+                registry.unit_box_id(),
+                width,
+                height,
+                width + 2.0 * ins,
+                height + 2.0 * ins,
+            )
+        }
+        _ => {
+            return (
+                build_mep_segment_meshes(index, seg, max_chord_err, quality),
+                Vec::new(),
+            );
+        }
+    };
+
+    let Some(t0) = normalize3(sub3(end, start)) else {
+        return (Vec::new(), Vec::new());
+    };
+    let up_ref = if t0[2].abs() < 0.99 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let right_local = normalize3(cross3(up_ref, t0)).unwrap_or([0.0, 1.0, 0.0]);
+    let up_local = normalize3(cross3(t0, right_local)).unwrap_or([0.0, 0.0, 1.0]);
+
+    let p0 = transform_point3(start, &ctx.frame.placement);
+    let p1 = transform_point3(end, &ctx.frame.placement);
+    let axis_z = sub3(p1, p0);
+    let right_world = rotate_normal_z(right_local, &ctx.frame.placement);
+    let up_world = rotate_normal_z(up_local, &ctx.frame.placement);
+
+    let (sin_r, cos_r) = seg.roll_rad.sin_cos();
+    let basis_x = add3(scale3(right_world, cos_r), scale3(up_world, sin_r));
+    let basis_y = add3(scale3(right_world, -sin_r), scale3(up_world, cos_r));
+
+    let make_transform = |sx: f64, sy: f64| -> [f64; 16] {
+        [
+            basis_x[0] * sx,
+            basis_x[1] * sx,
+            basis_x[2] * sx,
+            0.0,
+            basis_y[0] * sy,
+            basis_y[1] * sy,
+            basis_y[2] * sy,
+            0.0,
+            axis_z[0],
+            axis_z[1],
+            axis_z[2],
+            0.0,
+            p0[0],
+            p0[1],
+            p0[2],
+            1.0,
+        ]
+    };
+
+    let mut insts = Vec::new();
+    let core_xform = make_transform(sx_core, sy_core);
+    if let Some(aabb) = registry.template_aabb(template_id, &core_xform) {
+        insts.push(RenderTemplateInstance {
+            entity_id: seg.id.clone(),
+            entity_type: EntityType::MepSegment,
+            name: seg.name.clone(),
+            building_id: ctx.frame.building_id.clone(),
+            storey_id: ctx.frame.storey_id.clone(),
+            material_id: Some(ctx.pt.material_id.clone()),
+            color: ctx.sys.color.clone(),
+            opacity: 1.0,
+            template_id,
+            transform: core_xform,
+            aabb,
+        });
+    }
+
+    if let Some(ins) = seg.insulation_thickness {
+        if ins > EPS {
+            let ins_xform = make_transform(sx_ins, sy_ins);
+            if let Some(aabb) = registry.template_aabb(template_id, &ins_xform) {
+                let ins_mat_id = ctx
+                    .pt
+                    .insulation_material_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.pt.material_id.clone());
+                insts.push(RenderTemplateInstance {
+                    entity_id: seg.id.clone(),
+                    entity_type: EntityType::MepSegment,
+                    name: format!("{} (Insulation)", seg.name),
+                    building_id: ctx.frame.building_id.clone(),
+                    storey_id: ctx.frame.storey_id.clone(),
+                    material_id: Some(ins_mat_id),
+                    color: ctx.sys.color.clone(),
+                    opacity: 0.35,
+                    template_id,
+                    transform: ins_xform,
+                    aabb,
+                });
+            }
+        }
+    }
+
+    (Vec::new(), insts)
+}
+
+fn expand_profile_for_insulation(
+    profile: &Profile2,
+    ins: f64,
+    roll_rad: f64,
+    arc_segments: usize,
+) -> Polygon2 {
     match profile {
-        Profile2::Circle { radius } => profile_polygon_with_justify(
+        Profile2::Circle { radius } => profile_polygon_with_justify_segments(
             &Profile2::Circle {
                 radius: radius + ins,
             },
             SectionJustify::Center,
             roll_rad,
+            arc_segments,
         ),
-        Profile2::Rect { width, height } => profile_polygon_with_justify(
-            &Profile2::Rect {
-                width: width + 2.0 * ins,
-                height: height + 2.0 * ins,
+        Profile2::Pipe { outer_diameter, .. } => profile_polygon_with_justify_segments(
+            &Profile2::Circle {
+                radius: 0.5 * outer_diameter + ins,
             },
             SectionJustify::Center,
             roll_rad,
+            arc_segments,
         ),
+        Profile2::Rect { width, height } | Profile2::HollowRect { width, height, .. } => {
+            profile_polygon_with_justify_segments(
+                &Profile2::Rect {
+                    width: width + 2.0 * ins,
+                    height: height + 2.0 * ins,
+                },
+                SectionJustify::Center,
+                roll_rad,
+                arc_segments,
+            )
+        }
         other => {
-            let mut poly = profile_polygon_with_justify(other, SectionJustify::Center, roll_rad);
+            let mut poly = profile_polygon_with_justify_segments(
+                other,
+                SectionJustify::Center,
+                roll_rad,
+                arc_segments,
+            );
             poly.holes.clear();
             for p in &mut poly.outer {
                 let r = p[0].hypot(p[1]);
@@ -3452,14 +4118,7 @@ fn expand_profile_for_insulation(profile: &Profile2, ins: f64, roll_rad: f64) ->
     }
 }
 
-fn build_mep_node_mesh(index: &ModelIndex<'_>, node: &MepNodeEntity) -> Option<RenderMesh> {
-    let sys_id = node.parent.as_deref()?;
-    let Entity::MepSystem(sys) = index.get(sys_id)? else {
-        return None;
-    };
-    let sys_frame = index.mep_system_frame(sys_id);
-    let wp = transform_point3(node.position, &sys_frame);
-
+fn mep_node_radius(index: &ModelIndex<'_>, node: &MepNodeEntity) -> f64 {
     let mut max_r = 0.0_f64;
     for seg_ent in index.incident_segments(&node.id) {
         if let Entity::MepSegment(seg) = seg_ent {
@@ -3473,24 +4132,37 @@ fn build_mep_node_mesh(index: &ModelIndex<'_>, node: &MepNodeEntity) -> Option<R
             }
         }
     }
-    let radius = (if max_r > 0.0 { max_r * 1.15 } else { 0.04 }).clamp(0.02, 0.5);
+    (if max_r > 0.0 { max_r * 1.15 } else { 0.04 }).clamp(0.02, 0.5)
+}
+
+fn build_mep_node_mesh(
+    index: &ModelIndex<'_>,
+    node: &MepNodeEntity,
+    quality: GeometryQuality,
+) -> Option<RenderMesh> {
+    let sys_id = node.parent.as_deref()?;
+    let Entity::MepSystem(sys) = index.get(sys_id)? else {
+        return None;
+    };
+    let sys_frame = index.mep_system_frame(sys_id);
+    let wp = transform_point3(node.position, &sys_frame);
+    let radius = mep_node_radius(index, node);
+    let (rings, sectors) = mep_node_sphere_tessellation(quality);
 
     let mut builder = MeshBuilder::new();
     let world_p = Placement3 {
         position: wp,
         rotation: quat_identity(),
     };
-    push_solid_prim(
+    push_sphere_mesh(
         &mut builder,
-        &SolidPrim::Sphere {
-            center: [0.0, 0.0, 0.0],
-            radius,
-            material_id: None,
-        },
+        [0.0, 0.0, 0.0],
+        radius,
+        rings,
+        sectors,
         &world_p,
         None,
         false,
-        0.02,
     );
 
     let frame = EntityFrame {
@@ -3509,6 +4181,39 @@ fn build_mep_node_mesh(index: &ModelIndex<'_>, node: &MepNodeEntity) -> Option<R
             opacity: 1.0,
         },
     )
+}
+
+fn build_mep_node_instanced(
+    index: &ModelIndex<'_>,
+    node: &MepNodeEntity,
+    registry: &mut TemplateRegistry,
+) -> Option<RenderTemplateInstance> {
+    let sys_id = node.parent.as_deref()?;
+    let Entity::MepSystem(sys) = index.get(sys_id)? else {
+        return None;
+    };
+    let sys_frame = index.mep_system_frame(sys_id);
+    let wp = transform_point3(node.position, &sys_frame);
+    let radius = mep_node_radius(index, node);
+    let template_id = registry.unit_sphere_id();
+    let transform = [
+        radius, 0.0, 0.0, 0.0, 0.0, radius, 0.0, 0.0, 0.0, 0.0, radius, 0.0, wp[0], wp[1], wp[2],
+        1.0,
+    ];
+    let aabb = registry.template_aabb(template_id, &transform)?;
+    Some(RenderTemplateInstance {
+        entity_id: node.id.clone(),
+        entity_type: EntityType::MepNode,
+        name: node.name.clone(),
+        building_id: index.building_of(sys_id).map(str::to_owned),
+        storey_id: node.storey_id.clone(),
+        material_id: None,
+        color: sys.color.clone(),
+        opacity: 1.0,
+        template_id,
+        transform,
+        aabb,
+    })
 }
 
 // ---------- Tier 4 Builders: Covering, Reinforcement, Terrain, SiteElement, Mass ----------
@@ -4462,5 +5167,79 @@ mod tests {
             .find(|mesh| mesh.entity_id == "wall:t")
             .unwrap();
         assert!((mt.aabb.min[1] - 0.03).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mesh_builder_deduplicates_coplanar_vertices_and_emits_unit_normals() {
+        let mut builder = MeshBuilder::new();
+        // Single planar quad -> 4 shared vertices, 6 indices (instead of 6 vertices).
+        builder.push_quad_auto([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]);
+        assert_eq!(builder.positions.len(), 4);
+        assert_eq!(builder.indices, vec![0, 1, 2, 0, 2, 3]);
+
+        // Adjacent coplanar quad sharing edge [1,0,0]..[1,1,0] -> only 2 new vertices (total 6).
+        builder.push_quad_auto([
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ]);
+        assert_eq!(builder.positions.len(), 6);
+        assert_eq!(builder.indices.len(), 12);
+        for n in &builder.normals {
+            assert!(n.iter().all(|v| v.is_finite()));
+            let mag = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((mag - 1.0).abs() < 1e-9);
+        }
+        for &idx in &builder.indices {
+            assert!((idx as usize) < builder.positions.len());
+        }
+    }
+
+    #[test]
+    fn smooth_sphere_and_cylinder_share_curved_vertices_with_sharp_caps() {
+        let mut sphere = MeshBuilder::new();
+        push_sphere_mesh(
+            &mut sphere,
+            [0.0, 0.0, 0.0],
+            1.0,
+            8,
+            16,
+            &Placement3::default(),
+            None,
+            false,
+        );
+        // 2 poles + 7 rings * 16 sectors = 114 indexed vertices (vs 672 unshared)
+        assert_eq!(sphere.positions.len(), 114);
+        assert_eq!(sphere.indices.len(), 224 * 3);
+        for (p, n) in sphere.positions.iter().zip(sphere.normals.iter()) {
+            let dot = p[0] * n[0] + p[1] * n[1] + p[2] * n[2];
+            assert!((dot - 1.0).abs() < 1e-9);
+        }
+
+        let mut cyl = MeshBuilder::new();
+        push_cylinder_mesh(
+            &mut cyl,
+            [0.0, 0.0, 0.0],
+            1.0,
+            2.0,
+            [0.0, 0.0, 1.0],
+            16,
+            &Placement3::default(),
+            None,
+            false,
+        );
+        // 2*16 side + (1+16) bot cap + (1+16) top cap = 66 indexed vertices (vs 192 unshared)
+        assert_eq!(cyl.positions.len(), 66);
+        assert_eq!(cyl.indices.len(), 64 * 3);
+        // Every vertex normal is either radial (z == 0) or axial cap (|z| == 1)
+        for n in &cyl.normals {
+            assert!(n[2].abs() < 1e-9 || (n[2].abs() - 1.0).abs() < 1e-9);
+        }
     }
 }

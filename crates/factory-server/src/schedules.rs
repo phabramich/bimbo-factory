@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::FactoryApiError;
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomRow {
     #[serde(flatten)]
@@ -23,7 +23,7 @@ pub struct RoomRow {
     demolished_phase: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomChange {
     id: String,

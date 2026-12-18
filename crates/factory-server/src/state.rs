@@ -3,7 +3,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::http::StatusCode;
-use bimbo_engine::{compute_quantities, BimEngine, CommitMetadata, CommitResult, EngineError};
+use bimbo_engine::{
+    compute_quantities, dependent_entity_ids, BimEngine, CommitMetadata, CommitResult, EngineError,
+};
 use bimbo_render_plan::{
     build_render_plan, export_model_to_ifc43, export_render_plan_to_glb, render_storey_svg,
     RenderPlanOptions, SvgOptions,
@@ -13,8 +15,8 @@ use bimbo_schema::{
     EntityMeta, FamilyInstanceEntity, FamilyTypeEntity, HostPlacement, MaterialEntity, Placement2,
     Placement3, StoreyEntity, StoreyKind, ValidationError,
 };
-use bimbo_server::WsHub;
-use factory_gates::run_mr_pipeline;
+use bimbo_server::{BinaryPayloadCache, WsHub};
+use factory_gates::{compute_tep_diff, run_mr_pipeline};
 use factory_vcs::{
     default_family_records, diff_models, evaluate_family, find_lca, model_diff_to_patch,
     three_way_merge, ArtifactKind, BranchRecord, BuildArtifactRecord, ConflictChoice, DirtyStatus,
@@ -23,14 +25,18 @@ use factory_vcs::{
 };
 use uuid::Uuid;
 
+use crate::cache::{
+    CachedReviewSnapshot, ReviewSnapshotCache, ReviewSnapshotKey, BMBP_CACHE_MAX_BYTES,
+    BMBP_CACHE_MAX_ENTRIES, REVIEW_SNAPSHOT_CACHE_CAPACITY,
+};
 use crate::error::FactoryApiError;
 
 #[derive(Clone, Debug)]
 pub struct MrEvalContext {
     pub mr: MergeRequestRecord,
     pub branches: Option<(BranchRecord, BranchRecord)>,
-    pub base_model: BimboModel,
-    pub eval_head_model: BimboModel,
+    pub base_model: Arc<BimboModel>,
+    pub eval_head_model: Arc<BimboModel>,
     pub eval_head_label: String,
     pub lca_commit: Option<String>,
     pub conflicts: Vec<MergeConflict>,
@@ -45,6 +51,16 @@ pub struct FactoryState {
     pub engine: Arc<BimEngine>,
     pub ws_hub: WsHub,
     pub automatic_checks: bool,
+    pub review_cache: Arc<ReviewSnapshotCache>,
+    pub bmbp_cache: Arc<BinaryPayloadCache>,
+    pub heavy_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+fn default_heavy_semaphore() -> Arc<tokio::sync::Semaphore> {
+    let permits = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    Arc::new(tokio::sync::Semaphore::new(permits))
 }
 
 impl FactoryState {
@@ -59,6 +75,12 @@ impl FactoryState {
             engine: Arc::new(engine),
             ws_hub: WsHub::new(),
             automatic_checks: false,
+            review_cache: Arc::new(ReviewSnapshotCache::new(REVIEW_SNAPSHOT_CACHE_CAPACITY)),
+            bmbp_cache: Arc::new(BinaryPayloadCache::new(
+                BMBP_CACHE_MAX_ENTRIES,
+                BMBP_CACHE_MAX_BYTES,
+            )),
+            heavy_semaphore: default_heavy_semaphore(),
         };
         state.sync_all_branch_workspaces()?;
         state.sync_stored_assets_to_engine()?;
@@ -74,9 +96,29 @@ impl FactoryState {
             engine: Arc::new(engine),
             ws_hub: WsHub::new(),
             automatic_checks: false,
+            review_cache: Arc::new(ReviewSnapshotCache::new(REVIEW_SNAPSHOT_CACHE_CAPACITY)),
+            bmbp_cache: Arc::new(BinaryPayloadCache::new(
+                BMBP_CACHE_MAX_ENTRIES,
+                BMBP_CACHE_MAX_BYTES,
+            )),
+            heavy_semaphore: default_heavy_semaphore(),
         };
         state.ensure_default_library_seeded()?;
         Ok(state)
+    }
+
+    pub fn invalidate_mr_caches(&self, repo_id: &str, mr_number: u64) {
+        self.review_cache.invalidate_mr(repo_id, mr_number);
+        let prefix = format!("mr:{repo_id}:{mr_number}:");
+        self.bmbp_cache.remove_where(|k| k.starts_with(&prefix));
+    }
+
+    pub fn invalidate_repo_caches(&self, repo_id: &str) {
+        self.review_cache.invalidate_repo(repo_id);
+        let mr_prefix = format!("mr:{repo_id}:");
+        let commit_prefix = format!("commit:{repo_id}:");
+        self.bmbp_cache
+            .remove_where(|k| k.starts_with(&mr_prefix) || k.starts_with(&commit_prefix));
     }
 
     pub fn with_automatic_checks(mut self, enabled: bool) -> Self {
@@ -387,10 +429,11 @@ impl FactoryState {
         match self.engine.get_snapshot(workspace_doc_id) {
             Ok(model) => Ok(model),
             Err(EngineError::DocumentNotFound(_)) => {
-                let model = self.lock_vcs()?.load_model(repo_id, head_commit)?;
+                let model = self.lock_vcs()?.load_model_arc(repo_id, head_commit)?;
+                let cloned = (*model).clone();
                 self.engine
-                    .import_model(Some(workspace_doc_id.to_owned()), model.clone())?;
-                Ok(model)
+                    .import_model(Some(workspace_doc_id.to_owned()), cloned.clone())?;
+                Ok(cloned)
             }
             Err(err) => Err(err.into()),
         }
@@ -411,7 +454,7 @@ impl FactoryState {
         if require_clean {
             let committed = self
                 .lock_vcs()?
-                .load_model(&branch.repo_id, &branch.head_commit)?;
+                .load_model_arc(&branch.repo_id, &branch.head_commit)?;
             if live.entities != committed.entities || live.roots != committed.roots {
                 return Err(FactoryApiError::new(StatusCode::CONFLICT, "WORKSPACE_DIRTY",
                     "В рабочей копии есть изменения. Сначала сохраните черновик отдельным коммитом."));
@@ -426,8 +469,17 @@ impl FactoryState {
         head_commit: &str,
         workspace_doc_id: &str,
     ) -> Result<DirtyStatus, FactoryApiError> {
-        let committed = self.lock_vcs()?.load_model(repo_id, head_commit)?;
+        let committed = self.lock_vcs()?.load_model_arc(repo_id, head_commit)?;
         let live = self.ensure_branch_workspace(repo_id, head_commit, workspace_doc_id)?;
+        if live.entities == committed.entities {
+            return Ok(DirtyStatus {
+                is_dirty: false,
+                added: 0,
+                modified: 0,
+                deleted: 0,
+                live_revision: live.revision,
+            });
+        }
         let diff = diff_models(
             &committed,
             &live,
@@ -527,6 +579,119 @@ impl FactoryState {
         self.resolve_candidate(repo_id, mr_number, sync_refs, &BTreeMap::new(), false)
     }
 
+    pub fn get_or_build_review_snapshot(
+        &self,
+        repo_id: &str,
+        mr_number: u64,
+        preview: bool,
+    ) -> Result<Arc<CachedReviewSnapshot>, FactoryApiError> {
+        let key = {
+            let vcs = self.lock_vcs()?;
+            let mr = vcs.get_mr_by_number(repo_id, mr_number)?;
+            if mr.status != MergeRequestStatus::Open {
+                let head_hash = mr.merge_commit.unwrap_or(mr.head_commit);
+                ReviewSnapshotKey {
+                    repo_id: repo_id.to_owned(),
+                    mr_number,
+                    base_commit: mr.base_commit,
+                    head_commit: head_hash,
+                    draft_revision: None,
+                    preview: false,
+                }
+            } else {
+                let src_branch = vcs.get_branch(repo_id, &mr.source_branch)?;
+                let tgt_branch = vcs.get_branch(repo_id, &mr.target_branch)?;
+                let base_commit = tgt_branch.head_commit;
+                let head_commit = src_branch.head_commit;
+                let src_ws_doc_id = src_branch.workspace_doc_id;
+                drop(vcs);
+                let live_rev = if preview {
+                    Some(self.engine.get_snapshot(&src_ws_doc_id)?.revision)
+                } else {
+                    None
+                };
+                ReviewSnapshotKey {
+                    repo_id: repo_id.to_owned(),
+                    mr_number,
+                    base_commit,
+                    head_commit,
+                    draft_revision: live_rev,
+                    preview,
+                }
+            }
+        };
+
+        if let Some(cached) = self.review_cache.get(&key) {
+            return Ok(cached);
+        }
+
+        let (ctx, observed_live_rev) = self.resolve_candidate_with_live_rev(
+            repo_id,
+            mr_number,
+            false,
+            &BTreeMap::new(),
+            preview,
+        )?;
+        let diff = diff_models(
+            &ctx.base_model,
+            &ctx.eval_head_model,
+            Some(ctx.mr.base_commit.clone()),
+            ctx.eval_head_label.clone(),
+        )?;
+        let compact_diff = diff.to_compact();
+        let changed_ids = diff.touched_ids();
+        let mut dependent_ids = dependent_entity_ids(&ctx.base_model, &changed_ids);
+        dependent_ids.extend(dependent_entity_ids(&ctx.eval_head_model, &changed_ids));
+        let mut affected_ids = changed_ids.clone();
+        affected_ids.extend(dependent_ids.iter().cloned());
+        let tep_diff = compute_tep_diff(&ctx.base_model, &ctx.eval_head_model);
+        let room_changes = crate::schedules::compare_rooms(&ctx.base_model, &ctx.eval_head_model)?;
+
+        let snapshot = Arc::new(CachedReviewSnapshot {
+            ctx,
+            diff: Arc::new(diff),
+            compact_diff: Arc::new(compact_diff),
+            changed_ids: Arc::new(changed_ids),
+            dependent_ids: Arc::new(dependent_ids),
+            affected_ids: Arc::new(affected_ids),
+            tep_diff: Arc::new(tep_diff),
+            room_changes: Arc::new(room_changes),
+        });
+
+        let actual_is_open = snapshot.ctx.mr.status == MergeRequestStatus::Open;
+        let actual_head = if actual_is_open {
+            snapshot.ctx.mr.head_commit.clone()
+        } else {
+            snapshot.ctx.eval_head_label.clone()
+        };
+        let actual_key = ReviewSnapshotKey {
+            repo_id: repo_id.to_owned(),
+            mr_number,
+            base_commit: snapshot.ctx.mr.base_commit.clone(),
+            head_commit: actual_head,
+            draft_revision: if actual_is_open && preview {
+                observed_live_rev
+            } else {
+                None
+            },
+            preview: actual_is_open && preview,
+        };
+        self.review_cache
+            .insert(actual_key.clone(), Arc::clone(&snapshot));
+        if actual_is_open && preview && snapshot.ctx.draft_revision.is_none() {
+            self.review_cache.insert(
+                ReviewSnapshotKey {
+                    draft_revision: None,
+                    preview: false,
+                    ..actual_key
+                },
+                Arc::clone(&snapshot),
+            );
+        }
+
+        Ok(snapshot)
+    }
+
     pub(crate) fn resolve_candidate(
         &self,
         repo_id: &str,
@@ -535,33 +700,54 @@ impl FactoryState {
         resolutions: &BTreeMap<String, ConflictChoice>,
         preview: bool,
     ) -> Result<MrEvalContext, FactoryApiError> {
+        let (ctx, _) = self.resolve_candidate_with_live_rev(
+            repo_id,
+            mr_number,
+            sync_refs,
+            resolutions,
+            preview,
+        )?;
+        Ok(ctx)
+    }
+
+    fn resolve_candidate_with_live_rev(
+        &self,
+        repo_id: &str,
+        mr_number: u64,
+        sync_refs: bool,
+        resolutions: &BTreeMap<String, ConflictChoice>,
+        preview: bool,
+    ) -> Result<(MrEvalContext, Option<u64>), FactoryApiError> {
         let mut vcs = self.lock_vcs()?;
         let mut mr = vcs.get_mr_by_number(repo_id, mr_number)?;
 
         if mr.status != MergeRequestStatus::Open {
-            let base_model = vcs.load_model(repo_id, &mr.base_commit)?;
+            let base_model = vcs.load_model_arc(repo_id, &mr.base_commit)?;
             let head_hash = mr
                 .merge_commit
                 .as_deref()
                 .unwrap_or(&mr.head_commit)
                 .to_owned();
-            let eval_head_model = vcs.load_model(repo_id, &head_hash)?;
-            return Ok(MrEvalContext {
-                branches: None,
-                draft_revision: None,
-                base_model,
-                eval_head_model,
-                eval_head_label: head_hash,
-                lca_commit: find_lca(&vcs, repo_id, &mr.base_commit, &mr.head_commit)?,
-                conflicts: Vec::new(),
-                merge_validation_errors: Vec::new(),
-                evaluation_mode: if mr.status == MergeRequestStatus::Merged {
-                    "historicalMerge".to_owned()
-                } else {
-                    "closedSnapshot".to_owned()
+            let eval_head_model = vcs.load_model_arc(repo_id, &head_hash)?;
+            return Ok((
+                MrEvalContext {
+                    branches: None,
+                    draft_revision: None,
+                    base_model,
+                    eval_head_model,
+                    eval_head_label: head_hash,
+                    lca_commit: find_lca(&vcs, repo_id, &mr.base_commit, &mr.head_commit)?,
+                    conflicts: Vec::new(),
+                    merge_validation_errors: Vec::new(),
+                    evaluation_mode: if mr.status == MergeRequestStatus::Merged {
+                        "historicalMerge".to_owned()
+                    } else {
+                        "closedSnapshot".to_owned()
+                    },
+                    mr,
                 },
-                mr,
-            });
+                None,
+            ));
         }
 
         let src_branch = vcs.get_branch(repo_id, &mr.source_branch)?;
@@ -582,11 +768,11 @@ impl FactoryState {
         // the actual pair of revisions used to compute this comparison.
         mr.base_commit.clone_from(&tgt_branch.head_commit);
         mr.head_commit.clone_from(&src_branch.head_commit);
-        let target_model = vcs.load_model(repo_id, &tgt_branch.head_commit)?;
+        let target_model = vcs.load_model_arc(repo_id, &tgt_branch.head_commit)?;
         let committed = if mr.base_commit == mr.head_commit {
-            target_model.clone()
+            Arc::clone(&target_model)
         } else {
-            vcs.load_model(repo_id, &src_branch.head_commit)?
+            vcs.load_model_arc(repo_id, &src_branch.head_commit)?
         };
         let lca_commit = find_lca(
             &vcs,
@@ -595,30 +781,36 @@ impl FactoryState {
             &src_branch.head_commit,
         )?;
         let lca_model = match &lca_commit {
-            Some(h) if h == &mr.base_commit => target_model.clone(),
-            Some(h) if h == &mr.head_commit => committed.clone(),
-            Some(h) => vcs.load_model(repo_id, h)?,
-            None => BimboModel::empty_site("site:main", "Site"),
+            Some(h) if h == &mr.base_commit => Arc::clone(&target_model),
+            Some(h) if h == &mr.head_commit => Arc::clone(&committed),
+            Some(h) => vcs.load_model_arc(repo_id, h)?,
+            None => Arc::new(BimboModel::empty_site("site:main", "Site")),
         };
 
         drop(vcs);
         // Review can include an uncommitted source snapshot. Publication, checks
         // and opening proposals always use the committed pair.
-        let draft = if preview {
+        let (draft, observed_live_rev) = if preview {
             let live = self.engine.get_snapshot(&src_branch.workspace_doc_id)?;
-            (live.entities != committed.entities || live.roots != committed.roots).then_some(live)
+            let rev = live.revision;
+            let draft = (live.entities != committed.entities || live.roots != committed.roots)
+                .then_some(live);
+            (draft, Some(rev))
         } else {
-            None
+            (None, None)
         };
         let draft_revision = draft.as_ref().map(|m| m.revision);
-        let source_model = draft.unwrap_or(committed);
+        let source_model = match draft {
+            Some(live) => Arc::new(live),
+            None => committed,
+        };
         let branches = Some((src_branch, tgt_branch));
-        match three_way_merge(&lca_model, &target_model, &source_model, resolutions)? {
-            MergeOutcome::Clean { model: merged } => Ok(MrEvalContext {
+        let ctx = match three_way_merge(&lca_model, &target_model, &source_model, resolutions)? {
+            MergeOutcome::Clean { model: merged } => MrEvalContext {
                 branches,
                 draft_revision,
                 base_model: target_model,
-                eval_head_model: merged,
+                eval_head_model: Arc::new(merged),
                 eval_head_label: mr.head_commit.clone(),
                 lca_commit,
                 conflicts: Vec::new(),
@@ -630,8 +822,8 @@ impl FactoryState {
                 }
                 .into(),
                 mr,
-            }),
-            MergeOutcome::Conflicts { conflicts } => Ok(MrEvalContext {
+            },
+            MergeOutcome::Conflicts { conflicts } => MrEvalContext {
                 branches,
                 draft_revision,
                 base_model: lca_model,
@@ -642,8 +834,8 @@ impl FactoryState {
                 merge_validation_errors: Vec::new(),
                 evaluation_mode: "conflictFallback".to_owned(),
                 mr,
-            }),
-            MergeOutcome::ValidationFailed { errors } => Ok(MrEvalContext {
+            },
+            MergeOutcome::ValidationFailed { errors } => MrEvalContext {
                 branches,
                 draft_revision,
                 base_model: lca_model,
@@ -654,8 +846,9 @@ impl FactoryState {
                 merge_validation_errors: errors,
                 evaluation_mode: "conflictFallback".to_owned(),
                 mr,
-            }),
-        }
+            },
+        };
+        Ok((ctx, observed_live_rev))
     }
 
     pub fn run_and_store_gates_for_mr(

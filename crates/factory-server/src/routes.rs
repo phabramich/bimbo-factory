@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bimbo_engine::{
@@ -11,14 +12,16 @@ use bimbo_engine::{
 };
 use bimbo_intents::{compile_intent, BatchItem, Intent, UuidIdGenerator};
 use bimbo_render_plan::{
-    build_render_plan, export_model_to_ifc43, export_render_plan_to_glb, render_storey_svg,
-    RenderPlan, RenderPlanOptions, SvgOptions,
+    build_render_plan, build_render_plan_partial, encode_render_plan_binary,
+    encode_render_plan_binary_v2, export_model_to_ifc43, export_render_plan_to_glb,
+    render_storey_svg, GeometryQuality, RenderPlan, RenderPlanOptions, SvgOptions,
 };
 use bimbo_schema::{
     apply_patch, quat_from_z_angle, validate_model, BimboModel, ComponentCategory, EntityId,
     EntityMeta, EntityType, ExternalRef, HostPlacement, HostingMode, MeshFormat, Placement3,
     ShapeAsset, BIMBO_FORMAT, BIMBO_VERSION,
 };
+use bimbo_server::cache::{binary_payload_response, CachedBinaryPayload};
 use factory_gates::{
     clash_key, compute_delta_clashes, compute_tep_diff, suggest_mep_clash_fix, DeltaClashReport,
     TepDiff,
@@ -35,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::cache::CachedReviewSnapshot;
 use crate::demo::{seed_demo_repo, DemoSeedResult};
 use crate::error::FactoryApiError;
 use crate::state::FactoryState;
@@ -369,6 +373,9 @@ pub struct RenderQuery {
     pub spaces: Option<bool>,
     pub grid: Option<bool>,
     pub openings: Option<bool>,
+    pub binary: Option<bool>,
+    pub v: Option<u32>,
+    pub quality: Option<GeometryQuality>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -384,6 +391,9 @@ pub struct MrRenderPlanQuery {
     pub spaces: Option<bool>,
     pub grid: Option<bool>,
     pub openings: Option<bool>,
+    pub v: Option<u32>,
+    pub quality: Option<GeometryQuality>,
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -549,6 +559,125 @@ pub struct MrReadQuery {
     compact: bool,
 }
 
+async fn run_heavy_blocking<F, T>(state: &FactoryState, f: F) -> Result<T, FactoryApiError>
+where
+    F: FnOnce() -> Result<T, FactoryApiError> + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = Arc::clone(&state.heavy_semaphore)
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            FactoryApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVER_SHUTTING_DOWN",
+                "heavy task semaphore closed",
+            )
+        })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|err| {
+        FactoryApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            format!("blocking task failed: {err}"),
+        )
+    })?
+}
+
+fn parse_bmbp_version(v: Option<u32>) -> Result<u32, FactoryApiError> {
+    match v.unwrap_or(1) {
+        1 => Ok(1),
+        2 => Ok(2),
+        other => Err(FactoryApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_ARGUMENT",
+            format!("unsupported BMBP version {other}; expected 1 or 2"),
+        )),
+    }
+}
+
+fn parse_mr_scope(scope: Option<&str>) -> Result<&'static str, FactoryApiError> {
+    match scope {
+        None | Some("full") => Ok("full"),
+        Some("changes") => Ok("changes"),
+        Some("context") => Ok("context"),
+        Some(other) => Err(FactoryApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_ARGUMENT",
+            format!("unsupported render-plan scope '{other}'; expected full, changes, or context"),
+        )),
+    }
+}
+
+fn render_opts_cache_key(opts: &RenderPlanOptions) -> String {
+    serde_json::to_string(opts).unwrap_or_else(|_| {
+        format!(
+            "spaces={}:openings={}:grid={}:quality={:?}:instanced={}",
+            opts.include_spaces,
+            opts.include_openings,
+            opts.include_grid,
+            opts.quality,
+            opts.instanced,
+        )
+    })
+}
+
+fn encode_render_plan_bytes(
+    bmbp_version: u32,
+    plan: &RenderPlan,
+) -> Result<Vec<u8>, FactoryApiError> {
+    let bytes = if bmbp_version == 2 {
+        encode_render_plan_binary_v2(plan)?
+    } else {
+        encode_render_plan_binary(plan)?
+    };
+    Ok(bytes)
+}
+
+fn cached_binary_from_plan(
+    bmbp_version: u32,
+    plan: &RenderPlan,
+) -> Result<CachedBinaryPayload, FactoryApiError> {
+    let raw = encode_render_plan_bytes(bmbp_version, plan)?;
+    CachedBinaryPayload::from_raw(raw).map_err(|err| {
+        FactoryApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "COMPRESSION_ERROR",
+            format!("failed to gzip render plan payload: {err}"),
+        )
+    })
+}
+
+fn build_mr_scoped_render_plan(
+    snap: &CachedReviewSnapshot,
+    side: &str,
+    scope: &str,
+    opts: &RenderPlanOptions,
+) -> RenderPlan {
+    let model = if side == "base" {
+        &snap.ctx.base_model
+    } else {
+        &snap.ctx.eval_head_model
+    };
+    match scope {
+        "changes" => build_render_plan_partial(model, opts, &snap.affected_ids),
+        "context" => {
+            let context_ids: BTreeSet<EntityId> = model
+                .entities
+                .keys()
+                .filter(|id| !snap.affected_ids.contains(*id))
+                .cloned()
+                .collect();
+            build_render_plan_partial(model, opts, &context_ids)
+        }
+        _ => build_render_plan(model, opts),
+    }
+}
+
 fn read_mr_detail(
     state: &FactoryState,
     slug: &str,
@@ -556,7 +685,8 @@ fn read_mr_detail(
     query: MrReadQuery,
 ) -> Result<MrDetailResponse, FactoryApiError> {
     let repo = state.lock_vcs()?.get_repo_by_slug(slug)?;
-    let ctx = state.resolve_candidate(&repo.id, number, false, &BTreeMap::new(), query.preview)?;
+    let snap = state.get_or_build_review_snapshot(&repo.id, number, query.preview)?;
+    let ctx = &snap.ctx;
     let (latest_gate_run, threads) = {
         let vcs = state.lock_vcs()?;
         let latest_gate_run = if !query.compact || state.automatic_checks {
@@ -579,13 +709,12 @@ fn read_mr_detail(
         None => (None, DirtyStatus::default(), DirtyStatus::default()),
     };
 
-    let diff = diff_models(
-        &ctx.base_model,
-        &ctx.eval_head_model,
-        Some(ctx.mr.base_commit.clone()),
-        ctx.eval_head_label.clone(),
-    )?;
-    let tep_diff = compute_tep_diff(&ctx.base_model, &ctx.eval_head_model);
+    let diff = if query.compact {
+        (*snap.compact_diff).clone()
+    } else {
+        (*snap.diff).clone()
+    };
+    let tep_diff = (*snap.tep_diff).clone();
     let delta_clashes = if query.preview || query.compact {
         None
     } else if state.automatic_checks {
@@ -676,9 +805,9 @@ fn read_mr_detail(
 
     Ok(MrDetailResponse {
         draft_revision: ctx.draft_revision,
-        room_changes: crate::schedules::compare_rooms(&ctx.base_model, &ctx.eval_head_model)?,
+        room_changes: (*snap.room_changes).clone(),
         repo,
-        mr: ctx.mr,
+        mr: ctx.mr.clone(),
         latest_gate_run,
         diff,
         tep_diff,
@@ -686,14 +815,14 @@ fn read_mr_detail(
         threads,
         merge_check: MergeCheckInfo {
             can_merge,
-            lca_commit: ctx.lca_commit,
-            conflicts: ctx.conflicts,
+            lca_commit: ctx.lca_commit.clone(),
+            conflicts: ctx.conflicts.clone(),
             blocked_reasons,
         },
         source_workspace_doc_id,
         target_dirty,
         source_dirty,
-        evaluation_mode: ctx.evaluation_mode,
+        evaluation_mode: ctx.evaluation_mode.clone(),
     })
 }
 
@@ -726,39 +855,41 @@ pub async fn create_repo(
     State(state): State<FactoryState>,
     Json(req): Json<CreateRepoRequest>,
 ) -> Result<(StatusCode, Json<CreateRepoResponse>), FactoryApiError> {
-    let model = req
-        .model
-        .unwrap_or_else(|| BimboModel::empty_site("site:main", &req.name));
-    let author = req.author.as_deref().unwrap_or("architect");
-    let (repo, branch, commit) = state.lock_vcs()?.create_repo(
-        &req.slug,
-        &req.name,
-        &req.description,
-        &model,
-        author,
-        ActorType::Human,
-        req.message.as_deref(),
-    )?;
-    state.sync_workspace_to_model(&branch.workspace_doc_id, &model, author)?;
-    state.build_and_store_artifacts(
-        &repo.id,
-        &repo.slug,
-        &commit.hash,
-        Some(&branch.name),
-        None,
-        None,
-        &model,
-        author,
-    )?;
-    let branch_view = build_branch_view(&state, &repo.id, branch)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(CreateRepoResponse {
+    let state_clone = state.clone();
+    let created = run_heavy_blocking(&state, move || {
+        let model = req
+            .model
+            .unwrap_or_else(|| BimboModel::empty_site("site:main", &req.name));
+        let author = req.author.as_deref().unwrap_or("architect");
+        let (repo, branch, commit) = state_clone.lock_vcs()?.create_repo(
+            &req.slug,
+            &req.name,
+            &req.description,
+            &model,
+            author,
+            ActorType::Human,
+            req.message.as_deref(),
+        )?;
+        state_clone.sync_workspace_to_model(&branch.workspace_doc_id, &model, author)?;
+        state_clone.build_and_store_artifacts(
+            &repo.id,
+            &repo.slug,
+            &commit.hash,
+            Some(&branch.name),
+            None,
+            None,
+            &model,
+            author,
+        )?;
+        let branch_view = build_branch_view(&state_clone, &repo.id, branch)?;
+        Ok(CreateRepoResponse {
             repo,
             branch: branch_view,
             commit,
-        }),
-    ))
+        })
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 pub async fn get_repo(
@@ -789,7 +920,7 @@ pub async fn get_repo(
         let library_family_count = vcs.count_families()?;
         let main_head_and_model = match branches.iter().find(|b| b.name == repo.default_branch) {
             Some(default_branch) => {
-                let model = vcs.load_model(&repo.id, &default_branch.head_commit)?;
+                let model = vcs.load_model_arc(&repo.id, &default_branch.head_commit)?;
                 Some((default_branch.head_commit.clone(), model))
             }
             None => None,
@@ -1004,11 +1135,11 @@ pub async fn sync_branch(
                 conflicts: Vec::new(),
             }));
         }
-        let src_model = vcs.load_model(&repo.id, &branch.head_commit)?;
-        let tgt_model = vcs.load_model(&repo.id, &target_branch.head_commit)?;
+        let src_model = vcs.load_model_arc(&repo.id, &branch.head_commit)?;
+        let tgt_model = vcs.load_model_arc(&repo.id, &target_branch.head_commit)?;
         let lca_model = match &lca_hash {
-            Some(h) => vcs.load_model(&repo.id, h)?,
-            None => BimboModel::empty_site("site:main", "Site"),
+            Some(h) => vcs.load_model_arc(&repo.id, h)?,
+            None => Arc::new(BimboModel::empty_site("site:main", "Site")),
         };
         (
             repo.id,
@@ -1132,7 +1263,7 @@ pub async fn create_branch(
             }
             snapshot
         } else {
-            vcs.load_model(&repo.id, &vcs.resolve_ref(&repo.id, reference)?)?
+            (*vcs.load_model_arc(&repo.id, &vcs.resolve_ref(&repo.id, reference)?)?).clone()
         };
         let branch = vcs.create_branch(&repo, &req.name, Some(reference))?;
         if let Err(err) = state
@@ -1157,7 +1288,7 @@ pub async fn reset_branch_workspace(
         let vcs = state.lock_vcs()?;
         let repo = vcs.get_repo_by_slug(&slug)?;
         let branch = vcs.get_branch(&repo.id, &req.branch)?;
-        let head_model = vcs.load_model(&repo.id, &branch.head_commit)?;
+        let head_model = vcs.load_model_arc(&repo.id, &branch.head_commit)?;
         state.sync_workspace_checked(
             &branch.workspace_doc_id,
             &head_model,
@@ -1177,7 +1308,7 @@ pub async fn delete_branch(
     let mut vcs = state.lock_vcs()?;
     let repo = vcs.get_repo_by_slug(&slug)?;
     let branch = vcs.validate_branch_deletion(&repo.id, &req.branch)?;
-    let head = vcs.load_model(&repo.id, &branch.head_commit)?;
+    let head = vcs.load_model_arc(&repo.id, &branch.head_commit)?;
     let live = state.engine.get_snapshot(&branch.workspace_doc_id)?;
     if live.entities != head.entities {
         return Err(FactoryApiError::new(
@@ -1327,7 +1458,7 @@ pub async fn create_commit(
     if !req.allow_empty {
         let head_model = state
             .lock_vcs()?
-            .load_model(&repo_id, &branch.head_commit)?;
+            .load_model_arc(&repo_id, &branch.head_commit)?;
         let diff = diff_models(
             &head_model,
             &live_model,
@@ -1367,7 +1498,7 @@ pub async fn get_commit(
     let repo = vcs.get_repo_by_slug(&slug)?;
     let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
     let commit = vcs.get_commit(&repo.id, &full_hash)?;
-    let model = vcs.load_model(&repo.id, &full_hash)?;
+    let model = vcs.load_model_arc(&repo.id, &full_hash)?;
     let summary = bimbo_engine::build_summary_view(&commit.hash, &model);
     Ok(Json(CommitDetailResponse { commit, summary }))
 }
@@ -1376,111 +1507,176 @@ pub async fn get_commit_render_plan(
     State(state): State<FactoryState>,
     Path((slug, hash)): Path<(String, String)>,
     Query(query): Query<RenderQuery>,
-) -> Result<Json<RenderPlan>, FactoryApiError> {
-    let model = {
-        let vcs = state.lock_vcs()?;
-        let repo = vcs.get_repo_by_slug(&slug)?;
-        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
-        vcs.load_model(&repo.id, &full_hash)?
-    };
+    headers: HeaderMap,
+) -> Result<Response, FactoryApiError> {
+    let bmbp_version = parse_bmbp_version(query.v)?;
     let opts = RenderPlanOptions {
         include_spaces: query.spaces.unwrap_or(true),
         include_openings: query.openings.unwrap_or(true),
         include_grid: query.grid.unwrap_or(true),
+        quality: query.quality.unwrap_or(GeometryQuality::Export),
+        instanced: bmbp_version == 2,
         ..RenderPlanOptions::default()
     };
-    Ok(Json(build_render_plan(&model, &opts)))
+    let binary = query.binary.unwrap_or(false);
+
+    let (repo_id, full_hash) = {
+        let state_clone = state.clone();
+        tokio::task::spawn_blocking(move || -> Result<(String, String), FactoryApiError> {
+            let vcs = state_clone.lock_vcs()?;
+            let repo = vcs.get_repo_by_slug(&slug)?;
+            let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+            Ok((repo.id, full_hash))
+        })
+        .await
+        .map_err(|err| {
+            FactoryApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                format!("blocking task failed: {err}"),
+            )
+        })??
+    };
+
+    if binary {
+        let opts_key = render_opts_cache_key(&opts);
+        let key = format!("commit:{repo_id}:{full_hash}:v{bmbp_version}:{opts_key}");
+        if let Some(cached) = state.bmbp_cache.get(&key) {
+            return Ok(binary_payload_response(&headers, &cached, true));
+        }
+        let state_clone = state.clone();
+        let cached = run_heavy_blocking(&state, move || {
+            let model = state_clone
+                .lock_vcs()?
+                .load_model_arc(&repo_id, &full_hash)?;
+            let plan = build_render_plan(&model, &opts);
+            cached_binary_from_plan(bmbp_version, &plan)
+        })
+        .await?;
+        let stored = state.bmbp_cache.insert(key, cached);
+        return Ok(binary_payload_response(&headers, &stored, true));
+    }
+
+    let state_clone = state.clone();
+    let plan = run_heavy_blocking(&state, move || {
+        let model = state_clone
+            .lock_vcs()?
+            .load_model_arc(&repo_id, &full_hash)?;
+        Ok(build_render_plan(&model, &opts))
+    })
+    .await?;
+    Ok(Json(plan).into_response())
 }
 
 pub async fn export_commit_ifc(
     State(state): State<FactoryState>,
     Path((slug, hash)): Path<(String, String)>,
 ) -> Result<Response, FactoryApiError> {
-    let (short_hash, model) = {
-        let vcs = state.lock_vcs()?;
-        let repo = vcs.get_repo_by_slug(&slug)?;
-        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
-        let model = vcs.load_model(&repo.id, &full_hash)?;
-        (full_hash[..full_hash.len().min(8)].to_owned(), model)
-    };
-    let opts = RenderPlanOptions {
-        include_spaces: true,
-        include_grid: false,
-        ..RenderPlanOptions::default()
-    };
-    let plan = build_render_plan(&model, &opts);
-    let step = export_model_to_ifc43(&model, &plan)?;
-    let disp = format!("attachment; filename=\"{slug}-{short_hash}.ifc\"");
-    Ok((
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/x-step; charset=utf-8".to_owned(),
-            ),
-            (header::CONTENT_DISPOSITION, disp),
-        ],
-        step,
-    )
-        .into_response())
+    let state_clone = state.clone();
+    run_heavy_blocking(&state, move || {
+        let (short_hash, model) = {
+            let vcs = state_clone.lock_vcs()?;
+            let repo = vcs.get_repo_by_slug(&slug)?;
+            let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+            let model = vcs.load_model_arc(&repo.id, &full_hash)?;
+            (full_hash[..full_hash.len().min(8)].to_owned(), model)
+        };
+        let opts = RenderPlanOptions {
+            include_spaces: true,
+            include_grid: false,
+            quality: GeometryQuality::Export,
+            ..RenderPlanOptions::default()
+        };
+        let plan = build_render_plan(&model, &opts);
+        let step = export_model_to_ifc43(&model, &plan)?;
+        let disp = format!("attachment; filename=\"{slug}-{short_hash}.ifc\"");
+        Ok((
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/x-step; charset=utf-8".to_owned(),
+                ),
+                (header::CONTENT_DISPOSITION, disp),
+            ],
+            step,
+        )
+            .into_response())
+    })
+    .await
 }
 
 pub async fn export_commit_glb(
     State(state): State<FactoryState>,
     Path((slug, hash)): Path<(String, String)>,
 ) -> Result<Response, FactoryApiError> {
-    let (short_hash, model) = {
-        let vcs = state.lock_vcs()?;
-        let repo = vcs.get_repo_by_slug(&slug)?;
-        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
-        let model = vcs.load_model(&repo.id, &full_hash)?;
-        (full_hash[..full_hash.len().min(8)].to_owned(), model)
-    };
-    let opts = RenderPlanOptions {
-        include_grid: false,
-        ..RenderPlanOptions::default()
-    };
-    let plan = build_render_plan(&model, &opts);
-    let bytes = export_render_plan_to_glb(&plan)?;
-    let disp = format!("attachment; filename=\"{slug}-{short_hash}.glb\"");
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "model/gltf-binary".to_owned()),
-            (header::CONTENT_DISPOSITION, disp),
-        ],
-        bytes,
-    )
-        .into_response())
+    let state_clone = state.clone();
+    run_heavy_blocking(&state, move || {
+        let (short_hash, model) = {
+            let vcs = state_clone.lock_vcs()?;
+            let repo = vcs.get_repo_by_slug(&slug)?;
+            let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+            let model = vcs.load_model_arc(&repo.id, &full_hash)?;
+            (full_hash[..full_hash.len().min(8)].to_owned(), model)
+        };
+        let opts = RenderPlanOptions {
+            include_grid: false,
+            quality: GeometryQuality::Export,
+            ..RenderPlanOptions::default()
+        };
+        let plan = build_render_plan(&model, &opts);
+        let bytes = export_render_plan_to_glb(&plan)?;
+        let disp = format!("attachment; filename=\"{slug}-{short_hash}.glb\"");
+        Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "model/gltf-binary".to_owned()),
+                (header::CONTENT_DISPOSITION, disp),
+            ],
+            bytes,
+        )
+            .into_response())
+    })
+    .await
 }
 
 pub async fn get_commit_quantities(
     State(state): State<FactoryState>,
     Path((slug, hash)): Path<(String, String)>,
 ) -> Result<Json<QuantityReport>, FactoryApiError> {
-    let (full_hash, model) = {
-        let vcs = state.lock_vcs()?;
-        let repo = vcs.get_repo_by_slug(&slug)?;
-        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
-        let model = vcs.load_model(&repo.id, &full_hash)?;
-        (full_hash, model)
-    };
-    Ok(Json(compute_quantities(&full_hash, &model, None)))
+    let state_clone = state.clone();
+    let report = run_heavy_blocking(&state, move || {
+        let (full_hash, model) = {
+            let vcs = state_clone.lock_vcs()?;
+            let repo = vcs.get_repo_by_slug(&slug)?;
+            let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+            let model = vcs.load_model_arc(&repo.id, &full_hash)?;
+            (full_hash, model)
+        };
+        Ok(compute_quantities(&full_hash, &model, None))
+    })
+    .await?;
+    Ok(Json(report))
 }
 
 pub async fn get_commit_norms(
     State(state): State<FactoryState>,
     Path((slug, hash)): Path<(String, String)>,
 ) -> Result<Json<bimbo_engine::NormsReport>, FactoryApiError> {
-    let (model, cfg) = {
-        let vcs = state.lock_vcs()?;
-        let repo = vcs.get_repo_by_slug(&slug)?;
-        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
-        let model = vcs.load_model(&repo.id, &full_hash)?;
-        let cfg = vcs.get_standards(&repo.id)?;
-        (model, cfg)
-    };
-    Ok(Json(evaluate_norms(&model, &cfg.norms.config)))
+    let state_clone = state.clone();
+    let report = run_heavy_blocking(&state, move || {
+        let (model, cfg) = {
+            let vcs = state_clone.lock_vcs()?;
+            let repo = vcs.get_repo_by_slug(&slug)?;
+            let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+            let model = vcs.load_model_arc(&repo.id, &full_hash)?;
+            let cfg = vcs.get_standards(&repo.id)?;
+            (model, cfg)
+        };
+        Ok(evaluate_norms(&model, &cfg.norms.config))
+    })
+    .await?;
+    Ok(Json(report))
 }
 
 pub async fn get_commit_storey_svg(
@@ -1488,13 +1684,17 @@ pub async fn get_commit_storey_svg(
     Path((slug, hash, storey_id)): Path<(String, String, String)>,
     Query(query): Query<SvgStyleQuery>,
 ) -> Result<Response, FactoryApiError> {
-    let model = {
-        let vcs = state.lock_vcs()?;
-        let repo = vcs.get_repo_by_slug(&slug)?;
-        let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
-        vcs.load_model(&repo.id, &full_hash)?
-    };
-    storey_svg(&model, &storey_id, query.style.as_deref())
+    let state_clone = state.clone();
+    run_heavy_blocking(&state, move || {
+        let model = {
+            let vcs = state_clone.lock_vcs()?;
+            let repo = vcs.get_repo_by_slug(&slug)?;
+            let full_hash = vcs.resolve_ref(&repo.id, &hash)?;
+            vcs.load_model_arc(&repo.id, &full_hash)?
+        };
+        storey_svg(&model, &storey_id, query.style.as_deref())
+    })
+    .await
 }
 
 fn storey_svg(
@@ -1520,32 +1720,37 @@ pub async fn diff_refs(
     Path(slug): Path<String>,
     Query(query): Query<DiffQuery>,
 ) -> Result<Json<DiffResponse>, FactoryApiError> {
-    let (base_commit, head_commit, base_model, head_model) = {
-        let vcs = state.lock_vcs()?;
-        let repo = vcs.get_repo_by_slug(&slug)?;
-        let base_commit = vcs.resolve_ref(&repo.id, &query.base)?;
-        let head_commit = vcs.resolve_ref(&repo.id, &query.head)?;
-        let base_model = vcs.load_model(&repo.id, &base_commit)?;
-        let head_model = vcs.load_model(&repo.id, &head_commit)?;
-        (base_commit, head_commit, base_model, head_model)
-    };
+    let state_clone = state.clone();
+    let resp = run_heavy_blocking(&state, move || {
+        let (base_commit, head_commit, base_model, head_model) = {
+            let vcs = state_clone.lock_vcs()?;
+            let repo = vcs.get_repo_by_slug(&slug)?;
+            let base_commit = vcs.resolve_ref(&repo.id, &query.base)?;
+            let head_commit = vcs.resolve_ref(&repo.id, &query.head)?;
+            let base_model = vcs.load_model_arc(&repo.id, &base_commit)?;
+            let head_model = vcs.load_model_arc(&repo.id, &head_commit)?;
+            (base_commit, head_commit, base_model, head_model)
+        };
 
-    let diff = diff_models(
-        &base_model,
-        &head_model,
-        Some(base_commit.clone()),
-        head_commit.clone(),
-    )?;
-    let tep_diff = compute_tep_diff(&base_model, &head_model);
-    let delta_clashes = compute_delta_clashes(&base_model, &head_model);
+        let diff = diff_models(
+            &base_model,
+            &head_model,
+            Some(base_commit.clone()),
+            head_commit.clone(),
+        )?;
+        let tep_diff = compute_tep_diff(&base_model, &head_model);
+        let delta_clashes = compute_delta_clashes(&base_model, &head_model);
 
-    Ok(Json(DiffResponse {
-        base_commit,
-        head_commit,
-        diff,
-        tep_diff,
-        delta_clashes,
-    }))
+        Ok(DiffResponse {
+            base_commit,
+            head_commit,
+            diff,
+            tep_diff,
+            delta_clashes,
+        })
+    })
+    .await?;
+    Ok(Json(resp))
 }
 
 pub async fn list_mrs(
@@ -1660,7 +1865,12 @@ pub async fn get_mr(
     Path((slug, number)): Path<(String, u64)>,
     Query(query): Query<MrReadQuery>,
 ) -> Result<Json<MrDetailResponse>, FactoryApiError> {
-    Ok(Json(read_mr_detail(&state, &slug, number, query)?))
+    let state_clone = state.clone();
+    let detail = run_heavy_blocking(&state, move || {
+        read_mr_detail(&state_clone, &slug, number, query)
+    })
+    .await?;
+    Ok(Json(detail))
 }
 
 pub async fn check_mr(
@@ -1698,7 +1908,7 @@ fn design_snapshot(
     repo_id: &str,
     reference: Option<&str>,
     draft: Option<DraftRef>,
-) -> Result<BimboModel, FactoryApiError> {
+) -> Result<Arc<BimboModel>, FactoryApiError> {
     let vcs = state.lock_vcs()?;
     let hash = vcs.resolve_ref(repo_id, reference.unwrap_or("main"))?;
     if let Some(d) = draft {
@@ -1707,9 +1917,9 @@ fn design_snapshot(
         if hash != branch.head_commit || live.revision != d.revision {
             return Err(stale_draft());
         }
-        return Ok(live);
+        return Ok(Arc::new(live));
     }
-    Ok(vcs.load_model(repo_id, &hash)?)
+    Ok(vcs.load_model_arc(repo_id, &hash)?)
 }
 
 pub async fn design_refs(
@@ -1726,57 +1936,67 @@ pub async fn design(
     Path(slug): Path<String>,
     Json(req): Json<DesignRequest>,
 ) -> Result<Json<Value>, FactoryApiError> {
-    let repo_id = state.lock_vcs()?.get_repo_by_slug(&slug)?.id;
     if req.query.revision.is_some() || req.query.base_revision.is_some() {
         return Err(VcsError::InvalidArgument(
             "Укажите версии через base и head либо номер MR.".into(),
         )
         .into());
     }
-    let (base, head) = if let Some(number) = req.mr {
-        let ctx = state.resolve_candidate(
-            &repo_id,
-            number,
-            false,
-            &BTreeMap::new(),
-            req.expected_draft_revision.is_some(),
-        )?;
-        if req.expected_draft_revision != ctx.draft_revision
-            || req.expected_base_commit.as_deref() != Some(&ctx.mr.base_commit)
-            || req.expected_head_commit.as_deref() != Some(&ctx.mr.head_commit)
-            || req.expected_mode.as_deref() != Some(&ctx.evaluation_mode)
-        {
-            return Err(FactoryApiError::new(
-                StatusCode::CONFLICT,
-                "STALE_REVIEW",
-                "Модель изменилась. Откройте MR заново.",
-            ));
-        }
-        (Some(ctx.base_model), ctx.eval_head_model)
-    } else {
-        let same = req.base == req.head && req.base_draft.is_none() && req.head_draft.is_none();
-        let base = if same {
-            None
-        } else {
-            Some(design_snapshot(
-                &state,
+    let state_clone = state.clone();
+    let val = run_heavy_blocking(&state, move || {
+        let repo_id = state_clone.lock_vcs()?.get_repo_by_slug(&slug)?.id;
+        let (base, head) = if let Some(number) = req.mr {
+            let snap = state_clone.get_or_build_review_snapshot(
                 &repo_id,
-                req.base.as_deref(),
-                req.base_draft,
-            )?)
+                number,
+                req.expected_draft_revision.is_some(),
+            )?;
+            if req.expected_draft_revision != snap.ctx.draft_revision
+                || req.expected_base_commit.as_deref() != Some(&snap.ctx.mr.base_commit)
+                || req.expected_head_commit.as_deref() != Some(&snap.ctx.mr.head_commit)
+                || req.expected_mode.as_deref() != Some(&snap.ctx.evaluation_mode)
+            {
+                return Err(FactoryApiError::new(
+                    StatusCode::CONFLICT,
+                    "STALE_REVIEW",
+                    "Модель изменилась. Откройте MR заново.",
+                ));
+            }
+            (
+                Some(Arc::clone(&snap.ctx.base_model)),
+                Arc::clone(&snap.ctx.eval_head_model),
+            )
+        } else {
+            let same = req.base == req.head && req.base_draft.is_none() && req.head_draft.is_none();
+            let base = if same {
+                None
+            } else {
+                Some(design_snapshot(
+                    &state_clone,
+                    &repo_id,
+                    req.base.as_deref(),
+                    req.base_draft,
+                )?)
+            };
+            (
+                base,
+                design_snapshot(&state_clone, &repo_id, req.head.as_deref(), req.head_draft)?,
+            )
         };
-        (
-            base,
-            design_snapshot(&state, &repo_id, req.head.as_deref(), req.head_draft)?,
-        )
-    };
-    let cfg = state.lock_vcs()?.get_standards(&repo_id)?.norms.config;
-    Ok(Json(bimbo_engine::design::analyze_with_norms(
-        base.as_ref(),
-        &head,
-        &req.query,
-        &cfg,
-    )?))
+        let cfg = state_clone
+            .lock_vcs()?
+            .get_standards(&repo_id)?
+            .norms
+            .config;
+        Ok(bimbo_engine::design::analyze_with_norms(
+            base.as_deref(),
+            head.as_ref(),
+            &req.query,
+            &cfg,
+        )?)
+    })
+    .await?;
+    Ok(Json(val))
 }
 
 fn review_for_render(
@@ -1784,28 +2004,26 @@ fn review_for_render(
     slug: &str,
     number: u64,
     query: &MrRenderPlanQuery,
-) -> Result<crate::state::MrEvalContext, FactoryApiError> {
+) -> Result<Arc<CachedReviewSnapshot>, FactoryApiError> {
     let repo_id = state.lock_vcs()?.get_repo_by_slug(slug)?.id;
-    let ctx = state.resolve_candidate(
+    let snap = state.get_or_build_review_snapshot(
         &repo_id,
         number,
-        false,
-        &BTreeMap::new(),
         query.expected_draft_revision.is_some(),
     )?;
-    if query.expected_draft_revision != ctx.draft_revision
+    if query.expected_draft_revision != snap.ctx.draft_revision
         || query
             .expected_base_commit
             .as_ref()
-            .is_some_and(|h| h != &ctx.mr.base_commit)
+            .is_some_and(|h| h != &snap.ctx.mr.base_commit)
         || query
             .expected_head_commit
             .as_ref()
-            .is_some_and(|h| h != &ctx.mr.head_commit)
+            .is_some_and(|h| h != &snap.ctx.mr.head_commit)
         || query
             .expected_mode
             .as_ref()
-            .is_some_and(|mode| mode != &ctx.evaluation_mode)
+            .is_some_and(|mode| mode != &snap.ctx.evaluation_mode)
     {
         return Err(FactoryApiError::new(
             StatusCode::CONFLICT,
@@ -1813,7 +2031,7 @@ fn review_for_render(
             "За время загрузки 3D модель изменилась. Обновите страницу для сравнения.",
         ));
     }
-    Ok(ctx)
+    Ok(snap)
 }
 
 pub async fn get_mr_storey_svg(
@@ -1821,31 +2039,90 @@ pub async fn get_mr_storey_svg(
     Path((slug, number, storey_id)): Path<(String, u64, String)>,
     Query(query): Query<MrRenderPlanQuery>,
 ) -> Result<Response, FactoryApiError> {
-    let ctx = review_for_render(&state, &slug, number, &query)?;
-    storey_svg(&ctx.eval_head_model, &storey_id, query.style.as_deref())
+    let state_clone = state.clone();
+    run_heavy_blocking(&state, move || {
+        let snap = review_for_render(&state_clone, &slug, number, &query)?;
+        storey_svg(
+            &snap.ctx.eval_head_model,
+            &storey_id,
+            query.style.as_deref(),
+        )
+    })
+    .await
 }
 
 pub async fn get_mr_render_plan(
     State(state): State<FactoryState>,
     Path((slug, number)): Path<(String, u64)>,
     Query(query): Query<MrRenderPlanQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, FactoryApiError> {
-    let ctx = review_for_render(&state, &slug, number, &query)?;
-    let model = match query.side.as_deref() {
-        Some("base") => &ctx.base_model,
-        _ => &ctx.eval_head_model,
+    let bmbp_version = parse_bmbp_version(query.v)?;
+    let scope = parse_mr_scope(query.scope.as_deref())?;
+    let side = if query.side.as_deref() == Some("base") {
+        "base"
+    } else {
+        "head"
     };
     let opts = RenderPlanOptions {
         include_spaces: query.spaces.unwrap_or(true),
         include_openings: query.openings.unwrap_or(true),
         include_grid: query.grid.unwrap_or(true),
+        quality: query.quality.unwrap_or(GeometryQuality::Export),
+        instanced: bmbp_version == 2,
         ..RenderPlanOptions::default()
     };
-    let plan = build_render_plan(model, &opts);
-    if query.binary.unwrap_or(false) {
-        let bytes = bimbo_render_plan::encode_render_plan_binary(&plan)?;
-        return Ok(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response());
+    let binary = query.binary.unwrap_or(false);
+
+    let snap = {
+        let state_clone = state.clone();
+        let slug_clone = slug.clone();
+        let query_clone = MrRenderPlanQuery {
+            style: query.style.clone(),
+            binary: query.binary,
+            expected_draft_revision: query.expected_draft_revision,
+            side: query.side.clone(),
+            expected_base_commit: query.expected_base_commit.clone(),
+            expected_head_commit: query.expected_head_commit.clone(),
+            expected_mode: query.expected_mode.clone(),
+            spaces: query.spaces,
+            grid: query.grid,
+            openings: query.openings,
+            v: query.v,
+            quality: query.quality,
+            scope: query.scope.clone(),
+        };
+        run_heavy_blocking(&state, move || {
+            review_for_render(&state_clone, &slug_clone, number, &query_clone)
+        })
+        .await?
+    };
+
+    if binary {
+        let opts_key = render_opts_cache_key(&opts);
+        let key = format!(
+            "mr:{}:{number}:{}:{}:{:?}:{side}:{scope}:v{bmbp_version}:{opts_key}",
+            snap.ctx.mr.repo_id,
+            snap.ctx.mr.base_commit,
+            snap.ctx.mr.head_commit,
+            snap.ctx.draft_revision
+        );
+        if let Some(cached) = state.bmbp_cache.get(&key) {
+            return Ok(binary_payload_response(&headers, &cached, false));
+        }
+        let cached = run_heavy_blocking(&state, move || {
+            let plan = build_mr_scoped_render_plan(&snap, side, scope, &opts);
+            cached_binary_from_plan(bmbp_version, &plan)
+        })
+        .await?;
+        let stored = state.bmbp_cache.insert(key, cached);
+        return Ok(binary_payload_response(&headers, &stored, false));
     }
+
+    let plan = run_heavy_blocking(&state, move || {
+        Ok(build_mr_scoped_render_plan(&snap, side, scope, &opts))
+    })
+    .await?;
     Ok(Json(plan).into_response())
 }
 
@@ -1861,6 +2138,7 @@ pub async fn set_mr_status(
         vcs.set_mr_status(&repo.id, &mr.id, req.status)?;
         repo.id
     };
+    state.invalidate_mr_caches(&repo_id, number);
     if state.automatic_checks && req.status == MergeRequestStatus::Open {
         state.run_and_store_gates_for_mr(&repo_id, number)?;
     }
@@ -1997,7 +2275,7 @@ pub async fn apply_thread_fix(
         let mr = vcs.get_mr_by_number(&repo.id, number)?;
         let branch = vcs.get_branch(&repo.id, &mr.source_branch)?;
         let thread = vcs.get_thread(&mr.id, &thread_id)?;
-        let head_model = vcs.load_model(&repo.id, &branch.head_commit)?;
+        let head_model = vcs.load_model_arc(&repo.id, &branch.head_commit)?;
         (repo.id, mr, branch, thread, head_model)
     };
 
@@ -2084,8 +2362,8 @@ pub async fn apply_all_fixes(
         let mr = vcs.get_mr_by_number(&repo.id, number)?;
         let branch = vcs.get_branch(&repo.id, &mr.source_branch)?;
         let threads = vcs.list_threads(&mr.id)?;
-        let head_model = vcs.load_model(&repo.id, &branch.head_commit)?;
-        (repo.id, mr, branch, threads, head_model)
+        let head_model = vcs.load_model_arc(&repo.id, &branch.head_commit)?;
+        (repo.id, mr, branch, threads, (*head_model).clone())
     };
 
     if mr.status != MergeRequestStatus::Open {
@@ -2331,6 +2609,8 @@ pub async fn merge_mr(
         )?
     };
 
+    state.invalidate_mr_caches(&repo_id, number);
+
     if state.automatic_checks {
         state.build_and_store_artifacts(
             &repo_id,
@@ -2411,7 +2691,7 @@ pub async fn build_repo_artifacts(
             .to_owned();
         let branch_opt = vcs.get_branch(&repo.id, &reference).ok().map(|b| b.name);
         let commit_hash = vcs.resolve_ref(&repo.id, &reference)?;
-        let model = vcs.load_model(&repo.id, &commit_hash)?;
+        let model = vcs.load_model_arc(&repo.id, &commit_hash)?;
         (repo.id, branch_opt, commit_hash, model)
     };
 

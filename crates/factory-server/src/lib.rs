@@ -1,6 +1,7 @@
 //! Layer 3: Unified HTTP + WebSocket server combining `bimbo-server`, Factory VCS/MR APIs,
 //! Studio live 3D viewer, and Factory Web UI.
 
+pub mod cache;
 pub mod demo;
 pub mod error;
 pub mod opening_tasks;
@@ -28,6 +29,7 @@ use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
+pub use cache::{CachedReviewSnapshot, ReviewSnapshotCache, ReviewSnapshotKey};
 pub use demo::{seed_demo_repo, DemoSeedResult};
 pub use error::{ApiErrorBody, FactoryApiError};
 pub use state::FactoryState;
@@ -108,7 +110,9 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
         .route("/factory/api/v1/demo/seed", post(routes::seed_demo))
         .route(
             "/factory/api/v1/repos",
-            get(routes::list_repos).post(routes::create_repo),
+            get(routes::list_repos)
+                .post(routes::create_repo)
+                .layer(DefaultBodyLimit::max(MAX_ASSET_BYTES)),
         )
         .route("/factory/api/v1/repos/{slug}", get(routes::get_repo))
         .route(
@@ -336,7 +340,10 @@ pub fn build_factory_router(state: FactoryState, config: FactoryServerConfig) ->
         );
     }
 
-    app.layer(CorsLayer::permissive())
+    app.layer(middleware::from_fn(
+        bimbo_server::compression::gzip_response_middleware,
+    ))
+    .layer(CorsLayer::permissive())
 }
 
 pub async fn serve_with_shutdown<F>(
@@ -2257,5 +2264,342 @@ mod tests {
             send_json(&app, Method::POST, &apply, None).await.1["code"],
             "NO_APPROVED_TASKS"
         );
+    }
+
+    async fn send_with_headers(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        req_headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in req_headers {
+            builder = builder.header(*name, *value);
+        }
+        let req = match body {
+            Some(raw) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(raw))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = to_bytes(resp.into_body(), 32 * 1024 * 1024).await.unwrap();
+        (status, headers, bytes.to_vec())
+    }
+
+    fn gunzip_bytes(compressed: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut decoder = flate2::read::GzDecoder::new(compressed);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn create_repo_accepts_payload_larger_than_2_mib() {
+        let state = FactoryState::in_memory().unwrap();
+        let app = build_factory_router(state, FactoryServerConfig::default());
+
+        let mut model = bimbo_schema::BimboModel::empty_site("site:main", "Big Site");
+        let filler_desc = "x".repeat(200);
+        for i in 0..10_000 {
+            let mat_id = format!("mat:bulk_{i:05}");
+            model.entities.insert(
+                mat_id.clone(),
+                Arc::new(bimbo_schema::Entity::Material(
+                    bimbo_schema::MaterialEntity {
+                        id: mat_id,
+                        name: format!("Bulk Material {i:05} {filler_desc}"),
+                        parent: Some("site:main".to_owned()),
+                        meta: bimbo_schema::EntityMeta::default(),
+                        category: bimbo_schema::MaterialCategory::Concrete,
+                        color: "#94A3B8".to_owned(),
+                        opacity: 1.0,
+                        density_kg_m3: None,
+                        thermal_conductivity_wmk: None,
+                        fire_class: None,
+                        strength_grade: None,
+                    },
+                )),
+            );
+        }
+
+        let payload = serde_json::to_vec(&json!({
+            "slug": "large-import",
+            "name": "Large Import",
+            "description": "Tests >2 MiB body limit on POST /factory/api/v1/repos",
+            "model": model,
+        }))
+        .unwrap();
+        assert!(
+            payload.len() > 2_200_000,
+            "expected > 2.1 MiB payload, got {} bytes",
+            payload.len()
+        );
+
+        let (st, _, body) = send_with_headers(
+            &app,
+            Method::POST,
+            "/factory/api/v1/repos",
+            &[],
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(created["repo"]["slug"], "large-import");
+    }
+
+    #[tokio::test]
+    async fn commit_render_plan_v2_immutable_etag_304_and_gzip() {
+        let state = FactoryState::in_memory().unwrap();
+        seed_demo_repo(&state, false).unwrap();
+        let app = build_factory_router(state, FactoryServerConfig::default());
+
+        let (st, commit) = send_json(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/commits/main",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let hash = commit["commit"]["hash"].as_str().unwrap();
+
+        let uri = format!(
+            "/factory/api/v1/repos/jk-rechnoy/commits/{hash}/render-plan?binary=true&v=2&quality=review"
+        );
+        let (st, headers, raw) = send_with_headers(&app, Method::GET, &uri, &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(&raw[..4], b"BMBP");
+        assert_eq!(u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]), 2);
+        let decoded = bimbo_render_plan::decode_render_plan_binary_with_metadata(&raw).unwrap();
+        assert!(!decoded.plan.templates.is_empty());
+        assert!(!decoded.plan.template_instances.is_empty());
+
+        let etag = headers
+            .get(axum::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let cache_control = headers
+            .get(axum::http::header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            cache_control.contains("immutable"),
+            "expected immutable Cache-Control, got {cache_control}"
+        );
+
+        // Conditional request returns 304 Not Modified
+        let (st_304, _, body_304) =
+            send_with_headers(&app, Method::GET, &uri, &[("If-None-Match", &etag)], None).await;
+        assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+        assert!(body_304.is_empty());
+
+        // Accept-Encoding: gzip returns pre-compressed BMBP v2 payload
+        let (st_gz, hdrs_gz, body_gz) = send_with_headers(
+            &app,
+            Method::GET,
+            &uri,
+            &[("Accept-Encoding", "gzip")],
+            None,
+        )
+        .await;
+        assert_eq!(st_gz, StatusCode::OK);
+        assert_eq!(
+            hdrs_gz
+                .get(axum::http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(gunzip_bytes(&body_gz), raw);
+    }
+
+    #[tokio::test]
+    async fn mr_render_plan_scoped_changes_context_and_compact_diff() {
+        let state = FactoryState::in_memory().unwrap();
+        seed_demo_repo(&state, false).unwrap();
+        let app = build_factory_router(state.clone(), FactoryServerConfig::default());
+
+        // 1. Compact MR diff omits "after", clears "unchangedIds", and preserves "parent" on openings
+        let (st_c, hdrs_c, compact_gz) = send_with_headers(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1?compact=true&preview=true",
+            &[("Accept-Encoding", "gzip")],
+            None,
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK);
+        assert_eq!(
+            hdrs_c
+                .get(axum::http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let compact_json: Value = serde_json::from_slice(&gunzip_bytes(&compact_gz)).unwrap();
+        assert_eq!(compact_json["diff"]["unchangedIds"], json!([]));
+        assert!(compact_json["diff"]["unchangedCount"].as_u64().unwrap() > 0);
+        let added = compact_json["diff"]["added"].as_array().unwrap();
+        assert!(!added.is_empty());
+        for item in added {
+            assert!(
+                item.get("after").is_none(),
+                "compact diff added item must omit 'after': {item}"
+            );
+        }
+        let added_opening = added
+            .iter()
+            .find(|item| item["entityType"] == "Opening")
+            .expect("MR #1 should include an added opening");
+        assert!(
+            added_opening["parent"]
+                .as_str()
+                .is_some_and(|p| !p.is_empty()),
+            "compact diff must preserve 'parent' on added opening: {added_opening}"
+        );
+
+        // 2. Scoped incremental MR render-plan (changes vs full vs context)
+        let full_uri =
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/render-plan?side=head&scope=full&binary=true&v=2&quality=review";
+        let changes_uri =
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/render-plan?side=head&scope=changes&binary=true&v=2&quality=review";
+        let context_uri =
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/render-plan?side=head&scope=context&binary=true&v=2&quality=review";
+
+        let (st_f, _, full_bytes) = send_with_headers(&app, Method::GET, full_uri, &[], None).await;
+        assert_eq!(st_f, StatusCode::OK);
+        assert_eq!(
+            u32::from_le_bytes([full_bytes[4], full_bytes[5], full_bytes[6], full_bytes[7]]),
+            2
+        );
+        let full_dec =
+            bimbo_render_plan::decode_render_plan_binary_with_metadata(&full_bytes).unwrap();
+
+        let (st_ch, hdrs_ch, changes_bytes) =
+            send_with_headers(&app, Method::GET, changes_uri, &[], None).await;
+        assert_eq!(st_ch, StatusCode::OK);
+        assert_eq!(
+            u32::from_le_bytes([
+                changes_bytes[4],
+                changes_bytes[5],
+                changes_bytes[6],
+                changes_bytes[7]
+            ]),
+            2
+        );
+        let changes_dec =
+            bimbo_render_plan::decode_render_plan_binary_with_metadata(&changes_bytes).unwrap();
+
+        let (st_ctx, _, context_bytes) =
+            send_with_headers(&app, Method::GET, context_uri, &[], None).await;
+        assert_eq!(st_ctx, StatusCode::OK);
+        assert_eq!(
+            u32::from_le_bytes([
+                context_bytes[4],
+                context_bytes[5],
+                context_bytes[6],
+                context_bytes[7]
+            ]),
+            2
+        );
+        let context_dec =
+            bimbo_render_plan::decode_render_plan_binary_with_metadata(&context_bytes).unwrap();
+
+        let total_items = |plan: &bimbo_render_plan::RenderPlan| {
+            plan.meshes.len() + plan.instances.len() + plan.template_instances.len()
+        };
+        assert!(
+            total_items(&changes_dec.plan) > 0,
+            "expected non-empty changes render plan"
+        );
+        assert!(
+            total_items(&context_dec.plan) > 0,
+            "expected non-empty context render plan"
+        );
+        assert!(
+            total_items(&changes_dec.plan) < total_items(&full_dec.plan),
+            "expected scope=changes ({}) < scope=full ({})",
+            total_items(&changes_dec.plan),
+            total_items(&full_dec.plan)
+        );
+        assert_eq!(
+            total_items(&changes_dec.plan) + total_items(&context_dec.plan),
+            total_items(&full_dec.plan)
+        );
+
+        // Conditional ETag on MR render-plan
+        let mr_etag = hdrs_ch
+            .get(axum::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let (st_mr_304, _, _) = send_with_headers(
+            &app,
+            Method::GET,
+            changes_uri,
+            &[("If-None-Match", &mr_etag)],
+            None,
+        )
+        .await;
+        assert_eq!(st_mr_304, StatusCode::NOT_MODIFIED);
+
+        // Unknown scope rejected with 400 Bad Request
+        let (st_bad, _, _) = send_with_headers(
+            &app,
+            Method::GET,
+            "/factory/api/v1/repos/jk-rechnoy/mrs/1/render-plan?scope=invalid",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn review_snapshot_cache_evicts_lru_beyond_capacity() {
+        let state = FactoryState::in_memory().unwrap();
+        seed_demo_repo(&state, false).unwrap();
+        let repo = state
+            .lock_vcs()
+            .unwrap()
+            .get_repo_by_slug("jk-rechnoy")
+            .unwrap();
+        let base_snap = state
+            .get_or_build_review_snapshot(&repo.id, 1, false)
+            .unwrap();
+
+        let lru = ReviewSnapshotCache::new(8);
+        let mk_key = |i: u64| ReviewSnapshotKey {
+            repo_id: repo.id.clone(),
+            mr_number: i,
+            base_commit: format!("base-{i}"),
+            head_commit: format!("head-{i}"),
+            draft_revision: None,
+            preview: false,
+        };
+        for i in 0..8 {
+            lru.insert(mk_key(i), Arc::clone(&base_snap));
+        }
+        assert_eq!(lru.len(), 8);
+        // Touch key 0 so key 1 becomes the least recently used entry
+        assert!(lru.get(&mk_key(0)).is_some());
+        lru.insert(mk_key(8), Arc::clone(&base_snap));
+        assert_eq!(lru.len(), 8);
+        assert!(lru.get(&mk_key(0)).is_some());
+        assert!(lru.get(&mk_key(1)).is_none());
     }
 }

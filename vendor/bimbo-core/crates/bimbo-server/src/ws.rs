@@ -142,7 +142,7 @@ async fn handle_socket(socket: WebSocket, state: ServerState) {
                             handle.abort();
                         }
                     }
-                    Ok(WsClientMessage::Subscribe { doc_id }) => {
+                    Ok(WsClientMessage::Subscribe { doc_id, light }) => {
                         if let Some(old_handle) = subscriptions.remove(&doc_id) {
                             old_handle.abort();
                         }
@@ -150,11 +150,18 @@ async fn handle_socket(socket: WebSocket, state: ServerState) {
                         let rx = state.ws_hub.subscribe(&doc_id);
                         match state.engine.get_snapshot(&doc_id) {
                             Ok(model) => {
-                                let snapshot_msg = WsServerMessage::Snapshot {
-                                    doc_id: doc_id.clone(),
-                                    model,
+                                let initial_msg = if light {
+                                    WsServerMessage::Subscribed {
+                                        doc_id: doc_id.clone(),
+                                        revision: model.revision,
+                                    }
+                                } else {
+                                    WsServerMessage::Snapshot {
+                                        doc_id: doc_id.clone(),
+                                        model,
+                                    }
                                 };
-                                if !send_server_msg(&out_tx, &snapshot_msg).await {
+                                if !send_server_msg(&out_tx, &initial_msg).await {
                                     break;
                                 }
                                 let task = spawn_forwarder(

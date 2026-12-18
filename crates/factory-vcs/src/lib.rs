@@ -1065,4 +1065,223 @@ mod tests {
         let eval = evaluate_family(&fam, &p).unwrap();
         assert!((eval.bbox.max[0] - eval.bbox.min[0] - 2.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn load_model_arc_batches_over_500_caches_and_evicts_lru() {
+        fn assert_send<T: Send>() {}
+        assert_send::<VcsStore>();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("vcs.db");
+        let mut store = VcsStore::open(&db).unwrap();
+
+        let mut big = base_model();
+        for i in 0..610usize {
+            let id = format!("wall:extra-{i:03}");
+            let y = (i as f64) * 0.5 + 1.0;
+            big.entities.insert(
+                id.clone(),
+                Arc::new(make_wall(&id, &format!("Wall {i}"), [0.0, y], [4.0, y])),
+            );
+        }
+        let expected_count = big.entities.len();
+        assert!(expected_count > 600);
+
+        let (repo, _, c0) = store
+            .create_repo("big", "Big", "", &big, "alice", ActorType::Human, None)
+            .unwrap();
+
+        let first = store.load_model_arc(&repo.id, &c0.hash).unwrap();
+        assert_eq!(first.entities.len(), expected_count);
+        assert_eq!(first.entities, big.entities);
+
+        let second = store.load_model_arc(&repo.id, &c0.hash).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let owned = store.load_model(&repo.id, &c0.hash).unwrap();
+        assert_eq!(owned.entities, big.entities);
+
+        store.clear_model_cache();
+        let reloaded = store.load_model_arc(&repo.id, &c0.hash).unwrap();
+        assert!(!Arc::ptr_eq(&first, &reloaded));
+        assert_eq!(reloaded.entities, big.entities);
+
+        // Verify LRU eviction with capacity 16 using 17 distinct commits.
+        store.clear_model_cache();
+        let m_base = base_model();
+        let mut commits = Vec::with_capacity(17);
+        for i in 0..17usize {
+            let mut m = m_base.clone();
+            let wid = format!("wall:lru-{i:02}");
+            let x = (i as f64) + 1.0;
+            m.entities.insert(
+                wid.clone(),
+                Arc::new(make_wall(&wid, &format!("LRU {i}"), [x, 1.0], [x, 4.0])),
+            );
+            let parent = commits.last().cloned().unwrap_or_else(|| c0.hash.clone());
+            let c = store
+                .commit_model(
+                    &repo.id,
+                    vec![parent],
+                    &m,
+                    "alice",
+                    ActorType::Human,
+                    &format!("commit {i}"),
+                    None,
+                )
+                .unwrap();
+            commits.push(c.hash);
+        }
+
+        // Fill cache with commits 0..16; commit 0 is LRU, commit 15 is MRU.
+        let mut loaded_arcs = Vec::with_capacity(16);
+        for hash in &commits[..16] {
+            loaded_arcs.push(store.load_model_arc(&repo.id, hash).unwrap());
+        }
+        // Touch commit 0 so it becomes MRU and commit 1 becomes LRU.
+        let hit_0 = store.load_model_arc(&repo.id, &commits[0]).unwrap();
+        assert!(Arc::ptr_eq(&loaded_arcs[0], &hit_0));
+
+        // Loading commit 16 must evict commit 1, while keeping commit 0 cached.
+        let _loaded_16 = store.load_model_arc(&repo.id, &commits[16]).unwrap();
+        let still_cached_0 = store.load_model_arc(&repo.id, &commits[0]).unwrap();
+        assert!(Arc::ptr_eq(&loaded_arcs[0], &still_cached_0));
+
+        let evicted_1 = store.load_model_arc(&repo.id, &commits[1]).unwrap();
+        assert!(!Arc::ptr_eq(&loaded_arcs[1], &evicted_1));
+
+        // Verify missing-blob error message is preserved when SQLite blob is absent.
+        let c1_record = store.get_commit(&repo.id, &commits[1]).unwrap();
+        let target_blob = c1_record.tree.get("wall:lru-01").unwrap().clone();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "DELETE FROM entity_blob WHERE sha256 = ?1",
+                rusqlite::params![target_blob],
+            )
+            .unwrap();
+        store.clear_model_cache();
+        let err = store.load_model_arc(&repo.id, &commits[1]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VcsError::Storage(ref msg)
+                    if msg == &format!("missing entity blob '{target_blob}' for 'wall:lru-01'")
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn diff_models_populates_parent_and_to_compact_strips_payloads() {
+        use bimbo_schema::{OpeningEntity, OpeningKind, OpeningPlacement};
+
+        let make_opening = |id: &str, name: &str, offset: f64, width: f64| -> Entity {
+            Entity::Opening(OpeningEntity {
+                id: id.into(),
+                name: name.into(),
+                parent: Some("wall:a".into()),
+                meta: EntityMeta::default(),
+                kind: OpeningKind::Door,
+                type_id: None,
+                placement: OpeningPlacement::Wall {
+                    offset_along_axis: offset,
+                    sill_height: 0.0,
+                    width,
+                    height: 2.1,
+                },
+                flip_facing: false,
+                flip_hand: false,
+            })
+        };
+
+        let mut base = base_model();
+        base.entities.insert(
+            "op:mod".into(),
+            Arc::new(make_opening("op:mod", "Door Mod", 1.0, 0.9)),
+        );
+        base.entities.insert(
+            "op:del".into(),
+            Arc::new(make_opening("op:del", "Door Del", 3.0, 0.9)),
+        );
+        bimbo_schema::validate_model(&base).unwrap();
+
+        let mut head = base.clone();
+        head.entities.remove("op:del");
+        head.entities.insert(
+            "op:mod".into(),
+            Arc::new(make_opening("op:mod", "Door Mod Updated", 1.0, 1.0)),
+        );
+        head.entities.insert(
+            "op:add".into(),
+            Arc::new(make_opening("op:add", "Door Add", 4.5, 0.9)),
+        );
+        bimbo_schema::validate_model(&head).unwrap();
+
+        let diff = diff_models(&base, &head, Some("c0".into()), "c1".into()).unwrap();
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.modified.len(), 1);
+        assert_eq!(diff.deleted.len(), 1);
+        assert!(!diff.unchanged_ids.is_empty());
+        assert_eq!(diff.unchanged_count, diff.unchanged_ids.len());
+
+        assert_eq!(diff.added[0].id, "op:add");
+        assert_eq!(diff.added[0].parent.as_deref(), Some("wall:a"));
+        assert!(diff.added[0].after.is_object());
+        assert!(diff.added[0].aabb.is_some());
+
+        assert_eq!(diff.modified[0].id, "op:mod");
+        assert_eq!(diff.modified[0].parent.as_deref(), Some("wall:a"));
+        assert!(diff.modified[0].before.is_object());
+        assert!(diff.modified[0].after.is_object());
+        assert!(!diff.modified[0].fields.is_empty());
+
+        assert_eq!(diff.deleted[0].id, "op:del");
+        assert_eq!(diff.deleted[0].parent.as_deref(), Some("wall:a"));
+        assert!(diff.deleted[0].before.is_object());
+        assert!(diff.deleted[0].aabb.is_some());
+
+        let compact = diff.to_compact();
+        assert_eq!(compact.summary, diff.summary);
+        assert_eq!(compact.unchanged_count, diff.unchanged_count);
+        assert!(compact.unchanged_ids.is_empty());
+
+        assert_eq!(compact.added[0].parent.as_deref(), Some("wall:a"));
+        assert_eq!(compact.added[0].aabb, diff.added[0].aabb);
+        assert_eq!(compact.added[0].after, serde_json::Value::Null);
+
+        assert_eq!(compact.modified[0].parent.as_deref(), Some("wall:a"));
+        assert_eq!(compact.modified[0].aabb, diff.modified[0].aabb);
+        assert_eq!(compact.modified[0].fields, diff.modified[0].fields);
+        assert_eq!(compact.modified[0].before, serde_json::Value::Null);
+        assert_eq!(compact.modified[0].after, serde_json::Value::Null);
+
+        assert_eq!(compact.deleted[0].parent.as_deref(), Some("wall:a"));
+        assert_eq!(compact.deleted[0].aabb, diff.deleted[0].aabb);
+        assert_eq!(compact.deleted[0].before, serde_json::Value::Null);
+
+        let serialized = serde_json::to_value(&compact).unwrap();
+        let added_obj = serialized["added"][0].as_object().unwrap();
+        assert!(!added_obj.contains_key("after"));
+        assert_eq!(added_obj["parent"], serde_json::json!("wall:a"));
+
+        let modified_obj = serialized["modified"][0].as_object().unwrap();
+        assert!(!modified_obj.contains_key("before"));
+        assert!(!modified_obj.contains_key("after"));
+        assert!(modified_obj.contains_key("fields"));
+        assert_eq!(modified_obj["parent"], serde_json::json!("wall:a"));
+
+        let deleted_obj = serialized["deleted"][0].as_object().unwrap();
+        assert!(!deleted_obj.contains_key("before"));
+        assert_eq!(deleted_obj["parent"], serde_json::json!("wall:a"));
+
+        assert_eq!(serialized["unchangedIds"], serde_json::json!([]));
+        assert_eq!(
+            serialized["unchangedCount"],
+            serde_json::json!(diff.unchanged_count)
+        );
+
+        let roundtrip: SemanticDiff = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip, compact);
+    }
 }

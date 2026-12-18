@@ -1148,8 +1148,16 @@ export async function renderMrPage(
   if (!plans) {
     try {
       const [basePlan, headPlan] = await Promise.all([
-        api.getMrRenderPlan(slug, mrNumber, 'base', detail),
-        api.getMrRenderPlan(slug, mrNumber, 'head', detail),
+        api.getMrRenderPlan(slug, mrNumber, 'base', detail, {
+          scope: 'changes',
+          v: 2,
+          quality: 'review',
+        }),
+        api.getMrRenderPlan(slug, mrNumber, 'head', detail, {
+          scope: 'changes',
+          v: 2,
+          quality: 'review',
+        }),
       ]);
       plans = { basePlan, headPlan };
       if (disposed || !bodyEl.isConnected) return;
@@ -1249,7 +1257,30 @@ export async function renderMrPage(
   try {
     vp = new DiffViewport(stage, pinLayer, bodyEl.querySelector<HTMLElement>('[data-assets]')!);
     viewport = vp;
-    vp.setSceneData(plans.basePlan, plans.headPlan, detail.diff);
+    const contextCommit =
+      detail.evaluationMode === 'conflictFallback'
+        ? detail.mergeCheck.lcaCommit
+        : detail.mr.baseCommit;
+    const contextLoader = (signal: AbortSignal) =>
+      contextCommit
+        ? api.getCommitRenderPlanBinary(slug, contextCommit, {
+            spaces: true,
+            grid: true,
+            openings: true,
+            v: 2,
+            quality: 'review',
+            signal,
+          })
+        : api.getMrRenderPlan(slug, mrNumber, 'base', detail, {
+            scope: 'context',
+            spaces: true,
+            grid: true,
+            openings: true,
+            v: 2,
+            quality: 'review',
+            signal,
+          });
+    vp.loadDiff(plans.basePlan, plans.headPlan, detail.diff, { contextLoader });
   } catch (error) {
     disposeViewport();
     bodyEl.innerHTML = `<p>Не удалось открыть 3D. ${esc(String(error))}</p><a href="${mrHrefBase}/diff">Открыть список изменений</a>`;
@@ -1268,14 +1299,19 @@ export async function renderMrPage(
   const clipChk = bodyEl.querySelector<HTMLInputElement>('#chk-clip')!;
   const clipVal = bodyEl.querySelector<HTMLElement>('#clip-val')!;
   const inspectEl = bodyEl.querySelector<HTMLElement>('#vp-inspect')!;
-  const syncClipRange = () => {
+  const syncClipRange = (preserveValue = false) => {
     const axis = clipAxisEl.value as ClipAxis;
     const b = vp.getAxisBounds(axis);
     clipSlider.min = String(Math.floor(b.min));
     clipSlider.max = String(Math.ceil(b.max + 0.5));
-    clipSlider.value = String(Math.round((b.max - 0.5) * 10) / 10);
+    if (!preserveValue) {
+      clipSlider.value = String(Math.round((b.max - 0.5) * 10) / 10);
+    }
   };
   syncClipRange();
+  vp.setOnWorldBoundsChange(() => {
+    syncClipRange(clipChk.checked);
+  });
 
   const applyClip = () => {
     clipSlider.disabled = !clipChk.checked;

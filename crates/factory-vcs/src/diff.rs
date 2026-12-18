@@ -27,9 +27,12 @@ pub struct DiffAddedItem {
     pub entity_type: EntityType,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storey_id: Option<EntityId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aabb: Option<Aabb3>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub after: Value,
 }
 
@@ -40,11 +43,15 @@ pub struct DiffModifiedItem {
     pub entity_type: EntityType,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storey_id: Option<EntityId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aabb: Option<Aabb3>,
     pub fields: Vec<FieldChange>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub before: Value,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub after: Value,
 }
 
@@ -55,9 +62,12 @@ pub struct DiffDeletedItem {
     pub entity_type: EntityType,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storey_id: Option<EntityId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aabb: Option<Aabb3>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub before: Value,
 }
 
@@ -80,6 +90,7 @@ pub struct SemanticDiff {
     pub added: Vec<DiffAddedItem>,
     pub modified: Vec<DiffModifiedItem>,
     pub deleted: Vec<DiffDeletedItem>,
+    #[serde(default)]
     pub unchanged_ids: Vec<EntityId>,
     pub unchanged_count: usize,
 }
@@ -97,6 +108,22 @@ impl SemanticDiff {
             out.insert(item.id.clone());
         }
         out
+    }
+
+    pub fn to_compact(&self) -> Self {
+        let mut compact = self.clone();
+        for item in &mut compact.added {
+            item.after = Value::Null;
+        }
+        for item in &mut compact.modified {
+            item.before = Value::Null;
+            item.after = Value::Null;
+        }
+        for item in &mut compact.deleted {
+            item.before = Value::Null;
+        }
+        compact.unchanged_ids.clear();
+        compact
     }
 }
 
@@ -237,6 +264,7 @@ pub fn diff_models(
                     id: id.clone(),
                     entity_type: h_ent.entity_type(),
                     name: h_ent.name().to_owned(),
+                    parent: h_ent.parent().map(str::to_owned),
                     storey_id: resolve_storey_id(&head_index, &id),
                     aabb: head_index.world_aabb(&id),
                     after,
@@ -248,6 +276,7 @@ pub fn diff_models(
                     id: id.clone(),
                     entity_type: b_ent.entity_type(),
                     name: b_ent.name().to_owned(),
+                    parent: b_ent.parent().map(str::to_owned),
                     storey_id: resolve_storey_id(&base_index, &id),
                     aabb: base_index.world_aabb(&id),
                     before,
@@ -271,6 +300,7 @@ pub fn diff_models(
                         id: id.clone(),
                         entity_type: h_ent.entity_type(),
                         name: h_ent.name().to_owned(),
+                        parent: h_ent.parent().map(str::to_owned),
                         storey_id: resolve_storey_id(&head_index, &id)
                             .or_else(|| resolve_storey_id(&base_index, &id)),
                         aabb: head_index

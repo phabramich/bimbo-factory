@@ -3,6 +3,9 @@ import { defineConfig } from 'vite';
 const target = process.env.VITE_FACTORY_SERVER ?? 'http://127.0.0.1:4100';
 
 export default defineConfig({
+  resolve: {
+    dedupe: ['three'],
+  },
   server: {
     port: 5175,
     proxy: {

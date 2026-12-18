@@ -1014,6 +1014,7 @@ pub fn seed_demo_repo(
             });
         }
         let ws_ids = state.lock_vcs()?.delete_repo_by_slug("jk-rechnoy")?;
+        state.invalidate_repo_caches(&repo.id);
         for ws in ws_ids {
             let _ = state.engine.delete_document(&ws);
         }

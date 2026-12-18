@@ -532,6 +532,7 @@ export function buildShell(root: HTMLElement) {
     rightBtn.setAttribute('aria-pressed', String(current === Panel.Details));
     review.setAttribute('aria-pressed', String(current === Panel.Checks));
     checksButton.setAttribute('aria-pressed', String(current === Panel.Checks));
+    if (current === Panel.Checks) clashesHost.dispatchEvent(new Event('panelopen'));
   };
   const toggle = (next: Panel) => showPanel(current === next ? Panel.Closed : next);
   agent.onclick = () => toggle(Panel.Agent);

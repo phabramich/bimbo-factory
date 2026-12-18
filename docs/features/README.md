@@ -10,3 +10,4 @@
 | [interface-review](interface-review/journal.md) | `done` | Обзор объекта с планом, этапы проверок, замечания в 3D и сравнение этажей в Factory и Studio. |
 | [norms-and-coordination-flow](norms-and-coordination-flow/journal.md) | `done` | Инженерные нормы (инсоляция, КЕО, пожарка, паркинг), задания на отверстия, чертёжный вид SVG, 3D-разрез/линейка/фильтры, защита веток, синхронизация с main, waivers и `bimbo-factory mcp`. |
 | [mr-review](mr-review/journal.md) | `done` | Черновик Studio в 3D, показателях и планах MR, коммит с контролем ревизии и ручной запуск проверок. |
+| [perf-and-viewer-v2](perf-and-viewer-v2/journal.md) | `done` | Оптимизация производительности, тесселяции (`GeometryQuality`), кешей, BMBP v2 и общего `BatchedSceneRenderer`. |

@@ -6,6 +6,15 @@ fn default_max_chord_err() -> f64 {
     0.01
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GeometryQuality {
+    Interactive,
+    Review,
+    #[default]
+    Export,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenderPlanOptions {
@@ -19,6 +28,10 @@ pub struct RenderPlanOptions {
     pub include_rebar: bool,
     #[serde(default = "default_max_chord_err")]
     pub max_chord_err: f64,
+    #[serde(default)]
+    pub quality: GeometryQuality,
+    #[serde(default)]
+    pub instanced: bool,
 }
 
 impl Default for RenderPlanOptions {
@@ -31,6 +44,8 @@ impl Default for RenderPlanOptions {
             phase_id: None,
             include_rebar: false,
             max_chord_err: default_max_chord_err(),
+            quality: GeometryQuality::Export,
+            instanced: false,
         }
     }
 }
@@ -80,11 +95,41 @@ pub struct InstanceMeshRef {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RenderTemplate {
+    pub id: u32,
+    pub positions: Vec<[f64; 3]>,
+    pub normals: Vec<[f64; 3]>,
+    pub indices: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderTemplateInstance {
+    pub entity_id: EntityId,
+    pub entity_type: EntityType,
+    pub name: String,
+    pub building_id: Option<EntityId>,
+    pub storey_id: Option<EntityId>,
+    pub material_id: Option<EntityId>,
+    pub color: String,
+    pub opacity: f64,
+    pub template_id: u32,
+    /// Column-major 4x4 local-to-world transform matrix (BIM Z-up).
+    pub transform: [f64; 16],
+    pub aabb: Aabb3,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RenderPlan {
     pub revision: u64,
     pub meshes: Vec<RenderMesh>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instances: Vec<InstanceMeshRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<RenderTemplate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_instances: Vec<RenderTemplateInstance>,
     pub lines: Vec<RenderLine>,
     pub world_aabb: Option<Aabb3>,
 }

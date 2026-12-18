@@ -1,5 +1,7 @@
 //! Layer 4: Axum HTTP API and WebSocket live pub/sub server.
 
+pub mod cache;
+pub mod compression;
 pub mod dto;
 pub mod routes;
 pub mod ws;
@@ -20,6 +22,7 @@ use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 
+pub use cache::{BinaryPayloadCache, CachedBinaryPayload};
 pub use dto::{
     ApiErrorBody, AssetUploadQuery, CheckResponse, CommitIntentRequest, CommitIntentResponse,
     CommitPatchRequest, CompiledIntentSummary, CreateDocRequest, HealthResponse, ImportDocRequest,
@@ -45,18 +48,33 @@ pub enum ServerError {
 pub struct ServerState {
     pub engine: Arc<BimEngine>,
     pub ws_hub: WsHub,
+    pub render_cache: Arc<BinaryPayloadCache>,
+    pub heavy_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+fn default_render_cache() -> Arc<BinaryPayloadCache> {
+    Arc::new(BinaryPayloadCache::new(32, 64 * 1024 * 1024))
+}
+
+fn default_heavy_semaphore() -> Arc<tokio::sync::Semaphore> {
+    let permits = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    Arc::new(tokio::sync::Semaphore::new(permits))
 }
 
 impl ServerState {
     pub fn new(engine: Arc<BimEngine>) -> Self {
-        Self {
-            engine,
-            ws_hub: WsHub::new(),
-        }
+        Self::with_ws_hub(engine, WsHub::new())
     }
 
     pub fn with_ws_hub(engine: Arc<BimEngine>, ws_hub: WsHub) -> Self {
-        Self { engine, ws_hub }
+        Self {
+            engine,
+            ws_hub,
+            render_cache: default_render_cache(),
+            heavy_semaphore: default_heavy_semaphore(),
+        }
     }
 }
 
@@ -93,7 +111,10 @@ pub fn build_router_with_viewer(state: ServerState, viewer_dir: Option<PathBuf>)
             "/api/v1/docs",
             get(routes::list_docs).post(routes::create_doc),
         )
-        .route("/api/v1/docs/import", post(routes::import_doc))
+        .route(
+            "/api/v1/docs/import",
+            post(routes::import_doc).layer(DefaultBodyLimit::max(MAX_ASSET_BYTES)),
+        )
         .route(
             "/api/v1/docs/{doc_id}",
             get(routes::get_doc).delete(routes::delete_doc),
@@ -208,7 +229,12 @@ pub fn build_router_with_viewer(state: ServerState, viewer_dir: Option<PathBuf>)
         router
     };
 
-    router.layer(CorsLayer::permissive()).with_state(state)
+    router
+        .layer(axum::middleware::from_fn(
+            compression::gzip_response_middleware,
+        ))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
 }
 
 pub async fn serve(engine: Arc<BimEngine>, addr: SocketAddr) -> Result<(), ServerError> {
@@ -279,9 +305,29 @@ mod tests {
     }
 
     async fn http_request_bytes(addr: SocketAddr, method: &str, path: &str) -> HttpBytesResponse {
+        http_request_bytes_with_headers(addr, method, path, &[], None).await
+    }
+
+    async fn http_request_bytes_with_headers(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> HttpBytesResponse {
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some(payload) = body {
+            req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
         stream.write_all(req.as_bytes()).await.unwrap();
+        if let Some(payload) = body {
+            stream.write_all(payload).await.unwrap();
+        }
         stream.flush().await.unwrap();
 
         let mut raw = Vec::new();
@@ -300,10 +346,18 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let mut headers = BTreeMap::new();
+        let mut headers: BTreeMap<String, String> = BTreeMap::new();
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                headers
+                    .entry(key)
+                    .and_modify(|existing| {
+                        existing.push_str(", ");
+                        existing.push_str(val);
+                    })
+                    .or_insert_with(|| val.to_owned());
             }
         }
         HttpBytesResponse {
@@ -349,10 +403,18 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let mut headers = BTreeMap::new();
+        let mut headers: BTreeMap<String, String> = BTreeMap::new();
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                headers
+                    .entry(key)
+                    .and_modify(|existing| {
+                        existing.push_str(", ");
+                        existing.push_str(val);
+                    })
+                    .or_insert_with(|| val.to_owned());
             }
         }
         HttpResponse {
@@ -1825,6 +1887,498 @@ mod tests {
         )
         .await;
         assert_eq!(future_since.status, 409);
+
+        let _ = shutdown.send(());
+    }
+
+    fn gunzip_to_vec(compressed: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut decoder = flate2::read::GzDecoder::new(compressed);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn render_plan_binary_v2_etag_304_and_gzip_negotiation() {
+        let engine = Arc::new(BimEngine::in_memory());
+        let state = ServerState::new(Arc::clone(&engine));
+        let (addr, shutdown) = spawn_test_server(state).await;
+
+        let create = http_request(
+            addr,
+            "POST",
+            "/api/v1/docs",
+            Some(&json!({ "id": "v2-cache-doc", "name": "BMBP V2 Cache Test" })),
+        )
+        .await;
+        assert_eq!(create.status, 201);
+
+        let commit = http_request(
+            addr,
+            "POST",
+            "/api/v1/docs/v2-cache-doc/commit/intent",
+            Some(&json!({
+                "requestId": "req-v2-1",
+                "baseRevision": 0,
+                "intent": {
+                    "type": "batch",
+                    "items": [
+                        {
+                            "as": "$mat",
+                            "intent": {
+                                "type": "createMaterial",
+                                "name": "Steel",
+                                "category": "steel",
+                                "color": "#8899aa",
+                                "opacity": 1.0
+                            }
+                        },
+                        {
+                            "as": "$wt",
+                            "intent": {
+                                "type": "createAssemblyType",
+                                "name": "Wall 200",
+                                "usage": "wall",
+                                "layers": [{ "materialId": "$mat", "thickness": 0.2, "role": "structure" }]
+                            }
+                        },
+                        {
+                            "as": "$pipe_prof",
+                            "intent": {
+                                "type": "createProfileType",
+                                "name": "Pipe 100",
+                                "usage": "pipe",
+                                "profile": { "kind": "circle", "radius": 0.05 },
+                                "materialId": "$mat"
+                            }
+                        },
+                        { "as": "$b", "intent": { "type": "createBuilding", "name": "B1" } },
+                        {
+                            "as": "$s",
+                            "intent": {
+                                "type": "createStorey",
+                                "buildingId": "$b",
+                                "name": "L1",
+                                "elevation": 0.0,
+                                "height": 3.0
+                            }
+                        },
+                        {
+                            "as": "$w",
+                            "intent": {
+                                "type": "createWall",
+                                "storeyId": "$s",
+                                "typeId": "$wt",
+                                "name": "Wall 1",
+                                "start": [0.0, 0.0],
+                                "end": [6.0, 0.0],
+                                "height": 3.0
+                            }
+                        },
+                        { "as": "$sys", "intent": { "type": "createMepSystem", "parentId": "$b", "name": "Water", "domain": "coldWater", "color": "#1e88e5" } },
+                        {
+                            "intent": {
+                                "type": "routeMepPolyline",
+                                "systemId": "$sys",
+                                "kind": "pipe",
+                                "typeId": "$pipe_prof",
+                                "points": [[1.0, 1.0, 1.0], [4.0, 1.0, 1.0], [4.0, 4.0, 1.0]],
+                                "storeyId": "$s"
+                            }
+                        }
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(commit.status, 200, "body: {}", commit.body);
+        let commit_json: Value = serde_json::from_str(&commit.body).unwrap();
+        let wall_id = commit_json["compiled"]["refMap"]["$w"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 1. Uncompressed v2 interactive request -> BMBP v2 magic + version 2 + ETag
+        let path = "/api/v1/docs/v2-cache-doc/render-plan.bin?v=2&quality=interactive";
+        let resp_raw = http_request_bytes(addr, "GET", path).await;
+        assert_eq!(resp_raw.status, 200);
+        assert_eq!(
+            resp_raw.headers.get("content-type").map(String::as_str),
+            Some("application/octet-stream")
+        );
+        assert_eq!(resp_raw.headers.get("content-encoding"), None);
+        assert!(resp_raw
+            .headers
+            .get("vary")
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("accept-encoding"));
+        assert_eq!(
+            resp_raw
+                .headers
+                .get("access-control-allow-origin")
+                .map(String::as_str),
+            Some("*")
+        );
+        let etag = resp_raw.headers.get("etag").expect("ETag header").clone();
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+        assert_eq!(etag.len(), 26);
+
+        assert!(resp_raw.body.starts_with(b"BMBP"));
+        let version = u32::from_le_bytes(resp_raw.body[4..8].try_into().unwrap());
+        assert_eq!(version, bimbo_render_plan::BMBP_VERSION_V2);
+
+        let decoded =
+            bimbo_render_plan::decode_render_plan_binary_with_metadata(&resp_raw.body).unwrap();
+        assert_eq!(decoded.plan.revision, 1);
+        assert!(!decoded.plan.template_instances.is_empty());
+
+        // 2. If-None-Match -> 304 Not Modified
+        let resp_304 =
+            http_request_bytes_with_headers(addr, "GET", path, &[("If-None-Match", &etag)], None)
+                .await;
+        assert_eq!(resp_304.status, 304);
+        assert!(resp_304.body.is_empty());
+        assert_eq!(
+            resp_304.headers.get("etag").map(String::as_str),
+            Some(etag.as_str())
+        );
+        assert!(resp_304
+            .headers
+            .get("vary")
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("accept-encoding"));
+
+        // 3. Accept-Encoding: gzip -> pre-compressed gzip cache hit
+        let resp_gzip = http_request_bytes_with_headers(
+            addr,
+            "GET",
+            path,
+            &[("Accept-Encoding", "gzip, deflate")],
+            None,
+        )
+        .await;
+        assert_eq!(resp_gzip.status, 200);
+        assert_eq!(
+            resp_gzip
+                .headers
+                .get("content-encoding")
+                .map(String::as_str),
+            Some("gzip")
+        );
+        assert_eq!(
+            resp_gzip.headers.get("etag").map(String::as_str),
+            Some(etag.as_str())
+        );
+        assert_eq!(
+            resp_gzip
+                .headers
+                .get("access-control-allow-origin")
+                .map(String::as_str),
+            Some("*")
+        );
+        let gunzipped = gunzip_to_vec(&resp_gzip.body);
+        assert_eq!(gunzipped, resp_raw.body);
+
+        // 4. Unsupported BMBP version -> 400
+        let bad_v =
+            http_request_bytes(addr, "GET", "/api/v1/docs/v2-cache-doc/render-plan.bin?v=3").await;
+        assert_eq!(bad_v.status, 400);
+
+        // 5. Mutating the doc updates revision -> old ETag misses, new ETag + diff v2 work
+        let update = http_request(
+            addr,
+            "POST",
+            "/api/v1/docs/v2-cache-doc/commit/intent",
+            Some(&json!({
+                "requestId": "req-v2-2",
+                "baseRevision": 1,
+                "intent": {
+                    "type": "updateWall",
+                    "id": wall_id,
+                    "start": [0.0, 2.0],
+                    "end": [6.0, 2.0]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(update.status, 200);
+
+        let resp_rev2 =
+            http_request_bytes_with_headers(addr, "GET", path, &[("If-None-Match", &etag)], None)
+                .await;
+        assert_eq!(resp_rev2.status, 200);
+        let etag2 = resp_rev2.headers.get("etag").unwrap();
+        assert_ne!(etag2, &etag);
+
+        let diff_v2 = http_request_bytes(
+            addr,
+            "GET",
+            "/api/v1/docs/v2-cache-doc/render-plan-diff.bin?sinceRevision=1&v=2&quality=interactive",
+        )
+        .await;
+        assert_eq!(diff_v2.status, 200);
+        assert!(diff_v2.body.starts_with(b"BMBP"));
+        assert_eq!(
+            u32::from_le_bytes(diff_v2.body[4..8].try_into().unwrap()),
+            bimbo_render_plan::BMBP_VERSION_V2
+        );
+        let decoded_diff =
+            bimbo_render_plan::decode_render_plan_binary_with_metadata(&diff_v2.body).unwrap();
+        assert_eq!(decoded_diff.plan.revision, 2);
+        assert!(decoded_diff.metadata.affected_entity_ids.contains(&wall_id));
+
+        // 6. Deleting & recreating doc with same id invalidates cache
+        let del = http_request(addr, "DELETE", "/api/v1/docs/v2-cache-doc", None).await;
+        assert_eq!(del.status, 204);
+        let recreate = http_request(
+            addr,
+            "POST",
+            "/api/v1/docs",
+            Some(&json!({ "id": "v2-cache-doc", "name": "Empty Recreated" })),
+        )
+        .await;
+        assert_eq!(recreate.status, 201);
+        let recreated_bin = http_request_bytes(addr, "GET", path).await;
+        assert_eq!(recreated_bin.status, 200);
+        let decoded_empty =
+            bimbo_render_plan::decode_render_plan_binary(&recreated_bin.body).unwrap();
+        assert_eq!(decoded_empty.revision, 0);
+        assert!(decoded_empty.meshes.is_empty());
+
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn ws_light_subscribe_sends_subscribed_and_receives_changesets() {
+        let engine = Arc::new(BimEngine::in_memory());
+        engine
+            .create_document(Some("light-doc".into()), "Light Subscribe Test")
+            .unwrap();
+        let (addr, shutdown) = spawn_test_server(ServerState::new(Arc::clone(&engine))).await;
+
+        let ws_url = format!("ws://{addr}/ws");
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+        // Missing doc with light: true -> NOT_FOUND error
+        ws_stream
+            .send(WsMsg::Text(
+                json!({ "type": "subscribe", "docId": "missing-doc", "light": true })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let err_raw = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let err_json: Value = serde_json::from_str(&err_raw.into_text().unwrap()).unwrap();
+        assert_eq!(err_json["type"], "error");
+        assert_eq!(err_json["code"], "NOT_FOUND");
+
+        // Light subscribe -> compact {"type":"subscribed","docId":"light-doc","revision":0}
+        ws_stream
+            .send(WsMsg::Text(
+                json!({ "type": "subscribe", "docId": "light-doc", "light": true })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let sub_raw = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let sub_text = sub_raw.into_text().unwrap();
+        assert!(
+            sub_text.len() < 100,
+            "expected compact subscribed payload, got {} bytes: {sub_text}",
+            sub_text.len()
+        );
+        let sub_json: Value = serde_json::from_str(&sub_text).unwrap();
+        assert_eq!(sub_json["type"], "subscribed");
+        assert_eq!(sub_json["docId"], "light-doc");
+        assert_eq!(sub_json["revision"], 0);
+
+        // Subsequent commit broadcasts changeSet to light subscriber
+        let commit = http_request(
+            addr,
+            "POST",
+            "/api/v1/docs/light-doc/commit/intent",
+            Some(&json!({
+                "requestId": "req-light-1",
+                "baseRevision": 0,
+                "intent": {
+                    "type": "createMaterial",
+                    "name": "Concrete",
+                    "category": "concrete",
+                    "color": "#cccccc",
+                    "opacity": 1.0
+                }
+            })),
+        )
+        .await;
+        assert_eq!(commit.status, 200);
+
+        let cs_raw = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let cs_json: Value = serde_json::from_str(&cs_raw.into_text().unwrap()).unwrap();
+        assert_eq!(cs_json["type"], "changeSet");
+        assert_eq!(cs_json["docId"], "light-doc");
+        assert_eq!(cs_json["changeSet"]["revision"], 1);
+
+        let _ = shutdown.send(());
+    }
+
+    #[test]
+    fn binary_payload_cache_lru_entry_and_byte_budget_eviction() {
+        use axum::body::Bytes;
+        use axum::http::{header, HeaderMap};
+
+        let mk = |raw_len: usize, gzip_len: usize, tag: &str| CachedBinaryPayload {
+            raw: Bytes::from(vec![b'a'; raw_len]),
+            gzip: Bytes::from(vec![b'g'; gzip_len]),
+            etag: format!("\"{tag}\""),
+        };
+
+        // 1. Entry count eviction with LRU promotion on get()
+        let entry_cache = BinaryPayloadCache::new(2, 10_000);
+        entry_cache.insert("k1".into(), mk(10, 5, "1"));
+        entry_cache.insert("k2".into(), mk(10, 5, "2"));
+        assert!(entry_cache.get("k1").is_some()); // promotes k1 above k2
+        entry_cache.insert("k3".into(), mk(10, 5, "3"));
+        assert!(entry_cache.get("k1").is_some());
+        assert!(entry_cache.get("k2").is_none());
+        assert!(entry_cache.get("k3").is_some());
+        assert_eq!(entry_cache.len(), 2);
+
+        // 2. Byte-budget eviction
+        let byte_cache = BinaryPayloadCache::new(16, 100);
+        byte_cache.insert("a".into(), mk(40, 20, "a")); // 60 bytes
+        byte_cache.insert("b".into(), mk(30, 10, "b")); // 40 bytes -> total 100
+        assert_eq!(byte_cache.total_bytes(), 100);
+        byte_cache.insert("c".into(), mk(40, 20, "c")); // 60 bytes -> evicts "a" (60) -> 40 + 60 = 100
+        assert!(byte_cache.get("a").is_none());
+        assert!(byte_cache.get("b").is_some());
+        assert!(byte_cache.get("c").is_some());
+        assert_eq!(byte_cache.total_bytes(), 100);
+
+        // 3. Oversized entry (> max_bytes) handled without panic/loop and does not exceed budget
+        let oversized = byte_cache.insert("huge".into(), mk(150, 50, "huge"));
+        assert_eq!(oversized.raw.len(), 150);
+        assert!(byte_cache.get("huge").is_none());
+        assert!(byte_cache.total_bytes() <= 100);
+
+        // 4. clear() resets cache
+        byte_cache.clear();
+        assert_eq!(byte_cache.len(), 0);
+        assert_eq!(byte_cache.total_bytes(), 0);
+
+        // 5. binary_payload_response immutable Cache-Control
+        let payload = mk(16, 8, "abc123");
+        let resp = cache::binary_payload_response(&HeaderMap::new(), &payload, true);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+    }
+
+    #[tokio::test]
+    async fn gzip_middleware_compresses_large_json_and_skips_small_and_glb() {
+        let engine = Arc::new(BimEngine::in_memory());
+        let (addr, shutdown) = spawn_test_server(ServerState::new(Arc::clone(&engine))).await;
+
+        // 1. Small JSON response (< 1024 bytes) -> not gzipped
+        let small = http_request_bytes_with_headers(
+            addr,
+            "GET",
+            "/health",
+            &[("Accept-Encoding", "gzip")],
+            None,
+        )
+        .await;
+        assert_eq!(small.status, 200);
+        assert_eq!(small.headers.get("content-encoding"), None);
+        let small_json: Value = serde_json::from_slice(&small.body).unwrap();
+        assert_eq!(small_json["ok"], true);
+
+        // 2. Large JSON response (>= 1024 bytes) -> gzipped, CORS preserved
+        let schema_raw = http_request_bytes(addr, "GET", "/api/v1/schema").await;
+        assert_eq!(schema_raw.status, 200);
+        assert!(schema_raw.body.len() >= 1024);
+
+        let schema_gz = http_request_bytes_with_headers(
+            addr,
+            "GET",
+            "/api/v1/schema",
+            &[("Accept-Encoding", "GZIP")],
+            None,
+        )
+        .await;
+        assert_eq!(schema_gz.status, 200);
+        assert_eq!(
+            schema_gz
+                .headers
+                .get("content-encoding")
+                .map(String::as_str),
+            Some("gzip")
+        );
+        assert!(schema_gz
+            .headers
+            .get("vary")
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("accept-encoding"));
+        assert_eq!(
+            schema_gz
+                .headers
+                .get("access-control-allow-origin")
+                .map(String::as_str),
+            Some("*")
+        );
+        assert!(schema_gz.body.len() < schema_raw.body.len());
+        assert_eq!(gunzip_to_vec(&schema_gz.body), schema_raw.body);
+
+        // 3. GLB binary response (>= 1024 bytes, model/gltf-binary) -> NOT gzipped
+        let mut glb_payload = b"glTF\x02\x00\x00\x00".to_vec();
+        glb_payload.resize(4096, 0u8);
+        let put_glb = http_request_bytes_with_headers(
+            addr,
+            "PUT",
+            "/api/assets/glb",
+            &[],
+            Some(&glb_payload),
+        )
+        .await;
+        assert_eq!(put_glb.status, 200);
+        let put_json: Value = serde_json::from_slice(&put_glb.body).unwrap();
+        let sha = put_json["sha256"].as_str().unwrap();
+
+        let get_glb = http_request_bytes_with_headers(
+            addr,
+            "GET",
+            &format!("/api/assets/{sha}"),
+            &[("Accept-Encoding", "gzip")],
+            None,
+        )
+        .await;
+        assert_eq!(get_glb.status, 200);
+        assert_eq!(
+            get_glb.headers.get("content-type").map(String::as_str),
+            Some("model/gltf-binary")
+        );
+        assert_eq!(get_glb.headers.get("content-encoding"), None);
+        assert_eq!(get_glb.body, glb_payload);
 
         let _ = shutdown.send(());
     }

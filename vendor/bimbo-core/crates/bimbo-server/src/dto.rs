@@ -149,6 +149,10 @@ pub struct RenderPlanQuery {
     pub phase_id: Option<EntityId>,
     pub include_rebar: Option<bool>,
     pub max_chord_err: Option<f64>,
+    #[serde(default)]
+    pub quality: Option<bimbo_render_plan::GeometryQuality>,
+    #[serde(default)]
+    pub v: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -163,6 +167,10 @@ pub struct RenderPlanDiffQuery {
     pub phase_id: Option<EntityId>,
     pub include_rebar: Option<bool>,
     pub max_chord_err: Option<f64>,
+    #[serde(default)]
+    pub quality: Option<bimbo_render_plan::GeometryQuality>,
+    #[serde(default)]
+    pub v: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -233,8 +241,14 @@ pub struct ApiErrorBody {
     rename_all_fields = "camelCase"
 )]
 pub enum WsClientMessage {
-    Subscribe { doc_id: String },
-    Unsubscribe { doc_id: String },
+    Subscribe {
+        doc_id: String,
+        #[serde(default)]
+        light: bool,
+    },
+    Unsubscribe {
+        doc_id: String,
+    },
     Ping,
 }
 
@@ -248,6 +262,10 @@ pub enum WsServerMessage {
     Snapshot {
         doc_id: String,
         model: BimboModel,
+    },
+    Subscribed {
+        doc_id: String,
+        revision: u64,
     },
     ChangeSet {
         doc_id: String,

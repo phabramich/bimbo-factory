@@ -1,5 +1,7 @@
 import { Camera, Plane, Vector2, Vector3 } from 'three';
-import type { Point3 } from './api';
+import type { MepSnapPrimitives, Point3 } from './render/bmbp';
+
+export type { MepSnapPrimitives };
 
 export enum Axis {
   X,
@@ -38,21 +40,25 @@ export class SnapIndex {
   private tiles = new Map<number, number[]>();
   private key = '';
   private data: number[] = [];
+  private mepEntityIds: string[] = [];
   private columns = 0;
   private tile = 48;
   reset() {
     this.key = '';
     this.tiles.clear();
     this.data = [];
+    this.mepEntityIds = [];
   }
   build(
     camera: Camera,
     width: number,
     height: number,
-    edges: Edges,
+    edges: Edges | null,
     visible: (id: string) => boolean,
     cuts: Plane[],
     work?: WorkPlane,
+    mep?: MepSnapPrimitives,
+    lift?: (id: string) => number,
   ) {
     const key = [
       width,
@@ -77,9 +83,17 @@ export class SnapIndex {
       p.x = ((p.x + 1) * width) / 2;
       p.y = ((1 - p.y) * height) / 2;
     };
-    const append = (offset: number) => {
-      a.fromArray(edges.positions, offset);
-      b.fromArray(edges.positions, offset + 3);
+    const appendSegment = (
+      ax: number,
+      ay: number,
+      az: number,
+      bx: number,
+      by: number,
+      bz: number,
+      mepEntityIdx = -1,
+    ) => {
+      a.set(ax, ay, az);
+      b.set(bx, by, bz);
       let clipped = 0;
       for (const cut of cuts) {
         const da = cut.distanceToPoint(a),
@@ -123,7 +137,7 @@ export class SnapIndex {
       );
       if (left > right || top > bottom) return;
       const i = this.data.length;
-      this.data.push(a.x, a.y, a.z, b.x, b.y, b.z, clipped);
+      this.data.push(a.x, a.y, a.z, b.x, b.y, b.z, clipped, mepEntityIdx);
       for (let y = top; y <= bottom; ++y)
         for (let x = left; x <= right; ++x) {
           const tile = y * this.columns + x;
@@ -132,10 +146,39 @@ export class SnapIndex {
           else this.tiles.set(tile, [i]);
         }
     };
-    for (const [id, parts] of edges.partsByEntity) {
-      if (!visible(id)) continue;
-      for (const { start, vertexCount } of parts)
-        for (let i = start; i < start + vertexCount; i += 2) append(i * 3);
+    if (edges) {
+      for (const [id, parts] of edges.partsByEntity) {
+        if (!visible(id)) continue;
+        for (const { start, vertexCount } of parts) {
+          for (let i = start; i < start + vertexCount; i += 2) {
+            const o = i * 3;
+            appendSegment(
+              edges.positions[o]!,
+              edges.positions[o + 1]!,
+              edges.positions[o + 2]!,
+              edges.positions[o + 3]!,
+              edges.positions[o + 4]!,
+              edges.positions[o + 5]!,
+            );
+          }
+        }
+      }
+    }
+    if (mep) {
+      for (const seg of mep.segments) {
+        if (!visible(seg.entityId)) continue;
+        const dz = lift ? lift(seg.entityId) : 0;
+        const idx = this.mepEntityIds.length;
+        this.mepEntityIds.push(seg.entityId);
+        appendSegment(seg.a[0], seg.a[1], seg.a[2] + dz, seg.b[0], seg.b[1], seg.b[2] + dz, idx);
+      }
+      for (const pt of mep.points) {
+        if (!visible(pt.entityId)) continue;
+        const dz = lift ? lift(pt.entityId) : 0;
+        const idx = this.mepEntityIds.length;
+        this.mepEntityIds.push(pt.entityId);
+        appendSegment(pt.p[0], pt.p[1], pt.p[2] + dz, pt.p[0], pt.p[1], pt.p[2] + dz, idx);
+      }
     }
   }
 
@@ -147,20 +190,32 @@ export class SnapIndex {
     y: number,
     draft: Point3[],
     work: WorkPlane | undefined,
-    clear: (p: Vector3) => boolean,
+    clear: (p: Vector3, mepEntityId?: string) => boolean,
   ): Pick | null {
-    const candidates: { p: Vector3; kind: Snap; score: number; depth: number }[] = [];
+    const candidates: {
+      p: Vector3;
+      kind: Snap;
+      score: number;
+      depth: number;
+      mepEntityId?: string;
+    }[] = [];
     const projected = new Vector3();
     const distance = (p: Vector3) => {
       projected.copy(p).project(camera);
       if (Math.abs(projected.z) > 1) return Infinity;
       return Math.hypot(((projected.x + 1) * width) / 2 - x, ((1 - projected.y) * height) / 2 - y);
     };
-    const add = (p: Vector3, kind: Snap, bias = 0) => {
+    const add = (p: Vector3, kind: Snap, bias = 0, mepEntityId?: string) => {
       const px = distance(p);
       // Within half a pixel (e.g. top view), prefer the nearer floor.
       if (px <= (kind === Snap.Edge ? 6 : 10))
-        candidates.push({ p: p.clone(), kind, score: Math.round(px * 2) / 2 + bias, depth: projected.z });
+        candidates.push({
+          p: p.clone(),
+          kind,
+          score: Math.round(px * 2) / 2 + bias,
+          depth: projected.z,
+          mepEntityId,
+        });
     };
     for (const pt of draft) {
       const p = new Vector3(...pt);
@@ -178,28 +233,30 @@ export class SnapIndex {
       a.fromArray(this.data, i);
       b.fromArray(this.data, i + 3);
       const clipped = this.data[i + 6]!;
-      add(a, clipped & 1 ? Snap.Section : Snap.Vertex);
+      const mepIdx = this.data[i + 7]!;
+      const mepEntityId = mepIdx >= 0 ? this.mepEntityIds[mepIdx] : undefined;
+      add(a, clipped & 1 ? Snap.Section : Snap.Vertex, 0, mepEntityId);
       if (a.distanceToSquared(b) < 1e-12) continue;
-      add(b, clipped & 2 ? Snap.Section : Snap.Vertex);
-      add(mid.lerpVectors(a, b, 0.5), Snap.Midpoint, 1);
+      add(b, clipped & 2 ? Snap.Section : Snap.Vertex, 0, mepEntityId);
+      add(mid.lerpVectors(a, b, 0.5), Snap.Midpoint, 1, mepEntityId);
       const pa = a.clone().project(camera),
         pb = b.clone().project(camera);
       start.set(((pa.x + 1) * width) / 2, ((1 - pa.y) * height) / 2);
       dir.set(((pb.x - pa.x) * width) / 2, ((pa.y - pb.y) * height) / 2);
       const u = mouse.clone().sub(start).dot(dir) / dir.lengthSq();
       // Interpolate depth in projected space before unprojecting a perspective edge.
-      if (u > 0 && u < 1) add(pa.lerp(pb, u).unproject(camera), Snap.Edge, 8);
+      if (u > 0 && u < 1) add(pa.lerp(pb, u).unproject(camera), Snap.Edge, 8, mepEntityId);
     }
     candidates.sort((a, b) => a.score - b.score || a.depth - b.depth);
     const seen = new Set<string>();
-    for (const { p, kind } of candidates) {
+    for (const { p, kind, mepEntityId } of candidates) {
       const key = p
         .toArray()
         .map((n) => n.toFixed(5))
         .join();
       if (seen.has(key)) continue;
       seen.add(key);
-      if (work || kind === Snap.Draft || clear(p)) return { point: p.toArray(), kind };
+      if (work || kind === Snap.Draft || clear(p, mepEntityId)) return { point: p.toArray(), kind };
       if (seen.size >= 6) break;
     }
     return null;

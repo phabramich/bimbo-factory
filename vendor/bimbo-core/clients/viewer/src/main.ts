@@ -135,10 +135,15 @@ function bootstrap(): void {
   let refreshTimer: number | null = null;
   let refreshInFlight: Promise<void> | null = null;
   let requestedRevision = 0;
+  let wsKnownRevision = 0;
   let generation = 0;
+  let syncSeq = 0;
   let refreshQueued = false;
   let activeRenderRevision: number | null = null;
   let activeRenderOptionsKey: string | null = null;
+  let hydratePromise: Promise<void> = Promise.resolve();
+  let clashesLoadedRevision: number | null = null;
+  let clashSeq = 0;
 
   let updateFactoryBridge = () => {};
 
@@ -308,6 +313,7 @@ function bootstrap(): void {
         set: (v) => {
           state.showClashes = v;
           viewport.setShowClashes(v);
+          if (v) void loadClashes();
         },
         needsPlanReload: false,
       },
@@ -962,6 +968,25 @@ function bootstrap(): void {
 
   let inspectSeq = 0;
   let allClashes: ClashReport[] = [];
+  const loadClashes = async (force = false) => {
+    const { docId, revision } = state;
+    if (!docId || (!state.showClashes && (ui.panel() !== Panel.Checks || modelChecks))) return;
+    if (!force && clashesLoadedRevision === revision) return;
+    const seq = ++clashSeq;
+    try {
+      const resp = await getClashes(docId);
+      if (seq === clashSeq && docId === state.docId && resp.revision === state.revision) {
+        clashesLoadedRevision = resp.revision;
+        allClashes = resp.clashes;
+        updateView();
+      }
+    } catch (error) {
+      if (seq === clashSeq) showToast(String(error));
+    }
+  };
+  ui.clashesHost.addEventListener('panelopen', () => {
+    void loadClashes();
+  });
   let checkSeq = 0;
   const loadChecks = async () => {
     const { docId, revision } = state;
@@ -982,6 +1007,7 @@ function bootstrap(): void {
       modelChecks=index===1;
       for(const tab of ui.checkButtons) tab.setAttribute('aria-pressed',String(tab===button));
       renderClashes();
+      void loadClashes();
       void loadChecks();
     };
   }
@@ -1045,6 +1071,8 @@ function bootstrap(): void {
       if (state.docId !== doc || state.storeyFilter || activeRenderRevision === null || ui.explode.disabled)
         return;
     }
+    await hydratePromise;
+    if (state.docId !== doc || ui.explode.disabled) return;
     spread = { pose, floor, layout: makeLayout() };
     setCameraUi('orthographic');
     updateView();
@@ -1168,9 +1196,12 @@ function bootstrap(): void {
     if (!state.docId) return;
     const docId = state.docId;
     const version = generation;
+    const mySync = ++syncSeq;
     const opts = options();
     const key = JSON.stringify(opts);
-    const current = () => version === generation && state.docId === docId && key === JSON.stringify(options());
+    const current = () =>
+      version === generation && state.docId === docId && key === JSON.stringify(options());
+    const isLatestSync = () => current() && mySync === syncSeq;
     const base = activeRenderOptionsKey === key ? activeRenderRevision : null;
     const fetchPlan = async (): Promise<RenderPlan> => {
       if (base !== null && (requestedRevision > base || assumeModelChanged)) {
@@ -1185,22 +1216,13 @@ function bootstrap(): void {
       return loadRenderPlanFast(docId, opts);
     };
     try {
-      const [summary, phases, entities, clashes, quantities, report, plan] = await Promise.all([
-        getSummary(docId), queryPhases(docId), queryAllCompactEntities(docId, opts.phaseId),
-        getClashes(docId), getQuantities(docId, opts.phaseId),
-        getCoordination(docId, opts.phaseId).catch(error => {
-          if (current()) showToast(tx('Schedules unavailable · ') + error.message);
-          return null;
-        }),
-        fetchPlan(),
-      ]);
+      // Phase 1 (critical path for first 3D frame): fetch ONLY summary + render plan.
+      const [summary, plan] = await Promise.all([getSummary(docId), fetchPlan()]);
       if (!current()) return;
-      const revisions = [summary, quantities, report, phases, entities, clashes];
-      if (revisions.some(item => item?.revision !== undefined && item.revision !== plan.revision)) {
+      if (summary.revision !== plan.revision) {
         throw new RevisionChanged();
       }
       state.summary = summary;
-      state.phases = phases.items;
       renderStoreyAndPhaseFilters();
       if (!current()) {
         refreshQueued = true;
@@ -1218,53 +1240,143 @@ function bootstrap(): void {
       activeRenderOptionsKey = key;
       activeRenderRevision = plan.revision;
 
-      if (state.revision !== plan.revision && sdkHandle?.sdk.getActiveTool() === 'tape' && viewport.measurement) {
+      if (
+        state.revision !== plan.revision &&
+        sdkHandle?.sdk.getActiveTool() === 'tape' &&
+        viewport.measurement
+      ) {
         sdkHandle.sdk.setActiveTool('select');
         showToast(tx('Model changed. Measure again on the current revision.'));
       }
       state.revision = plan.revision;
+      state.diagnostics = null;
       agent.paint();
       requestedRevision = Math.max(requestedRevision, plan.revision);
-      state.entities = entities.items;
-      names.clear();
-      for (const entity of entities.items) names.set(entity.id, entity.name);
-      allClashes = clashes.clashes;
-      state.quantities = quantities;
-      state.diagnostics = null;
-      schedules.load(report ?? emptyReport());
-      if (!report || (!report.systems.length && schedules.tab === Tab.Systems && schedules.mode === View.Model)) {
-        schedules.tab = report?.rooms.length ? Tab.Rooms : report?.equipment.length ? Tab.Equipment : Tab.Tree;
-      }
       ui.revBadge.textContent = tx('Revision ') + plan.revision;
       updateFactoryBridge();
       document.title = summary.name + ' · BIMbo';
       ui.empty.hidden = Object.keys(summary.countsByType).length > 1;
       ui.visualize.disabled = !ui.empty.hidden;
-      const levels=collectAllStoreys(summary);
+      const levels = collectAllStoreys(summary);
       ui.edition.disabled = ui.visualize.disabled || !levels.length;
-      ui.explode.disabled = ui.edition.disabled || new Set(levels.map(s=>s.elevation)).size<2;
+      ui.explode.disabled = ui.edition.disabled || new Set(levels.map((s) => s.elevation)).size < 2;
       if (spread) {
-        if(ui.explode.disabled)assemble(false);
-        else spread.layout=makeLayout();
+        if (ui.explode.disabled) assemble(false);
+        else spread.layout = makeLayout();
       }
       if (!ui.empty.hidden) emptyWorkspace(true);
-      ui.planRoom.disabled = ui.room.disabled = !collectAllStoreys(summary).length;
+      ui.planRoom.disabled = ui.room.disabled = !levels.length;
       menu.refresh();
-      renderQuantities();
       updateView();
       void loadChecks();
+      void loadClashes(true);
       if (ui.svgBackdrop.classList.contains('open')) openSvgModal(ui.svgStoreySelect.value);
-      const selected = state.selectedEntityId;
-      if (selected && !names.has(selected)) {
-        void selectEntity(null);
-      } else if (selected) {
-        const seq = ++inspectSeq;
-        const inspected = await inspectEntity(docId, selected).catch(() => null);
-        if (current() && seq === inspectSeq) {
-          state.inspected = inspected;
-          renderInspector();
+
+      if (plan.revision < wsKnownRevision) {
+        requestedRevision = Math.max(requestedRevision, wsKnownRevision);
+        scheduleDebouncedRefresh();
+      }
+
+      // Phase 2 (non-blocking background hydrate AFTER first 3D frame).
+      const handleHydrateError = (err: unknown, label: string) => {
+        if (!isLatestSync()) return;
+        if (err instanceof RevisionChanged) {
+          requestedRevision = Math.max(requestedRevision, state.revision + 1);
+          scheduleDebouncedRefresh();
+        } else {
+          console.warn(`${label} failed`, err);
         }
-      } else renderInspector();
+      };
+
+      const hydrateFast = Promise.all([
+        queryPhases(docId),
+        getQuantities(docId, opts.phaseId),
+        getCoordination(docId, opts.phaseId).catch((error) => {
+          if (isLatestSync()) showToast(tx('Schedules unavailable · ') + error.message);
+          return null;
+        }),
+      ])
+        .then(([phases, quantities, report]) => {
+          if (!isLatestSync()) return;
+          const revs = [phases.revision, quantities.revision, report?.revision];
+          if (revs.some((r) => r !== undefined && r !== plan.revision)) {
+            const maxRev = Math.max(...revs.filter((r): r is number => typeof r === 'number'));
+            if (maxRev > plan.revision) {
+              requestedRevision = Math.max(requestedRevision, maxRev);
+              scheduleDebouncedRefresh();
+            } else {
+              throw new RevisionChanged();
+            }
+            return;
+          }
+          state.phases = phases.items;
+          state.quantities = quantities;
+          schedules.load(report ?? emptyReport());
+          if (
+            !report ||
+            (!report.systems.length && schedules.tab === Tab.Systems && schedules.mode === View.Model)
+          ) {
+            schedules.tab = report?.rooms.length
+              ? Tab.Rooms
+              : report?.equipment.length
+                ? Tab.Equipment
+                : Tab.Tree;
+          }
+          if (spread) {
+            spread.layout = makeLayout();
+          }
+          renderStoreyAndPhaseFilters();
+          renderQuantities();
+          updateView();
+          renderInspector();
+        })
+        .catch((err) => handleHydrateError(err, 'Background metadata hydrate'));
+
+      const hydrateEntities = queryAllCompactEntities(docId, opts.phaseId)
+        .then((entities) => {
+          if (!isLatestSync()) return;
+          if (entities.revision !== plan.revision) {
+            if (entities.revision > plan.revision) {
+              requestedRevision = Math.max(requestedRevision, entities.revision);
+              scheduleDebouncedRefresh();
+            } else {
+              throw new RevisionChanged();
+            }
+            return;
+          }
+          state.entities = entities.items;
+          names.clear();
+          for (const entity of entities.items) names.set(entity.id, entity.name);
+          if (spread) {
+            spread.layout = makeLayout();
+          }
+          menu.refresh();
+          const selected = state.selectedEntityId;
+          if (selected && !names.has(selected)) {
+            void selectEntity(null);
+          } else {
+            updateView();
+            renderInspector();
+          }
+        })
+        .catch((err) => handleHydrateError(err, 'Background entities hydrate'));
+
+      hydratePromise = Promise.all([hydrateFast, hydrateEntities]).then(() => undefined);
+
+      if (state.selectedEntityId) {
+        const selected = state.selectedEntityId;
+        const seq = ++inspectSeq;
+        void inspectEntity(docId, selected)
+          .then((inspected) => {
+            if (isLatestSync() && seq === inspectSeq && state.selectedEntityId === selected) {
+              state.inspected = inspected;
+              renderInspector();
+            }
+          })
+          .catch(() => {});
+      } else {
+        renderInspector();
+      }
     } catch (err) {
       if (!current()) return;
       if (err instanceof RevisionChanged) {
@@ -1300,7 +1412,11 @@ function bootstrap(): void {
     },
     onSnapshot: (docId, revision) => {
       if (docId !== state.docId || revision === activeRenderRevision) return;
-      if(refreshInFlight && revision <= requestedRevision) return;
+      if (refreshInFlight && activeRenderRevision === null) {
+        wsKnownRevision = Math.max(wsKnownRevision, revision);
+        return;
+      }
+      if (refreshInFlight && revision <= requestedRevision) return;
       requestedRevision = Math.max(requestedRevision, revision);
       scheduleDebouncedRefresh();
     },
@@ -1312,6 +1428,8 @@ function bootstrap(): void {
     onResyncRequired: (docId, revision) => {
       if (docId !== state.docId) return;
       ++generation;
+      wsKnownRevision = 0;
+      clashesLoadedRevision = null;
       requestedRevision = Math.max(requestedRevision, revision);
       activeRenderRevision = null;
       activeRenderOptionsKey = null;
@@ -1328,6 +1446,10 @@ function bootstrap(): void {
     setEditing(false);
     local = { revision: -1, undo: 0, redo: 0 };
     ++generation;
+    ++syncSeq;
+    wsKnownRevision = 0;
+    clashesLoadedRevision = null;
+    hydratePromise = Promise.resolve();
     state.docId = nextDocId;
     if (fRepo && fBranch) updateFactoryBridge();
     agent.reset();
@@ -1407,6 +1529,8 @@ function bootstrap(): void {
               state.storeyFilter = storey;
               await refreshActiveDocument();
             }
+            if (state.docId !== first.id) return;
+            await hydratePromise;
             if (state.docId !== first.id) return;
             if (params.get('view') === 'structure') {
               schedules.view.value = View.Structure;
@@ -1695,6 +1819,8 @@ function bootstrap(): void {
       state.includeRebar = v.rebar;
       if (changed) await refreshActiveDocument();
       if (generation !== version) return;
+      await hydratePromise;
+      if (generation !== version) return;
       schedules.view.value = v.view;
       schedules.context.value = v.context;
       schedules.zoneId = v.zone;
@@ -1712,6 +1838,7 @@ function bootstrap(): void {
       }
       setCameraUi(v.pose.mode);
       updateView();
+      if (v.clashes) void loadClashes();
       viewport.restoreCamera(v.pose);
       if (
         v.storey !== state.storeyFilter ||
@@ -2011,8 +2138,10 @@ function bootstrap(): void {
           grid: false,
           openings: true,
           includeRebar: false,
+          quality: 'review',
         }),
         presentationCatalog(docId),
+        hydratePromise,
       ]);
       if (!dialog.open) return;
       if (
@@ -2063,6 +2192,7 @@ function bootstrap(): void {
           includeRebar: false,
         }),
         getCoordination(docId, phaseFilter || undefined),
+        hydratePromise,
       ]);
       if (!dialog.open) return;
       if (

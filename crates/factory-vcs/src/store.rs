@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bimbo_engine::{canonical_json_bytes, sha256_hex};
@@ -9,7 +9,9 @@ use bimbo_schema::{
     validate_entity_id, validate_model, BimboModel, ComponentCategory, Entity, EntityId,
     HostingMode,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -24,6 +26,8 @@ use crate::model::{
 };
 
 const SCHEMA_VERSION: i32 = 4;
+const MODEL_CACHE_CAPACITY: usize = 16;
+const BLOB_BATCH_CHUNK_SIZE: usize = 500;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS repo (
@@ -346,8 +350,57 @@ impl BuildFile {
     }
 }
 
+struct ModelLruCache {
+    capacity: usize,
+    entries: VecDeque<((String, String), Arc<BimboModel>)>,
+}
+
+impl ModelLruCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    fn get(&mut self, repo_id: &str, commit_hash: &str) -> Option<Arc<BimboModel>> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|((r, c), _)| r == repo_id && c == commit_hash)?;
+        if pos + 1 == self.entries.len() {
+            return self.entries.back().map(|(_, model)| Arc::clone(model));
+        }
+        let entry = self.entries.remove(pos)?;
+        let model = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(model)
+    }
+
+    fn insert(&mut self, key: (String, String), model: Arc<BimboModel>) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, model));
+    }
+
+    fn remove_repo(&mut self, repo_id: &str) {
+        self.entries.retain(|((r, _), _)| r != repo_id);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 pub struct VcsStore {
     conn: Connection,
+    model_cache: Mutex<ModelLruCache>,
 }
 
 impl VcsStore {
@@ -387,7 +440,21 @@ impl VcsStore {
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         }
 
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            model_cache: Mutex::new(ModelLruCache::new(MODEL_CACHE_CAPACITY)),
+        })
+    }
+
+    fn lock_model_cache(&self) -> MutexGuard<'_, ModelLruCache> {
+        match self.model_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    pub fn clear_model_cache(&self) {
+        self.lock_model_cache().clear();
     }
 
     pub fn list_repos(&self) -> Result<Vec<RepoSummary>, VcsError> {
@@ -550,6 +617,7 @@ impl VcsStore {
         let ws_ids: Vec<String> = branches.into_iter().map(|b| b.workspace_doc_id).collect();
         self.conn
             .execute("DELETE FROM repo WHERE id = ?1", params![repo.id])?;
+        self.lock_model_cache().remove_repo(&repo.id);
         Ok(ws_ids)
     }
 
@@ -954,31 +1022,75 @@ impl VcsStore {
         Ok(out)
     }
 
-    pub fn load_model(&self, repo_id: &str, commit_hash: &str) -> Result<BimboModel, VcsError> {
+    pub fn load_model_arc(
+        &self,
+        repo_id: &str,
+        commit_hash: &str,
+    ) -> Result<Arc<BimboModel>, VcsError> {
+        if let Some(cached) = self.lock_model_cache().get(repo_id, commit_hash) {
+            return Ok(cached);
+        }
+
         let commit = self.get_commit(repo_id, commit_hash)?;
+        let unique_hashes: Vec<&str> = commit
+            .tree
+            .values()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let mut blobs: BTreeMap<String, Arc<Entity>> = BTreeMap::new();
+        for chunk in unique_hashes.chunks(BLOB_BATCH_CHUNK_SIZE) {
+            let mut sql =
+                String::from("SELECT sha256, data_json FROM entity_blob WHERE sha256 IN (");
+            for i in 0..chunk.len() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |row| {
+                let sha256: String = row.get(0)?;
+                let raw_json: String = row.get(1)?;
+                Ok((sha256, raw_json))
+            })?;
+            for row in rows {
+                let (sha256, raw_json) = row?;
+                let entity: Entity = serde_json::from_str(&raw_json)?;
+                blobs.insert(sha256, Arc::new(entity));
+            }
+        }
+
         let mut entities = BTreeMap::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT data_json FROM entity_blob WHERE sha256 = ?1")?;
         for (entity_id, blob_hash) in &commit.tree {
-            let json_str: Option<String> = stmt
-                .query_row(params![blob_hash], |row| row.get(0))
-                .optional()?;
-            let raw = json_str.ok_or_else(|| {
+            let entity = blobs.get(blob_hash).ok_or_else(|| {
                 VcsError::Storage(format!(
                     "missing entity blob '{blob_hash}' for '{entity_id}'"
                 ))
             })?;
-            let entity: Entity = serde_json::from_str(&raw)?;
-            entities.insert(entity_id.clone(), Arc::new(entity));
+            entities.insert(entity_id.clone(), Arc::clone(entity));
         }
-        Ok(BimboModel {
+
+        let model = Arc::new(BimboModel {
             format: commit.format,
             version: commit.version,
             revision: 0,
             roots: commit.roots,
             entities,
-        })
+        });
+        self.lock_model_cache().insert(
+            (repo_id.to_owned(), commit_hash.to_owned()),
+            Arc::clone(&model),
+        );
+        Ok(model)
+    }
+
+    pub fn load_model(&self, repo_id: &str, commit_hash: &str) -> Result<BimboModel, VcsError> {
+        let model = self.load_model_arc(repo_id, commit_hash)?;
+        Ok((*model).clone())
     }
 
     pub fn list_branches(&self, repo_id: &str) -> Result<Vec<BranchRecord>, VcsError> {

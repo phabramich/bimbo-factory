@@ -10,16 +10,18 @@ pub mod types;
 
 pub use binary::{
     decode_render_plan_binary, decode_render_plan_binary_with_metadata, encode_render_plan_binary,
-    encode_render_plan_binary_for_doc, encode_render_plan_diff_binary_for_doc,
-    DecodedRenderPlanBinary, RenderPlanBinaryMetadata,
+    encode_render_plan_binary_for_doc, encode_render_plan_binary_v2,
+    encode_render_plan_binary_v2_for_doc, encode_render_plan_diff_binary_for_doc,
+    encode_render_plan_diff_binary_v2_for_doc, DecodedRenderPlanBinary, RenderPlanBinaryMetadata,
+    BMBP_VERSION, BMBP_VERSION_V2,
 };
 pub use glb::export_render_plan_to_glb;
 pub use ifc::{export_ifc43_snapshot, export_model_to_ifc43};
 pub use mesh::{build_render_plan, build_render_plan_partial};
 pub use svg::render_storey_svg;
 pub use types::{
-    InstanceMeshRef, RenderError, RenderLine, RenderMesh, RenderPlan, RenderPlanError,
-    RenderPlanOptions, SvgOptions,
+    GeometryQuality, InstanceMeshRef, RenderError, RenderLine, RenderMesh, RenderPlan,
+    RenderPlanError, RenderPlanOptions, RenderTemplate, RenderTemplateInstance, SvgOptions,
 };
 
 #[cfg(test)]
@@ -2491,5 +2493,418 @@ mod tests {
         assert_eq!(partial.meshes[0].positions.len(), 24);
         assert!(partial.instances.is_empty());
         assert!(partial.lines.is_empty());
+    }
+
+    fn assert_template_integrity(tmpl: &RenderTemplate) {
+        assert_eq!(tmpl.positions.len(), tmpl.normals.len());
+        assert_eq!(tmpl.indices.len() % 3, 0);
+        for p in &tmpl.positions {
+            assert!(p.iter().all(|v| v.is_finite()));
+        }
+        for &idx in &tmpl.indices {
+            assert!((idx as usize) < tmpl.positions.len());
+        }
+        for n in &tmpl.normals {
+            assert!(n.iter().all(|v| v.is_finite()));
+            let mag = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((mag - 1.0).abs() < 1e-9);
+        }
+        for tri in tmpl.indices.chunks_exact(3) {
+            let p0 = tmpl.positions[tri[0] as usize];
+            let p1 = tmpl.positions[tri[1] as usize];
+            let p2 = tmpl.positions[tri[2] as usize];
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let gn = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let n0 = tmpl.normals[tri[0] as usize];
+            let dot = gn[0] * n0[0] + gn[1] * n0[1] + gn[2] * n0[2];
+            assert!(dot >= -1e-9);
+        }
+    }
+
+    fn mat4_det3(m: &[f64; 16]) -> f64 {
+        m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9])
+            + m[8] * (m[1] * m[6] - m[2] * m[5])
+    }
+
+    fn assert_aabb_close(a: &bimbo_schema::Aabb3, b: &bimbo_schema::Aabb3, tol: f64) {
+        for k in 0..3 {
+            assert!(
+                (a.min[k] - b.min[k]).abs() < tol,
+                "min[{k}] mismatch: {} vs {}",
+                a.min[k],
+                b.min[k]
+            );
+            assert!(
+                (a.max[k] - b.max[k]).abs() < tol,
+                "max[{k}] mismatch: {} vs {}",
+                a.max[k],
+                b.max[k]
+            );
+        }
+    }
+
+    #[test]
+    fn geometry_quality_controls_mep_tessellation_and_defaults_to_export() {
+        let defaults = RenderPlanOptions::default();
+        assert_eq!(defaults.quality, GeometryQuality::Export);
+        assert!(!defaults.instanced);
+
+        let model = mep_model();
+        let mut counts = Vec::new();
+        for quality in [
+            GeometryQuality::Interactive,
+            GeometryQuality::Review,
+            GeometryQuality::Export,
+        ] {
+            let plan = build_render_plan(
+                &model,
+                &RenderPlanOptions {
+                    quality,
+                    ..Default::default()
+                },
+            );
+            let node = plan
+                .meshes
+                .iter()
+                .find(|m| m.entity_id == "n:2")
+                .expect("node mesh");
+            let pipe = plan
+                .meshes
+                .iter()
+                .find(|m| m.entity_id == "seg:straight" && (m.opacity - 1.0).abs() < 1e-6)
+                .expect("straight pipe mesh");
+            assert_mesh_integrity(node);
+            assert_mesh_integrity(pipe);
+
+            // Straight circular pipe end caps keep sharp axial normals while sidewalls are radial.
+            let radial_count = pipe.normals.iter().filter(|n| n[0].abs() < 1e-9).count();
+            let cap_count = pipe
+                .normals
+                .iter()
+                .filter(|n| (n[0].abs() - 1.0).abs() < 1e-9)
+                .count();
+            assert!(radial_count > 0 && cap_count > 0);
+            assert_eq!(radial_count + cap_count, pipe.normals.len());
+
+            counts.push((
+                node.positions.len(),
+                node.indices.len() / 3,
+                pipe.positions.len(),
+                pipe.indices.len() / 3,
+            ));
+        }
+
+        // Interactive < Review < Export for both MepNode and circular MepSegment
+        assert!(counts[0].0 < counts[1].0 && counts[1].0 < counts[2].0);
+        assert!(counts[0].1 < counts[1].1 && counts[1].1 < counts[2].1);
+        assert!(counts[0].2 < counts[1].2 && counts[1].2 < counts[2].2);
+        assert!(counts[0].3 < counts[1].3 && counts[1].3 < counts[2].3);
+        assert_eq!(counts[0], (34, 64, 32, 28));
+        assert_eq!(counts[1], (42, 80, 40, 36));
+        assert_eq!(counts[2], (114, 224, 64, 60));
+    }
+
+    #[test]
+    fn instanced_mep_templates_transforms_fallback_partial_and_bmbp_v2() {
+        use bimbo_schema::{MepNodeEntity, MepNodeKind, MepSegmentEntity, MepSegmentKind};
+
+        let mut model = mep_model();
+        // Rotate building frame to verify sys_frame transform composition.
+        if let Entity::Building(bldg) = Arc::make_mut(model.entities.get_mut("bldg:1").unwrap()) {
+            bldg.placement = Placement2 {
+                position: [10.0, -4.0, 2.0],
+                rotation_z: 0.7,
+            };
+        }
+        // Add a rectangular duct with roll_rad and insulation, plus a vertical pipe and a Pipe-profile segment.
+        model.entities.insert(
+            "prof:rect".into(),
+            Arc::new(Entity::ProfileType(ProfileTypeEntity {
+                id: "prof:rect".into(),
+                name: "400x250".into(),
+                parent: Some("site:main".into()),
+                meta: EntityMeta::default(),
+                usage: ProfileUsage::Duct,
+                profile: Profile2::Rect {
+                    width: 0.4,
+                    height: 0.25,
+                },
+                material_id: "mat:steel".into(),
+                roughness_m: None,
+                insulation_material_id: Some("mat:glass".into()),
+            })),
+        );
+        model.entities.insert(
+            "prof:hollow".into(),
+            Arc::new(Entity::ProfileType(ProfileTypeEntity {
+                id: "prof:hollow".into(),
+                name: "Hollow Pipe".into(),
+                parent: Some("site:main".into()),
+                meta: EntityMeta::default(),
+                usage: ProfileUsage::Pipe,
+                profile: Profile2::Pipe {
+                    outer_diameter: 0.12,
+                    wall_thickness: 0.01,
+                },
+                material_id: "mat:steel".into(),
+                roughness_m: None,
+                insulation_material_id: None,
+            })),
+        );
+        model.entities.insert(
+            "n:4".into(),
+            Arc::new(Entity::MepNode(MepNodeEntity {
+                id: "n:4".into(),
+                name: "Duct End".into(),
+                parent: Some("sys:cw".into()),
+                meta: EntityMeta::default(),
+                position: [1.0, 5.0, 2.0],
+                kind: MepNodeKind::Cap,
+                storey_id: Some("storey:1".into()),
+                port_ref: None,
+                fitting_instance_id: None,
+            })),
+        );
+        model.entities.insert(
+            "n:5".into(),
+            Arc::new(Entity::MepNode(MepNodeEntity {
+                id: "n:5".into(),
+                name: "Riser Top".into(),
+                parent: Some("sys:cw".into()),
+                meta: EntityMeta::default(),
+                position: [1.0, 1.0, 5.5],
+                kind: MepNodeKind::Cap,
+                storey_id: Some("storey:1".into()),
+                port_ref: None,
+                fitting_instance_id: None,
+            })),
+        );
+        model.entities.insert(
+            "seg:rect".into(),
+            Arc::new(Entity::MepSegment(MepSegmentEntity {
+                id: "seg:rect".into(),
+                name: "Supply Duct".into(),
+                parent: Some("sys:cw".into()),
+                meta: EntityMeta::default(),
+                kind: MepSegmentKind::Duct,
+                type_id: "prof:rect".into(),
+                start_node_id: "n:1".into(),
+                end_node_id: "n:4".into(),
+                mid_point: None,
+                roll_rad: 0.55,
+                insulation_thickness: Some(0.025),
+                hosted_in_carrier_id: None,
+            })),
+        );
+        model.entities.insert(
+            "seg:riser".into(),
+            Arc::new(Entity::MepSegment(MepSegmentEntity {
+                id: "seg:riser".into(),
+                name: "Vertical Riser".into(),
+                parent: Some("sys:cw".into()),
+                meta: EntityMeta::default(),
+                kind: MepSegmentKind::Pipe,
+                type_id: "prof:pipe".into(),
+                start_node_id: "n:1".into(),
+                end_node_id: "n:5".into(),
+                mid_point: None,
+                roll_rad: 0.2,
+                insulation_thickness: None,
+                hosted_in_carrier_id: None,
+            })),
+        );
+        model.entities.insert(
+            "seg:hollow".into(),
+            Arc::new(Entity::MepSegment(MepSegmentEntity {
+                id: "seg:hollow".into(),
+                name: "Hollow Pipe".into(),
+                parent: Some("sys:cw".into()),
+                meta: EntityMeta::default(),
+                kind: MepSegmentKind::Pipe,
+                type_id: "prof:hollow".into(),
+                start_node_id: "n:4".into(),
+                end_node_id: "n:5".into(),
+                mid_point: None,
+                roll_rad: 0.0,
+                insulation_thickness: None,
+                hosted_in_carrier_id: None,
+            })),
+        );
+        assert_eq!(validate_model(&model), Ok(()));
+
+        for quality in [
+            GeometryQuality::Interactive,
+            GeometryQuality::Review,
+            GeometryQuality::Export,
+        ] {
+            let flat = build_render_plan(
+                &model,
+                &RenderPlanOptions {
+                    quality,
+                    instanced: false,
+                    ..Default::default()
+                },
+            );
+            let inst = build_render_plan(
+                &model,
+                &RenderPlanOptions {
+                    quality,
+                    instanced: true,
+                    ..Default::default()
+                },
+            );
+
+            assert_eq!(inst.templates.len(), 3);
+            for tmpl in &inst.templates {
+                assert_template_integrity(tmpl);
+            }
+
+            // Nodes (5) + straight pipe (core+ins=2) + rect duct (core+ins=2) + vertical riser (1) = 10
+            assert_eq!(inst.template_instances.len(), 10);
+            for ti in &inst.template_instances {
+                assert!(
+                    mat4_det3(&ti.transform) > 0.0,
+                    "negative determinant on {}",
+                    ti.entity_id
+                );
+                // Match AABB against corresponding non-instanced RenderMesh within 1e-3 m
+                let flat_mesh = flat
+                    .meshes
+                    .iter()
+                    .find(|m| m.entity_id == ti.entity_id && m.name == ti.name)
+                    .expect("corresponding non-instanced mesh");
+                assert_aabb_close(&ti.aabb, &flat_mesh.aabb, 1e-3);
+            }
+
+            // Curved segment and non-circle/non-rect hollow pipe fall back to meshes
+            assert!(inst.meshes.iter().any(|m| m.entity_id == "seg:curved"));
+            assert!(inst.meshes.iter().any(|m| m.entity_id == "seg:hollow"));
+            assert!(!inst.meshes.iter().any(|m| m.entity_id == "seg:straight"));
+            assert!(!inst.meshes.iter().any(|m| m.entity_id == "seg:rect"));
+            assert!(!inst.meshes.iter().any(|m| m.entity_id == "n:1"));
+
+            // world_aabb matches non-instanced plan
+            assert_aabb_close(
+                inst.world_aabb.as_ref().unwrap(),
+                flat.world_aabb.as_ref().unwrap(),
+                1e-3,
+            );
+        }
+
+        // Partial build filters template_instances and only emits used templates
+        let partial_ids = std::collections::BTreeSet::from(["seg:rect".to_owned()]);
+        let partial = build_render_plan_partial(
+            &model,
+            &RenderPlanOptions {
+                quality: GeometryQuality::Interactive,
+                instanced: true,
+                ..Default::default()
+            },
+            &partial_ids,
+        );
+        assert!(partial.meshes.is_empty());
+        assert_eq!(partial.templates.len(), 1);
+        assert_eq!(partial.template_instances.len(), 2);
+        assert!(partial
+            .template_instances
+            .iter()
+            .all(|ti| ti.entity_id == "seg:rect"));
+
+        // BMBP v2 round-trip on the full instanced plan
+        let inst_export = build_render_plan(
+            &model,
+            &RenderPlanOptions {
+                quality: GeometryQuality::Review,
+                instanced: true,
+                ..Default::default()
+            },
+        );
+        let v2_bytes = encode_render_plan_binary_v2_for_doc("doc:mep", &inst_export).unwrap();
+        let decoded = decode_render_plan_binary_with_metadata(&v2_bytes).unwrap();
+        assert_eq!(decoded.metadata.doc_id, "doc:mep");
+        assert_eq!(decoded.plan.templates.len(), inst_export.templates.len());
+        assert_eq!(
+            decoded.plan.template_instances.len(),
+            inst_export.template_instances.len()
+        );
+        for (a, b) in inst_export
+            .template_instances
+            .iter()
+            .zip(decoded.plan.template_instances.iter())
+        {
+            assert_eq!(a.entity_id, b.entity_id);
+            assert_eq!(a.template_id, b.template_id);
+            assert_aabb_close(&a.aabb, &b.aabb, 1e-4);
+        }
+    }
+
+    #[test]
+    fn family_mirrored_scaled_sphere_and_cylinder_maintain_outward_smooth_normals() {
+        let mut model = base_model();
+        add_entity(
+            &mut model,
+            Entity::FamilyType(FamilyTypeEntity {
+                id: "ft:prim".into(),
+                name: "Smooth Prims".into(),
+                parent: Some("site:main".into()),
+                meta: EntityMeta::default(),
+                category: ComponentCategory::HvacEquipment,
+                hosting: HostingMode::Free,
+                shape: ShapeAsset::Primitives {
+                    items: vec![
+                        SolidPrim::Sphere {
+                            center: [0.0, 0.0, 1.0],
+                            radius: 0.4,
+                            material_id: Some("mat:steel".into()),
+                        },
+                        SolidPrim::Cylinder {
+                            base: [2.0, 0.0, 0.0],
+                            radius: 0.25,
+                            height: 1.5,
+                            axis: [0.0, 0.0, 1.0],
+                            material_id: Some("mat:concrete".into()),
+                        },
+                    ],
+                },
+                connectors: Vec::new(),
+                allow_scale_override: true,
+                ifc_class_hint: None,
+            }),
+        );
+        add_entity(
+            &mut model,
+            Entity::FamilyInstance(FamilyInstanceEntity {
+                id: "fi:mirrored".into(),
+                name: "Mirrored Scaled".into(),
+                parent: Some("storey:1".into()),
+                meta: EntityMeta::default(),
+                type_id: "ft:prim".into(),
+                placement: HostPlacement::Free {
+                    placement: Placement3 {
+                        position: [3.0, 4.0, 0.0],
+                        rotation: quat_from_z_angle(0.4),
+                    },
+                },
+                mirrored: true,
+                material_override_id: None,
+                scale: Some([2.0, 1.0, 1.5]),
+            }),
+        );
+        assert_eq!(validate_model(&model), Ok(()));
+        let plan = build_render_plan(&model, &RenderPlanOptions::default());
+        let prim_meshes: Vec<&RenderMesh> = plan
+            .meshes
+            .iter()
+            .filter(|m| m.entity_id == "fi:mirrored")
+            .collect();
+        assert_eq!(prim_meshes.len(), 2);
+        for m in prim_meshes {
+            assert_mesh_integrity(m);
+        }
     }
 }

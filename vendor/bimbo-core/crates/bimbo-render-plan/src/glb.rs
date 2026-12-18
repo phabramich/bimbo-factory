@@ -374,6 +374,8 @@ mod tests {
                 },
             ],
             instances: Vec::new(),
+            templates: Vec::new(),
+            template_instances: Vec::new(),
             lines: Vec::new(),
             world_aabb: None,
         };

@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bimbo_engine::{
@@ -16,14 +17,17 @@ use bimbo_intents::{
 };
 use bimbo_render_plan::{
     build_render_plan, build_render_plan_partial, encode_render_plan_binary_for_doc,
-    encode_render_plan_diff_binary_for_doc, export_ifc43_snapshot, export_render_plan_to_glb,
-    render_storey_svg, RenderError, RenderPlan, RenderPlanOptions, SvgOptions,
+    encode_render_plan_binary_v2_for_doc, encode_render_plan_diff_binary_for_doc,
+    encode_render_plan_diff_binary_v2_for_doc, export_ifc43_snapshot, export_render_plan_to_glb,
+    render_storey_svg, GeometryQuality, RenderError, RenderPlan, RenderPlanOptions, SvgOptions,
 };
 use bimbo_schema::{
     apply_patch, collect_touched_ids as collect_patch_touched_set, entity_json_schema,
     model_json_schema, patch_transaction_json_schema, BimboModel, EntityId, PatchOp, BIMBO_FORMAT,
     BIMBO_VERSION,
 };
+
+use crate::cache::{binary_payload_response, CachedBinaryPayload};
 
 use crate::dto::{
     ApiErrorBody, AssetUploadQuery, CheckResponse, ClashesQuery, ClashesResponse,
@@ -195,6 +199,10 @@ pub async fn delete_doc(
     Path(doc_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     state.engine.delete_document(&doc_id)?;
+    if let Ok(quoted_id) = serde_json::to_string(&doc_id) {
+        let prefix = format!("[{quoted_id},");
+        state.render_cache.remove_where(|k| k.starts_with(&prefix));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -458,8 +466,63 @@ pub async fn redo_doc(
     Ok(commit_result_response(commit))
 }
 
-fn build_render_plan_options(query: RenderPlanQuery) -> RenderPlanOptions {
+fn validate_finite_f64(value: Option<f64>, name: &str) -> Result<Option<f64>, ApiError> {
+    match value {
+        Some(v) if !v.is_finite() => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_ARGUMENT",
+            format!("{name} must be a finite number"),
+        )),
+        Some(0.0) => Ok(Some(0.0)),
+        other => Ok(other),
+    }
+}
+
+fn parse_bmbp_version(v: Option<u32>) -> Result<u32, ApiError> {
+    match v.unwrap_or(1) {
+        1 => Ok(1),
+        2 => Ok(2),
+        other => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_ARGUMENT",
+            format!("unsupported BMBP version {other}; expected 1 or 2"),
+        )),
+    }
+}
+
+async fn run_heavy_blocking<F, T>(state: &ServerState, f: F) -> Result<T, ApiError>
+where
+    F: FnOnce() -> Result<T, ApiError> + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = Arc::clone(&state.heavy_semaphore)
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SERVER_SHUTTING_DOWN",
+                "heavy task semaphore closed",
+            )
+        })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            format!("blocking task failed: {err}"),
+        )
+    })?
+}
+
+fn build_render_plan_options(query: RenderPlanQuery) -> Result<RenderPlanOptions, ApiError> {
     let defaults = RenderPlanOptions::default();
+    let max_chord_err =
+        validate_finite_f64(query.max_chord_err, "maxChordErr")?.unwrap_or(defaults.max_chord_err);
     let storey_ids = query.storey_ids.and_then(|raw| {
         let ids: Vec<String> = raw
             .split(',')
@@ -473,15 +536,31 @@ fn build_render_plan_options(query: RenderPlanQuery) -> RenderPlanOptions {
             Some(ids)
         }
     });
-    RenderPlanOptions {
+    Ok(RenderPlanOptions {
         storey_ids,
         include_spaces: query.spaces.unwrap_or(defaults.include_spaces),
         include_openings: query.openings.unwrap_or(defaults.include_openings),
         include_grid: query.grid.unwrap_or(defaults.include_grid),
         phase_id: query.phase_id,
         include_rebar: query.include_rebar.unwrap_or(defaults.include_rebar),
-        max_chord_err: query.max_chord_err.unwrap_or(defaults.max_chord_err),
-    }
+        max_chord_err,
+        quality: query.quality.unwrap_or(GeometryQuality::Export),
+        instanced: query.v == Some(2),
+    })
+}
+
+fn render_cache_key(
+    doc_id: &str,
+    revision: u64,
+    bmbp_version: u32,
+    opts: &RenderPlanOptions,
+) -> String {
+    serde_json::to_string(&(doc_id, revision, bmbp_version, opts)).unwrap_or_else(|_| {
+        format!(
+            "{doc_id}:{revision}:{bmbp_version}:{:?}:{}",
+            opts.quality, opts.instanced
+        )
+    })
 }
 
 const MAX_RENDER_DIFF_REVISIONS: u64 = 256;
@@ -536,7 +615,9 @@ fn expand_render_diff_affected_ids(
     Ok(affected)
 }
 
-fn render_plan_options_from_diff_query(query: &RenderPlanDiffQuery) -> RenderPlanOptions {
+fn render_plan_options_from_diff_query(
+    query: &RenderPlanDiffQuery,
+) -> Result<RenderPlanOptions, ApiError> {
     build_render_plan_options(RenderPlanQuery {
         storey_ids: query.storey_ids.clone(),
         spaces: query.spaces,
@@ -545,6 +626,8 @@ fn render_plan_options_from_diff_query(query: &RenderPlanDiffQuery) -> RenderPla
         phase_id: query.phase_id.clone(),
         include_rebar: query.include_rebar,
         max_chord_err: query.max_chord_err,
+        quality: query.quality,
+        v: query.v,
     })
 }
 
@@ -560,6 +643,8 @@ pub async fn get_render_plan_diff_binary(
             "sinceRevision query parameter is required",
         )
     })?;
+    let bmbp_version = parse_bmbp_version(query.v)?;
+    let opts = render_plan_options_from_diff_query(&query)?;
 
     let (snapshot, records) = state
         .engine
@@ -579,16 +664,28 @@ pub async fn get_render_plan_diff_binary(
         )));
     }
 
-    let affected = expand_render_diff_affected_ids(&snapshot, &records)?;
-    let affected_ids: Vec<EntityId> = affected.iter().cloned().collect();
-    let opts = render_plan_options_from_diff_query(&query);
-    let mut plan = build_render_plan_partial(&snapshot, &opts, &affected);
-    // A diff bbox covers only replacement geometry, not the full model. Keep it explicit rather
-    // than letting clients accidentally treat it as full-model bounds.
-    plan.world_aabb = None;
+    let bytes = run_heavy_blocking(&state, move || {
+        let affected = expand_render_diff_affected_ids(&snapshot, &records)?;
+        let affected_ids: Vec<EntityId> = affected.iter().cloned().collect();
+        let mut plan = build_render_plan_partial(&snapshot, &opts, &affected);
+        // A diff bbox covers only replacement geometry, not the full model. Keep it explicit rather
+        // than letting clients accidentally treat it as full-model bounds.
+        plan.world_aabb = None;
 
-    let bytes =
-        encode_render_plan_diff_binary_for_doc(&doc_id, since_revision, &affected_ids, &plan)?;
+        let encoded = if bmbp_version == 2 {
+            encode_render_plan_diff_binary_v2_for_doc(
+                &doc_id,
+                since_revision,
+                &affected_ids,
+                &plan,
+            )?
+        } else {
+            encode_render_plan_diff_binary_for_doc(&doc_id, since_revision, &affected_ids, &plan)?
+        };
+        Ok(encoded)
+    })
+    .await?;
+
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/octet-stream")],
@@ -602,9 +699,9 @@ pub async fn get_render_plan(
     Path(doc_id): Path<String>,
     Query(query): Query<RenderPlanQuery>,
 ) -> Result<Json<RenderPlan>, ApiError> {
+    let opts = build_render_plan_options(query)?;
     let snapshot = state.engine.get_snapshot(&doc_id)?;
-    let opts = build_render_plan_options(query);
-    let plan = build_render_plan(&snapshot, &opts);
+    let plan = run_heavy_blocking(&state, move || Ok(build_render_plan(&snapshot, &opts))).await?;
     Ok(Json(plan))
 }
 
@@ -612,17 +709,37 @@ pub async fn get_render_plan_binary(
     State(state): State<ServerState>,
     Path(doc_id): Path<String>,
     Query(query): Query<RenderPlanQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let bmbp_version = parse_bmbp_version(query.v)?;
+    let opts = build_render_plan_options(query)?;
     let snapshot = state.engine.get_snapshot(&doc_id)?;
-    let opts = build_render_plan_options(query);
-    let plan = build_render_plan(&snapshot, &opts);
-    let bytes = encode_render_plan_binary_for_doc(&doc_id, &plan)?;
-    Ok((
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/octet-stream")],
-        bytes,
-    )
-        .into_response())
+    let cache_key = render_cache_key(&doc_id, snapshot.revision, bmbp_version, &opts);
+
+    if let Some(cached) = state.render_cache.get(&cache_key) {
+        return Ok(binary_payload_response(&headers, &cached, false));
+    }
+
+    let doc_id_for_encode = doc_id.clone();
+    let cached = run_heavy_blocking(&state, move || {
+        let plan = build_render_plan(&snapshot, &opts);
+        let raw = if bmbp_version == 2 {
+            encode_render_plan_binary_v2_for_doc(&doc_id_for_encode, &plan)?
+        } else {
+            encode_render_plan_binary_for_doc(&doc_id_for_encode, &plan)?
+        };
+        CachedBinaryPayload::from_raw(raw).map_err(|err| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "COMPRESSION_ERROR",
+                format!("failed to gzip render plan payload: {err}"),
+            )
+        })
+    })
+    .await?;
+
+    let stored = state.render_cache.insert(cache_key, cached);
+    Ok(binary_payload_response(&headers, &stored, false))
 }
 
 pub async fn get_storey_svg(
@@ -630,27 +747,33 @@ pub async fn get_storey_svg(
     Path((doc_id, storey_id)): Path<(String, String)>,
     Query(query): Query<SvgQuery>,
 ) -> Result<Response, ApiError> {
-    let snapshot = state.engine.get_snapshot(&doc_id)?;
     let defaults = SvgOptions::default();
+    let margin_m = validate_finite_f64(query.margin, "margin")?.unwrap_or(defaults.margin_m);
+    let snapshot = state.engine.get_snapshot(&doc_id)?;
     let opts = SvgOptions {
         width_px: query.width.unwrap_or(defaults.width_px),
         height_px: query.height.unwrap_or(defaults.height_px),
-        margin_m: query.margin.unwrap_or(defaults.margin_m),
+        margin_m,
         show_grid: query.grid.unwrap_or(defaults.show_grid),
         show_spaces: query.spaces.unwrap_or(defaults.show_spaces),
         show_labels: query.labels.unwrap_or(defaults.show_labels),
         drafting: query.style.as_deref() == Some("drafting"),
     };
-    let svg = if query.working.unwrap_or(false) {
-        bimbo_render_plan::svg::render_working_plan(
-            &snapshot,
-            &storey_id,
-            &opts,
-            query.phase.as_deref(),
-        )?
-    } else {
-        render_storey_svg(&snapshot, &storey_id, &opts)?
-    };
+    let working = query.working.unwrap_or(false);
+    let phase = query.phase;
+    let svg = run_heavy_blocking(&state, move || {
+        if working {
+            Ok(bimbo_render_plan::svg::render_working_plan(
+                &snapshot,
+                &storey_id,
+                &opts,
+                phase.as_deref(),
+            )?)
+        } else {
+            Ok(render_storey_svg(&snapshot, &storey_id, &opts)?)
+        }
+    })
+    .await?;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
@@ -734,12 +857,18 @@ pub async fn get_clashes(
     Path(doc_id): Path<String>,
     Query(query): Query<ClashesQuery>,
 ) -> Result<Json<ClashesResponse>, ApiError> {
-    let clearance_m = query.clearance.unwrap_or(0.0).max(0.0);
+    let clearance_m = validate_finite_f64(query.clearance, "clearance")?
+        .unwrap_or(0.0)
+        .max(0.0);
     let snapshot = state.engine.get_snapshot(&doc_id)?;
-    let clashes = bimbo_engine::detect_clashes(&snapshot, clearance_m);
+    let revision = snapshot.revision;
+    let clashes = run_heavy_blocking(&state, move || {
+        Ok(bimbo_engine::detect_clashes(&snapshot, clearance_m))
+    })
+    .await?;
     let total = clashes.len();
     Ok(Json(ClashesResponse {
-        revision: snapshot.revision,
+        revision,
         doc_id,
         clearance_m,
         total,
@@ -775,10 +904,12 @@ pub async fn get_coordination(
     Query(query): Query<QuantitiesQuery>,
 ) -> Result<Json<CoordinationReport>, ApiError> {
     let snapshot = state.engine.get_snapshot(&doc_id)?;
-    Ok(Json(coordination_report(
-        &snapshot,
-        query.phase_id.as_deref(),
-    )?))
+    let phase_id = query.phase_id;
+    let report = run_heavy_blocking(&state, move || {
+        Ok(coordination_report(&snapshot, phase_id.as_deref())?)
+    })
+    .await?;
+    Ok(Json(report))
 }
 
 pub async fn get_quantities(
@@ -798,10 +929,10 @@ pub async fn get_norms(
     config: Option<axum::Extension<NormsConfig>>,
 ) -> Result<Json<NormsReport>, ApiError> {
     let snapshot = state.engine.get_snapshot(&doc_id)?;
-    Ok(Json(evaluate_norms(
-        &snapshot,
-        &config.map(|c| c.0).unwrap_or_default(),
-    )))
+    let norms_config = config.map(|c| c.0).unwrap_or_default();
+    let report =
+        run_heavy_blocking(&state, move || Ok(evaluate_norms(&snapshot, &norms_config))).await?;
+    Ok(Json(report))
 }
 
 pub async fn export_glb(
@@ -816,8 +947,11 @@ pub async fn export_glb(
         include_grid: false,
         ..RenderPlanOptions::default()
     };
-    let plan = build_render_plan(&snapshot, &opts);
-    let bytes = export_render_plan_to_glb(&plan)?;
+    let bytes = run_heavy_blocking(&state, move || {
+        let plan = build_render_plan(&snapshot, &opts);
+        Ok(export_render_plan_to_glb(&plan)?)
+    })
+    .await?;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "model/gltf-binary")],
@@ -832,11 +966,16 @@ pub async fn export_ifc(
     Query(query): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
     let snapshot = state.engine.get_snapshot(&doc_id)?;
-    let step = export_ifc43_snapshot(
-        &snapshot,
-        query.phase_id.as_deref(),
-        query.include_rebar.unwrap_or(false),
-    )?;
+    let phase_id = query.phase_id;
+    let include_rebar = query.include_rebar.unwrap_or(false);
+    let step = run_heavy_blocking(&state, move || {
+        Ok(export_ifc43_snapshot(
+            &snapshot,
+            phase_id.as_deref(),
+            include_rebar,
+        )?)
+    })
+    .await?;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/x-step; charset=utf-8")],
